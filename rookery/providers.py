@@ -1,0 +1,140 @@
+"""Headless CLI adapters. Only local configuration chooses executables and flags."""
+
+import asyncio
+import os
+import re
+import shutil
+import signal
+import subprocess
+import tomllib
+from dataclasses import dataclass
+from pathlib import Path
+
+BUILTINS = {
+    "codex": ("Codex", "exec", "--ephemeral", "--color", "never",
+              "--skip-git-repo-check", "--sandbox", "workspace-write", "-"),
+    "claude": ("Claude", "--print", "--output-format", "text"),
+    "agy": ("Agy", "--sandbox", "--disable-slash-commands", "--print", "{prompt}"),
+}
+TIMEOUT = 15 * 60
+MAX_OUTPUT = 2 * 1024 * 1024
+
+
+class ProviderError(Exception):
+    pass
+
+
+@dataclass(frozen=True)
+class Provider:
+    label: str
+    command: tuple[str, ...] = ()
+
+
+def executable(name: str) -> str | None:
+    # A stale npm shim can be first on PATH even with a healthy native install.
+    candidates = [Path(p) / name for p in os.get_exec_path() if Path(p).is_absolute()]
+    if name == "codex":
+        candidates.append(Path("/Applications/Codex.app/Contents/Resources/codex"))
+    for candidate in dict.fromkeys(candidates):
+        if not (candidate.is_file() and os.access(candidate, os.X_OK)):
+            continue
+        try:
+            subprocess.run([str(candidate), "--help" if name == "agy" else "--version"],
+                           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL, timeout=4, check=True)
+            return str(candidate)
+        except (OSError, subprocess.SubprocessError):
+            continue
+    return None
+
+
+def discover(config: Path) -> dict[str, Provider]:
+    providers = {}
+    for key, (label, *flags) in BUILTINS.items():
+        binary = executable(key)
+        providers[key] = Provider(label, (binary, *flags) if binary else ())
+
+    if config.exists():
+        entries = tomllib.loads(config.read_text()).get("providers", {})
+        if not isinstance(entries, dict):
+            raise ValueError("Expected [providers.name] sections in providers.toml")
+        for key, entry in entries.items():
+            if not re.fullmatch(r"[a-z][a-z0-9_-]{0,23}", key) or not isinstance(entry, dict):
+                raise ValueError(f"Invalid provider section {key!r}")
+            argv = entry.get("command")
+            label = entry.get("label", key.capitalize())
+            if (not isinstance(label, str) or not label.strip() or not isinstance(argv, list)
+                    or not argv or not all(isinstance(s, str) for s in argv)
+                    or not argv[0] or argv[0] == "{prompt}"):
+                raise ValueError(f"Expected a label and non-empty command array for {key}")
+            binary = shutil.which(os.path.expanduser(argv[0]))
+            providers[key] = Provider(label, (os.path.abspath(binary), *argv[1:]) if binary else ())
+    return providers
+
+
+async def _read(stream: asyncio.StreamReader) -> str:
+    data = bytearray()
+    while chunk := await stream.read(65536):
+        data += chunk
+        if len(data) > MAX_OUTPUT:
+            raise ProviderError("CLI output exceeded 2 MiB. Try a smaller task.")
+    return data.decode(errors="replace").strip()
+
+
+async def _stop(proc: asyncio.subprocess.Process) -> None:
+    # Each invocation has its own process group, including child tools.
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+        await asyncio.sleep(0.25)
+        os.killpg(proc.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    # Drain buffered data after a cancelled or over-limit read so asyncio can
+    # resume paused pipes, receive EOF and release the subprocess transport.
+    await asyncio.gather(proc.stdout.read(), proc.stderr.read(), proc.wait())
+
+
+async def run_cli(provider: Provider, prompt: str, cwd: Path) -> str:
+    if not provider.command:
+        raise ProviderError(f"{provider.label} is unavailable. Check your PATH or switch with Ctrl+P.")
+    argv = [prompt if arg == "{prompt}" else arg for arg in provider.command]
+    use_stdin = "{prompt}" not in provider.command
+
+    async def write_prompt() -> None:
+        if use_stdin:
+            try:
+                proc.stdin.write(prompt.encode())
+                await proc.stdin.drain()
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            finally:
+                proc.stdin.close()
+
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            *argv, cwd=cwd, start_new_session=True,
+            stdin=asyncio.subprocess.PIPE if use_stdin else asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+        )
+    except OSError as exc:
+        raise ProviderError(f"Could not start {provider.label}: {exc}") from exc
+    tasks = [asyncio.create_task(op) for op in (
+        _read(proc.stdout), _read(proc.stderr), write_prompt(), proc.wait()
+    )]
+    try:
+        async with asyncio.timeout(TIMEOUT):
+            stdout, stderr, _, code = await asyncio.gather(*tasks)
+    except BaseException as exc:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        await _stop(proc)
+        if isinstance(exc, TimeoutError):
+            raise ProviderError(f"{provider.label} timed out after {TIMEOUT // 60} minutes.") from exc
+        raise
+
+    if code != 0 or not stdout:
+        reason = f"exited {code}" if code else "returned no text"
+        detail = (stderr or stdout)[-600:]
+        raise ProviderError(f"{provider.label} {reason}. {detail}".strip())
+    return stdout

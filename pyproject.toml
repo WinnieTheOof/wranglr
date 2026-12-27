@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "rookery-tui"
+version = "0.1.0"
+description = "One terminal conversation per project, with a choice of orchestrator and workers."
+requires-python = ">=3.11"
+dependencies = ["textual>=8.2,<9"]
+
+[project.scripts]
+rookery = "rookery.__main__:main"
+
+[tool.setuptools]
+packages = ["rookery"]
+
+[tool.setuptools.package-data]
+rookery = ["*.tcss", "skills/*/SKILL.md"]
