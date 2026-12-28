@@ -12,14 +12,17 @@ from textual.widgets import Static, TextArea
 from textual.widgets.option_list import Option
 
 from .engine import Engine, MAX_BATCH, SKILL, Runner
-from .providers import Provider, run_cli
+from .providers import Provider, run_cli, short_model
 from .state import Job, Project, Store, Turn
-from .swarm import Projects, ProviderRow, Swarm
+from .swarm import ProjectTodos, Projects, ProviderRow, Swarm
 from .usage import LOW, Usage, Window, read_usage
 from .widgets import (
     COLORS, DIM, ICE, MINT, MUTED, PAPER, PEACH, RED, AddProject, Approval, Composer,
-    Activity, Details, EditTodo, Handoff, JobView, Link, Picker, Transcript, shorten, status_line,
+    Activity, Details, EditTodo, Handoff, JobView, Link, Picker, ProjectSwitcher,
+    QueueDialog, Transcript, shorten, status_line,
 )
+
+CHORD_HINT = "^T: t Project to-dos · a Add project · g Add Today · h Helper · q Queue · Esc Cancel"
 
 
 class Wranglr(App):
@@ -28,7 +31,7 @@ class Wranglr(App):
     ENABLE_COMMAND_PALETTE = False
     BINDINGS = [
         ("ctrl+n", "add", "Add project"),
-        Binding("ctrl+t", "todo", "Add to-do", priority=True),
+        Binding("ctrl+t", "todo_chord", "To-dos & queue", priority=True),
         ("ctrl+o", "projects", "Projects"),
         ("ctrl+p", "provider", "Orchestrator"),
         ("ctrl+g", "swarm", "Swarm"),
@@ -38,6 +41,7 @@ class Wranglr(App):
         ("f3", "toggle('right')", "Swarm pane"),
         ("f4", "settings", "Settings"),
         ("f5", "usage", "Refresh usage"),
+        ("f6", "toggle_project_todos", "Project to-dos"),
         ("ctrl+r", "roster", "Worker roster"),
         Binding("tab", "cycle(1)", "Next column", priority=True),
         Binding("shift+tab", "cycle(-1)", "Previous column", priority=True),
@@ -52,7 +56,8 @@ class Wranglr(App):
         self.store = store
         self.providers = providers
         self.demo = demo
-        self.engine = Engine(providers, self.changed, self.approve, runner, self.authorize)
+        self.engine = Engine(providers, self.changed, self.approve, runner, self.authorize,
+                             project_changed=self.project_changed)
         self.polling = False
         self.projects = self.store.projects()
         self.current = self.project(path or (self.projects[0].path if self.projects else Path.cwd()))
@@ -62,6 +67,9 @@ class Wranglr(App):
         self.approvals = asyncio.Lock()
         self.hidden = set()
         self.reveal = None
+        self.show_project_todos = False
+        self.ctrl_t_chord = False
+        self._chord_event = None
         self.gamify = self.store.setting("xp", False)
         self.closing = False
 
@@ -76,15 +84,25 @@ class Wranglr(App):
     def label(self, key: str) -> str:
         return self.providers[key].label if key in self.providers else key
 
+    def model_for(self, key: str, explicit: str = "") -> str:
+        provider = self.providers.get(key)
+        fallback = self.engine.models.get(key) or (provider.model if provider else "")
+        return short_model(explicit or fallback)
+
     def compose(self) -> ComposeResult:
         with Horizontal(id="workspace"):
             with Vertical(id="left"):
                 yield Link(Text.assemble(("◥◣ ", PEACH), ("Wranglr", "bold " + PAPER)),
                            lambda: self.action_toggle("left"), id="logo")
-                with Horizontal(classes="section"):
-                    self.todo_header = Link("", self.action_todo)
-                    yield self.todo_header
-                    yield Link("+  ^T", self.action_todo, id="add")
+                with Horizontal(classes="section", id="today-section"):
+                    self.today_header = Link("", self.action_add_global_todo)
+                    yield self.today_header
+                    helper = Link("Helper", lambda: self.draft_today_helper(-1), id="today-helper")
+                    helper.tooltip = "Draft personal-helper prompt for Today (a / Ctrl+T h)"
+                    yield helper
+                    add_today = Link("+", self.action_add_global_todo, id="add")
+                    add_today.tooltip = "Add Today item (+ / Ctrl+T g)"
+                    yield add_today
                 self.project_list = Projects(id="projects")
                 yield self.project_list
                 yield Link("+ Open project    ^N", self.action_add, id="open")
@@ -96,6 +114,18 @@ class Wranglr(App):
                     yield self.badge
                 self.chat = Transcript(id="chat")
                 yield self.chat
+                with Vertical(id="project-todos-drawer"):
+                    with Horizontal(id="project-todos-header"):
+                        self.project_todo_header = Link("", self.action_toggle_project_todos,
+                                                        id="project-todos-title")
+                        yield self.project_todo_header
+                        yield Link("+ Add", self.action_add_project_todo, id="project-todos-add")
+                        yield Link("× F6", self.action_toggle_project_todos, id="project-todos-close")
+                    self.project_todos = ProjectTodos(id="project-todos")
+                    yield self.project_todos
+                self.queue_bar = Link("", self.action_queue, id="queue-bar")
+                self.queue_bar.tooltip = "Click or press Ctrl+T q to manage queued messages"
+                yield self.queue_bar
                 with Vertical(id="compose"):
                     self.editor = Composer(placeholder="Message the orchestrator…",
                                            highlight_cursor_line=False, id="editor")
@@ -119,10 +149,13 @@ class Wranglr(App):
         with Horizontal(id="bar"):
             if self.demo:
                 yield Static(" DEMO ", id="demo")
+            yield Static(CHORD_HINT, id="chord-hint", markup=False)
             for key, label, action in [
                 ("Tab", "Focus", lambda: self.action_cycle(1)),
                 ("F2", "Projects", lambda: self.action_toggle("left")),
                 ("F3", "Swarm", lambda: self.action_toggle("right")),
+                ("F6", "To-dos", self.action_toggle_project_todos),
+                ("^T", "Menu", self.action_todo_chord),
                 ("^P", "Lead", self.action_provider), ("^R", "Workers", self.action_roster),
                 ("F4", "Settings", self.action_settings), ("F1", "Help", self.action_guide),
             ]:
@@ -135,6 +168,8 @@ class Wranglr(App):
         self.editor.focus()
         self.resize_panels()
         self.update_header()
+        self.grow()
+        self.call_after_refresh(self.grow)
         self.chat.anchor()
         self.set_interval(0.15, self.tick)
         if not self.demo and self.store.directory:
@@ -209,6 +244,52 @@ class Wranglr(App):
 
     def on_resize(self, event: events.Resize):
         self.resize_panels(event.size)
+        self.grow()
+        self.call_after_refresh(self.grow)
+
+    def on_key(self, event: events.Key):
+        self.handle_chord_key(event)
+
+    def on_click(self, event: events.Click):
+        self.cancel_chord()
+
+    def cancel_chord(self):
+        if self.ctrl_t_chord:
+            self.ctrl_t_chord = False
+            self.set_class(False, "chord")
+
+    def action_todo_chord(self):
+        if self.ctrl_t_chord:
+            self.cancel_chord()
+            self.action_toggle_project_todos()
+            return
+        self.ctrl_t_chord = True
+        self.set_class(True, "chord")
+        self.notify(CHORD_HINT)
+
+    def handle_chord_key(self, event: events.Key) -> bool:
+        if self._chord_event is event:
+            return True
+        if not self.ctrl_t_chord or len(self.screen_stack) > 1:
+            return False
+        self._chord_event = event
+        key = event.key
+        self.cancel_chord()
+        event.prevent_default()
+        event.stop()
+        if key == "escape":
+            return True
+        if key in ("t", "T", "ctrl+t"):
+            self.action_toggle_project_todos()
+        elif key in ("a", "A"):
+            self.action_add_project_todo()
+        elif key in ("g", "G"):
+            self.action_add_global_todo()
+        elif key in ("h", "H"):
+            self.draft_today_helper(-1)
+        elif key in ("q", "Q"):
+            self.action_queue()
+        return True
 
     def resize_panels(self, size=None):
         width, height = size or self.size
@@ -227,11 +308,22 @@ class Wranglr(App):
         self.set_class(height < 20, "flat")
 
     def focus_chat(self):
+        self.cancel_chord()
         self.reveal = None
         self.resize_panels()
         self.editor.focus()
 
+    def focus_project_todos(self):
+        self.cancel_chord()
+        self.reveal = None
+        self.resize_panels()
+        self.show_project_todos = True
+        self.refresh_project_todos()
+        self.project_todos.focus()
+        self.call_after_refresh(self.project_todos.highlight)
+
     def focus_column(self, side: str):
+        self.cancel_chord()
         self.reveal = side
         self.resize_panels()
         column = self.project_list if side == "left" else self.team
@@ -241,11 +333,17 @@ class Wranglr(App):
         self.call_after_refresh(column.highlight)
 
     def action_cycle(self, step: int):
-        columns = [self.project_list, self.editor, self.team]
+        self.cancel_chord()
+        columns = [self.project_list, self.editor]
+        if self.show_project_todos:
+            columns.append(self.project_todos)
+        columns.append(self.team)
         index = columns.index(self.focused) if self.focused in columns else 1
-        target = columns[(index + step) % 3]
+        target = columns[(index + step) % len(columns)]
         if target is self.editor:
             self.focus_chat()
+        elif target is self.project_todos:
+            self.focus_project_todos()
         else:
             self.focus_column("left" if target is self.project_list else "right")
 
@@ -330,12 +428,16 @@ class Wranglr(App):
             self.editor.load_text(project.draft)
             self.editor.move_cursor(self.editor.document.end)
             self.team.cursor = 0
+            self.project_todos.cursor = 0
             self.project_list.scroll_home(animate=False)
             self.redraw()
+            self.grow()
+            self.call_after_refresh(self.grow)
         self.focus_chat()
 
     def redraw(self):
         self.project_list.refresh(recompose=True)
+        self.project_todos.refresh(recompose=True)
         self.team.refresh(recompose=True)
         self.chat.refresh(recompose=True)
         self.update_header()
@@ -343,17 +445,16 @@ class Wranglr(App):
 
     def update_header(self):
         project = self.current
-        self.update_todo_header()
+        self.update_today_header()
+        self.update_project_todo_header()
+        self.update_queue_bar()
         self.location.update(Text.assemble((project.name + "  ▾", "bold " + PAPER),
                                            ("\n" + shorten(project.path), MUTED)))
         lead = project.turns[-1].lead if project.active else project.lead
         color = COLORS.get(lead, ICE)
         self.provider_button.update(Text.assemble(("◆ ", color),
                                                   (self.label(lead) + " ▾", PAPER)))
-        if project.active:
-            self.send_button.update(Text(" ■  Stop  ^X ", "bold " + RED))
-        else:
-            self.send_button.update(Text(" Send  ↵ ", "bold #15161e on " + PEACH))
+        self.update_send_button()
         turn = project.turns[-1] if project.turns else None
         if turn:
             self.badge.update(status_line(turn))
@@ -373,6 +474,41 @@ class Wranglr(App):
         count = len(turn.assignments) if turn else 0
         self.swarm_header.update(Text.assemble(("Swarm", "bold " + PAPER),
                                                 (f"  {count}", MUTED), ("   ^G", DIM)))
+
+    def update_send_button(self):
+        if not hasattr(self, "send_button") or not self.send_button.is_mounted:
+            return
+        if self.current.active:
+            if self.editor.text.strip():
+                self.send_button.update(Text(" Queue  ↵ ", "bold #15161e on " + PEACH))
+            else:
+                self.send_button.update(Text(" ■  Stop  ^X ", "bold " + RED))
+        else:
+            self.send_button.update(Text(" Send  ↵ ", "bold #15161e on " + PEACH))
+
+    def update_queue_bar(self, *, refresh_dialog: bool = True):
+        if not hasattr(self, "queue_bar") or not self.queue_bar.is_mounted:
+            return
+        queue = self.current.queue
+        self.queue_bar.display = bool(queue)
+        if queue:
+            first = " ".join(queue[0].split())
+            if len(first) > 60:
+                first = first[:59] + "…"
+            self.queue_bar.update(Text.assemble(
+                (f"Queued ({len(queue)})", "bold " + PEACH),
+                ("  ·  " + first, MUTED),
+                ("   ^T q", DIM),
+            ))
+        if refresh_dialog and len(self.screen_stack) > 1 and isinstance(self.screen, QueueDialog):
+            self.screen.refresh_queue()
+
+    def project_changed(self, project: Project):
+        self.store.visit(project)
+        if self.closing:
+            return
+        if project is self.current:
+            self.refresh_project_todos()
 
     def tick(self):
         if not self.current.active:
@@ -401,59 +537,205 @@ class Wranglr(App):
             self.unread.add(project.path)
             self.project_list.refresh(recompose=True)
 
-    def update_todo_header(self):
-        items = self.current.todos
-        line = Text("TO-DO", MUTED)
+    def update_today_header(self):
+        items = self.store.global_todos()
+        line = Text("TODAY", MUTED)
         if items:
             done = sum(item.done for item in items)
-            line.append(f"  {done}/{len(items)}", MINT if done == len(items) else DIM)
-        self.todo_header.update(line)
+            line.append(f" {done}/{len(items)}", MINT if done == len(items) else DIM)
+        self.today_header.update(line)
 
-    def action_todo(self):
-        self.edit_todo(-1)
+    def action_add_global_todo(self):
+        self.cancel_chord()
+        self.edit_global_todo(-1)
 
-    def edit_todo(self, index: int):
+    def edit_global_todo(self, index: int):
+        items = self.store.global_todos()
+        if index >= len(items):
+            return
         def finish(result):
             if result:
                 action, text = result
                 if action == "delete":
-                    self.delete_todo(index)
+                    self.delete_global_todo(index)
                 else:
-                    self.change_todo(action, index, text)
-        initial = self.current.todos[index].text if index >= 0 else ""
-        self.push_screen(EditTodo(initial), finish)
+                    self.change_global_todo(action, index, text)
+        initial = items[index].text if index >= 0 else ""
+        title = "Edit Today item" if initial else "Add Today item"
+        self.push_screen(EditTodo(initial, title, "Global · shared across projects"), finish)
 
-    def delete_todo(self, index: int):
+    def delete_global_todo(self, index: int):
+        items = self.store.global_todos()
+        if not 0 <= index < len(items):
+            return
         def confirm(choice):
             if choice == 1:
-                self.change_todo("delete", index)
-        self.push_screen(Picker("Delete to-do?", [Option("Keep"), Option("Delete")],
-                                note=self.current.todos[index].text), confirm)
+                self.change_global_todo("delete", index)
+        self.push_screen(Picker("Delete Today item?", [Option("Keep"), Option("Delete")],
+                                note=items[index].text), confirm)
 
-    def change_todo(self, action, index, text=""):
-        self.current.update_todo(action, index, text)
-        self.store.visit(self.current)
-        self.update_todo_header()
-        n = len(self.current.todos)
-        self.project_list.cursor = n - 1 if action == "add" else max(0, min(index, n - 1))
+    def change_global_todo(self, action: str, index: int, text: str = ""):
+        items = self.store.update_global_todo(action, index, text)
+        self.update_today_header()
+        n = len(items)
+        if action == "add":
+            self.project_list.cursor = n - 1
+        elif action == "delete":
+            total = n + len(self.projects)
+            self.project_list.cursor = max(0, min(index, total - 1))
+        else:
+            self.project_list.cursor = max(0, min(index, max(0, n - 1)))
         self.project_list.refresh(recompose=True)
 
+    def draft_today_helper(self, selected_index: int = -1):
+        self.cancel_chord()
+        items = self.store.global_todos()
+        if 0 <= selected_index < len(items):
+            selected = items[selected_index]
+            lines = [f"Help me tackle this Today item:\n- {selected.text}"]
+            others = [item.text for i, item in enumerate(items)
+                      if i != selected_index and not item.done]
+            if others:
+                lines.append("Other open Today items:\n" + "\n".join(f"- {t}" for t in others))
+            lines.append("Suggest concrete next steps and help me make progress.")
+            prompt = "\n\n".join(lines)
+        else:
+            open_items = [item.text for item in items if not item.done]
+            if open_items:
+                prompt = (
+                    "Help me plan and tackle my Today list:\n"
+                    + "\n".join(f"- {t}" for t in open_items)
+                    + "\n\nPrioritize these, suggest concrete next steps, and help me get started."
+                )
+            else:
+                prompt = "Help me plan my Today list and decide the highest-priority next steps."
+        existing = self.editor.text
+        text = f"{existing}\n\n{prompt}" if existing.strip() else prompt
+        self.editor.load_text(text)
+        self.editor.move_cursor(self.editor.document.end)
+        self.current.draft = text
+        self.grow()
+        self.call_after_refresh(self.grow)
+        self.focus_chat()
+        self.notify("Drafted Today helper prompt · Enter to send")
+
+    def update_project_todo_header(self):
+        drawer = self.query_one("#project-todos-drawer")
+        drawer.display = self.show_project_todos
+        items = self.current.todos
+        line = Text("PROJECT TO-DO", MUTED)
+        if items:
+            done = sum(item.done for item in items)
+            line.append(f"  {done}/{len(items)}", MINT if done == len(items) else DIM)
+        self.project_todo_header.update(line)
+
+    def refresh_project_todos(self):
+        self.update_project_todo_header()
+        self.project_todos.refresh(recompose=True)
+
+    def action_toggle_project_todos(self):
+        self.cancel_chord()
+        self.show_project_todos = not self.show_project_todos
+        self.refresh_project_todos()
+        if self.show_project_todos:
+            self.project_todos.focus()
+            self.call_after_refresh(self.project_todos.highlight)
+        elif self.focused is self.project_todos:
+            self.focus_chat()
+
+    def action_add_project_todo(self):
+        self.cancel_chord()
+        self.show_project_todos = True
+        self.refresh_project_todos()
+        self.edit_project_todo(-1)
+
+    def edit_project_todo(self, index: int):
+        if index >= len(self.current.todos):
+            return
+        def finish(result):
+            if result:
+                action, text = result
+                if action == "delete":
+                    self.delete_project_todo(index)
+                else:
+                    self.change_project_todo(action, index, text)
+        initial = self.current.todos[index].text if index >= 0 else ""
+        title = "Edit project to-do" if initial else "Add project to-do"
+        self.push_screen(EditTodo(initial, title, self.current.name), finish)
+
+    def delete_project_todo(self, index: int):
+        if not 0 <= index < len(self.current.todos):
+            return
+        def confirm(choice):
+            if choice == 1:
+                self.change_project_todo("delete", index)
+        self.push_screen(Picker("Delete project to-do?", [Option("Keep"), Option("Delete")],
+                                note=self.current.todos[index].text), confirm)
+
+    def change_project_todo(self, action: str, index: int, text: str = ""):
+        self.current.update_todo(action, index, text)
+        self.store.visit(self.current)
+        n = len(self.current.todos)
+        if action == "add":
+            self.show_project_todos = True
+            self.project_todos.cursor = n - 1
+        else:
+            self.project_todos.cursor = max(0, min(index, max(0, n - 1)))
+        self.refresh_project_todos()
+
+    def action_queue(self):
+        self.cancel_chord()
+        self.push_screen(QueueDialog(self.current))
+
     def action_projects(self):
-        items = [Option(Text.assemble((p.name, "bold " + PAPER),
-                                     ("   " + shorten(p.path), MUTED))) for p in self.projects]
-        items.append(Option("+ Open project"))
-        def choose(index):
-            if index == len(self.projects):
+        def choose(result):
+            if result == "add":
                 self.action_add()
-            elif index is not None:
-                self.select(self.projects[index])
-        self.push_screen(Picker("Projects", items, self.projects.index(self.current)), choose)
+            elif isinstance(result, Project):
+                self.select(result)
+        self.push_screen(ProjectSwitcher(self.projects, self.current), choose)
 
     def action_add(self):
         def choose(path):
             if path:
                 self.select(self.project(path))
-        self.push_screen(AddProject(self.current.path.parent), choose)
+        self.push_screen(AddProject(self.current.path, [p.path for p in self.projects]), choose)
+
+    def remove_project(self, project: Project):
+        if project not in self.projects:
+            return
+        if project.active or project.path in self.running:
+            self.notify("Stop this project's active run before removing it.", severity="warning")
+            return
+        if len(self.projects) <= 1:
+            self.notify("Cannot remove the last open project.", severity="warning")
+            return
+
+        def confirm(choice):
+            if choice != 1 or project not in self.projects:
+                return
+            if project.active or project.path in self.running:
+                self.notify("Stop this project's active run before removing it.", severity="warning")
+                return
+            if len(self.projects) <= 1:
+                self.notify("Cannot remove the last open project.", severity="warning")
+                return
+            index = self.projects.index(project)
+            self.store.remove_project(project.path)
+            self.projects.pop(index)
+            self.unread.discard(project.path)
+            if project is self.current:
+                replacement = self.projects[min(index, len(self.projects) - 1)]
+                self.select(replacement)
+            else:
+                todos = len(self.store.global_todos())
+                self.project_list.cursor = min(self.project_list.cursor, todos + len(self.projects) - 1)
+                self.project_list.refresh(recompose=True)
+            self.notify(f"Removed {project.name}.")
+
+        note = (f"{project.name}  ·  {shorten(project.path)}\n"
+                "Removes saved thread history from Wranglr. Files on disk are untouched.")
+        self.push_screen(Picker("Remove project?", [Option("Keep"), Option("Remove")], note=note), confirm)
 
     def action_provider(self):
         if self.current.active:
@@ -464,7 +746,9 @@ class Wranglr(App):
         for key, provider in self.providers.items():
             color = COLORS.get(key, ICE)
             suffix = "  ✓" if self.current.lead == key else ""
-            detail = "@" + key if provider.command else "CLI unavailable"
+            model = self.model_for(key)
+            tag = f"@{key} · {model}" if model else f"@{key}"
+            detail = tag if provider.command else f"{tag} · CLI unavailable"
             line = Text.assemble(("◆  ", color), (provider.label, "bold " + PAPER),
                                  ("   " + detail, MUTED), (suffix, MINT))
             options.append(Option(line, disabled=not provider.command))
@@ -498,14 +782,20 @@ class Wranglr(App):
                      "An @mention enables that provider for one turn. For instant dispatch, "
                      "write one @provider: task per line.\n\n")
         for keys, label in [
-            ("Tab / Shift+Tab", "Cycle columns"), ("Esc", "Return to chat"),
-            ("↑↓ / k j", "Move through a sidebar"), ("Enter", "Open selected item or send"),
-            ("← → / h l", "Fold or expand a branch"), ("Space", "Toggle branch or worker"),
-            ("F2 / F3", "Projects / swarm sidebar"), ("F4", "Settings and quota handoffs"),
+            ("Tab / Shift+Tab", "Cycle columns and open project to-do drawer"),
+            ("Esc", "Return to chat, cancel Ctrl+T chord, or close dialog"),
+            ("↑↓ / k j", "Move through a sidebar or drawer"),
+            ("Enter", "Open selected item, send, or queue while running"),
+            ("← → / h l", "Fold or expand a branch"), ("Space", "Toggle item, branch, or worker"),
+            ("F2 / F3 / F6", "Projects / swarm sidebar / project to-do drawer"),
+            ("F4", "Settings and quota handoffs"),
             ("F5", "Refresh 5h / 7d remaining. — means unknown."),
             ("Ctrl+O / N", "Switch / open project"), ("Ctrl+P", "Choose orchestrator"),
-            ("Ctrl+T", "Add a project to-do"),
-            ("Space / e / d", "Toggle, edit or delete the selected to-do"),
+            ("Ctrl+T t / ^T", "Toggle bottom project to-do drawer"),
+            ("Ctrl+T a / g", "Add project to-do / add global Today item"),
+            ("Ctrl+T h / q", "Draft Today helper prompt / open queued messages"),
+            ("a / + / e / d", "Today helper, add, edit or delete; d removes project"),
+            ("Queue dialog", "d Delete, c Clear, Enter Send next when idle"),
             ("Ctrl+R", "Worker roster"), ("Ctrl+G", "Activity. Tab through agents to ask a lead."),
             ("Ctrl+B", "Toggle both sidebars"), ("PgUp / Dn", "Scroll chat"),
             ("Ctrl+J", "New line"), ("Ctrl+X", "Stop this run"), ("Ctrl+Q", "Stop all runs and quit"),
@@ -517,6 +807,7 @@ class Wranglr(App):
         if not self.editor.text.strip():
             self.editor.load_text(request)
             self.editor.move_cursor(self.editor.document.end)
+            self.grow()
         self.focus_chat()
 
     def adjust(self, key: str, delta: int | None = None):
@@ -542,7 +833,11 @@ class Wranglr(App):
 
     @on(TextArea.Changed)
     def grow(self):
-        self.editor.styles.height = min(5, max(2, self.editor.wrapped_document.height))
+        if not hasattr(self, "editor") or not self.editor.is_mounted:
+            return
+        minimum = 2 if self.has_class("flat") else 3
+        self.editor.styles.height = min(10, max(minimum, self.editor.wrapped_document.height))
+        self.update_send_button()
 
     async def approve(self, project: Project, jobs: list[Job]) -> bool:
         return await self.confirm_turn(Approval(project, jobs))
@@ -559,8 +854,35 @@ class Wranglr(App):
             await self.push_screen(dialog, resolve)
             return await result
 
+    def can_start_turn(self, project: Project) -> str | None:
+        if project.lead not in self.engine.available:
+            return "unavailable"
+        if not self.demo and not project.path.is_dir():
+            return "Project directory missing. Open another with Ctrl+N."
+        return None
+
+    def start_turn(self, project: Project, request: str) -> bool:
+        error = self.can_start_turn(project)
+        if error == "unavailable":
+            if project is self.current:
+                self.action_provider()
+            return False
+        if error:
+            if project is self.current:
+                self.notify(error, severity="error")
+            return False
+        turn = Turn(request, project.lead)
+        project.turns.append(turn)
+        self.store.save(project, turn)
+        if project is self.current:
+            self.redraw()
+        else:
+            self.project_list.refresh(recompose=True)
+        self.running[project.path] = asyncio.create_task(self.run_turn(project, turn))
+        return True
+
     def send_or_stop(self):
-        if self.current.active:
+        if self.current.active and not self.editor.text.strip():
             self.action_stop()
         else:
             self.submit()
@@ -571,22 +893,27 @@ class Wranglr(App):
         if not request:
             return
         if project.active:
-            self.notify("Still working. Your draft will stay here.")
+            project.enqueue(request)
+            project.draft = ""
+            self.editor.load_text("")
+            self.grow()
+            self.focus_chat()
+            self.update_queue_bar()
+            self.update_send_button()
+            self.notify(f"Queued ({len(project.queue)}) · Ctrl+T q to manage")
             return
-        if project.lead not in self.engine.available:
+        error = self.can_start_turn(project)
+        if error == "unavailable":
             self.action_provider()
             return
-        if not self.demo and not project.path.is_dir():
-            self.notify("Project directory missing. Open another with Ctrl+N.", severity="error")
+        if error:
+            self.notify(error, severity="error")
             return
-        turn = Turn(request, project.lead)
-        project.turns.append(turn)
         project.draft = ""
         self.editor.load_text("")
+        self.grow()
         self.focus_chat()
-        self.store.save(project, turn)
-        self.redraw()
-        self.running[project.path] = asyncio.create_task(self.run_turn(project, turn))
+        self.start_turn(project, request)
 
     async def run_turn(self, project, turn):
         try:
@@ -595,7 +922,17 @@ class Wranglr(App):
             turn.stop(f"Run failed: {exc}", "failed")
             self.changed(project, turn)
         finally:
-            self.running.pop(project.path, None)
+            if self.running.get(project.path) is asyncio.current_task():
+                self.running.pop(project.path, None)
+            if (not self.closing and turn.status != "stopped"
+                    and project.queue and project in self.projects
+                    and not project.active and self.can_start_turn(project) is None):
+                next_request = project.dequeue()
+                if next_request is not None:
+                    self.start_turn(project, next_request)
+            elif not self.closing and project is self.current:
+                self.update_queue_bar()
+                self.update_send_button()
 
     def action_stop(self):
         task = self.running.get(self.current.path)

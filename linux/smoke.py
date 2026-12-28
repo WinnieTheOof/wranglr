@@ -62,10 +62,23 @@ with tempfile.TemporaryDirectory() as home:
     root = Path(home)
     term = Terminal("--demo", root=root)
     term.expect("Wranglr")
+    term.expect("TODAY")
+    term.expect("gpt-5.3-codex")
+    term.expect("Review pull")
+    term.expect("claude-sonnet-4")
     term.expect("Indexing")
+    term.expect("gemini-2.5-pro")
     term.expect("18%")
+    term.send("\x10")
+    term.expect("Choose orchestrator")
+    term.expect("gpt-5.3-codex")
+    term.expect("claude-sonnet-4")
+    term.expect("gemini-2.5-pro")
+    term.send("\x1b")
+    term.expect("does Atlas build its search index?")
     term.send("\tj\r")
     term.expect("Swarm activity")
+    term.expect("@claude · claude-sonnet-4")
     term.expect("Ask this lead")
     term.send("What next?\r")
     term.expect("touches every row")
@@ -84,8 +97,12 @@ with tempfile.TemporaryDirectory() as home:
     term.expect("PROVIDERS")
     term.send("\x1b\x0f")
     term.expect("Switch project")
-    term.send("j\r")
+    term.send("\x1bOB\r")  # Down
     term.expect("What should the team tackle?")
+    term.send("\x1bOQ")  # F2 reveals left sidebar on beacon to verify global TODAY is shared.
+    term.expect("TODAY")
+    term.expect("Review pull")
+    term.send("\x1b")  # Back to chat.
     term.send("\x1bOS")  # F4
     term.expect("Quota handoffs")
     term.send("\r")
@@ -94,7 +111,7 @@ with tempfile.TemporaryDirectory() as home:
     term.expect("Choose an enabled provider")
     term.quit()
     assert not (root / "wranglr/chat.sqlite3").exists()
-    print("OK · demo, lead follow-up, quota handoff, resize and navigation")
+    print("OK · demo, models in swarm/picker/details, global TODAY, lead follow-up, quota handoff, resize and navigation")
 
     term = Terminal("--demo", root=root)
     term.expect("18%")
@@ -161,29 +178,262 @@ print(json.dumps({"event":"result", "result":{
 
     term = Terminal(str(root), root=root)
     term.expect("Agy answered successfully")
+    # Verify Ctrl+T chord hint, Esc cancel, and global TODAY add/toggle/edit/delete/helper.
     term.send("draft stays\x14")
-    term.expect("Add to-do")
-    term.send("Check keyboard\r")
-    term.expect("Check keyboard")
-    term.send("\x1b[Zk ")  # Shift+Tab focuses the active project, k selects the to-do.
+    term.expect("^T: t Project to-dos · a Add project · g Add Today · h Helper · q Queue · Esc Cancel")
+    term.send("\x1b")
+    term.expect("Tab Focus")
+    term.send("\x14g")
+    term.expect("Add Today item")
+    term.send("Ship release\r")
+    term.expect("Ship release")
+    term.send("\x1b[Zk ")  # Shift+Tab focuses Projects, k selects the global Today item, Space toggles.
     term.expect("1/1")
     term.send("e")
-    term.expect("Edit to-do")
-    term.send("\x15Check arrows\r")
-    term.expect("arrows")
-    term.send("d")
-    term.expect("Delete to-do?")
+    term.expect("Edit Today item")
+    term.send("\x15Ship v2\r")
+    term.expect("v2")
+    term.send("a")  # Draft personal-helper prompt for selected Today item and focus chat.
+    term.expect("Help me tackle this Today item:")
+    term.expect("Drafted Today helper prompt")
+    term.send("\x15\x1b[Zkd")
+    term.expect("Delete Today item?")
     term.send("\x1b\x1b")
     term.expect("Tab Focus")
+    term.send("\x14h")  # Ctrl+T h drafts Today helper prompt and focuses chat.
+    term.expect("Drafted Today helper prompt")
+    term.quit()
+    with sqlite3.connect(config / "chat.sqlite3") as db:
+        value, = db.execute("SELECT value FROM settings WHERE key=?", ("global_todos",)).fetchone()
+        assert json.loads(value) == [{"text": "Ship v2", "done": True}]
+    term = Terminal(str(root), root=root)
+    term.expect("Ship v2")
+    term.send("\x1b[Zkd")
+    term.expect("Delete Today item?")
+    term.send("j\r")
+    term.expect("Add Today item")
+    term.quit()
+    print("OK · Ctrl+T chord, global TODAY CRUD, persistence and personal helper")
+
+    # Bottom PROJECT TO-DO drawer (Ctrl+T a/t, F6, CRUD, and agent wranglr-todos update).
+    todo_bot = root / "tools/todo-bot"
+    todo_bot.write_text("#!" + sys.executable + "\n" + r'''
+import json, sys
+prompt = sys.stdin.read()
+print("Updated your project to-dos.\n\n```wranglr-todos\n"
+      + json.dumps([{"action": "done", "index": 0}, {"action": "add", "text": "Agent follow-up"}])
+      + "\n```")
+''')
+    todo_bot.chmod(0o700)
+    (config / "providers.toml").write_text(
+        '[providers.local]\ncommand = ["/bin/sh", "-c", "read line; echo offline-report"]\n'
+        '[providers.todobot]\nlabel = "TodoBot"\nmodel = "todo-model-1"\n'
+        f'command = ["{todo_bot}"]\n'
+    )
+    term = Terminal(str(root), root=root)
+    term.expect("Agy answered successfully")
+    term.send("keep draft\x14a")
+    term.expect("Add project to-do")
+    term.send("Check keyboard\r")
+    term.expect("PROJECT TO-DO")
+    term.expect("Check keyboard")
+    # Focus bottom PROJECT TO-DO drawer via Tab from chat, toggle/edit/delete/add.
+    term.send("\t ")
+    term.expect("1/1")
+    term.send("e")
+    term.expect("Edit project to-do")
+    term.send("\x15Check arrows\r")
+    term.expect("arrows")
+    term.send(" ")  # Uncheck so agent can mark it done.
+    term.expect("0/1")
+    term.send("\x1b[17~")  # F6 hides bottom PROJECT TO-DO drawer and returns to chat.
+    term.expect("Tab Focus")
+    term.send("\x14\x14")  # Ctrl+T Ctrl+T re-opens and focuses bottom PROJECT TO-DO drawer.
+    term.expect("PROJECT TO-DO")
+    term.send("\x1b")  # Esc returns to chat.
+    # Switch lead to TodoBot (rank 3, index 2 after agy and local) and verify wranglr-todos updates drawer + sqlite.
+    term.send("\x10")
+    term.expect("Choose orchestrator")
+    term.expect("todo-model-1")
+    term.send("jj\r")
+    term.expect("TodoBot ▾")
+    term.send("\x15Run todo update\r")
+    term.expect("Updated your project to-dos.")
+    term.expect("1/2")
+    term.expect("Agent follow-up")
     term.quit()
     with sqlite3.connect(config / "chat.sqlite3") as db:
         value, = db.execute("SELECT value FROM settings WHERE key=?", ("todos:" + str(root),)).fetchone()
-        assert json.loads(value) == [{"text": "Check arrows", "done": True}]
-    term = Terminal(str(root), root=root)
-    term.expect("Check arrows")
-    term.send("\x1b[Zkd")
-    term.expect("Delete to-do?")
-    term.send("j\r")
-    term.expect("Add a to-do")
+        assert json.loads(value) == [
+            {"text": "Check arrows", "done": True},
+            {"text": "Agent follow-up", "done": False},
+        ], value
+    print("OK · bottom PROJECT TO-DO drawer, F6/Ctrl+T toggle, CRUD and agent wranglr-todos updates")
+
+    # Growing prompt box + Up/Down line movement + message queueing (Queue ↵, strip, QUEUE dialog, auto-dequeue, cancel).
+    gate1 = root / "gate1"
+    gate2 = root / "gate2"
+    started1 = root / "started1"
+    started2 = root / "started2"
+    qbot = root / "tools/qbot"
+    qbot.write_text("#!" + sys.executable + "\n" + f'''
+import json, pathlib, sys, time
+prompt = sys.stdin.read()
+req = json.loads(prompt.splitlines()[-1])["request"]
+if "FIRST_TASK" in req:
+    pathlib.Path({str(started1)!r}).write_text("1")
+    while not pathlib.Path({str(gate1)!r}).exists():
+        time.sleep(0.05)
+    print("DONE_FIRST")
+elif "CANCEL_TASK" in req:
+    pathlib.Path({str(started2)!r}).write_text("1")
+    while not pathlib.Path({str(gate2)!r}).exists():
+        time.sleep(0.05)
+    print("DONE_CANCEL")
+else:
+    print("ECHO:" + req.replace("\\n", "|"))
+''')
+    qbot.chmod(0o700)
+    qproj = root / "qproj"
+    qproj.mkdir()
+    (config / "providers.toml").write_text(
+        f'[providers.qbot]\nlabel = "QBot"\nmodel = "qbot-v1"\ncommand = ["{qbot}"]\n'
+    )
+    term = Terminal(str(qproj), root=root)
+    term.expect("Message the orchestrator")
+    term.send("\x10j\r")
+    term.expect("QBot ▾")
+    # Multi-line growing prompt: bracketed paste of 5 lines must show row1..row5 simultaneously (would clip at height <= 3).
+    term.send("\x1b[200~row1\nrow2\nrow3\nrow4\nrow5\x1b[201~")
+    term.expect("row1")
+    term.expect("row5")
+    # Ctrl+J newline + Up/Down line movement in multi-line draft.
+    term.send("\nrow6\x1bOA\x1bOA\x1bOA-mid\x1bOB-end\r")  # Up 3x to row3, insert -mid, Down to row4, insert -end, Enter send.
+    term.expect("ECHO:row1|row2|row3-mid|row4-end|row5|row6")
+
+    # Queueing while busy: Queue ↵, Queued (N) strip, QUEUE dialog delete, auto-dequeue on completion.
+    term.send("FIRST_TASK\r")
+    end = time.monotonic() + 10
+    while not started1.exists() and time.monotonic() < end:
+        time.sleep(0.05)
+    assert started1.exists(), "First task did not start"
+    term.expect("Stop ^X")
+    term.send("SECOND_TASK")
+    term.expect("Queue ↵")
+    term.send("\r")
+    term.expect("Queued (1)")
+    term.expect(" · SECOND_TASK")
+    term.send("DROP_ME")
+    term.expect("DROP_ME")
+    term.send("\r")
+    term.expect("Message the orchestrator…")
+    term.send("THIRD_TASK")
+    term.expect("THIRD_TASK")
+    term.send("\r")
+    term.expect("Message the orchestrator…")
+    term.send("\x14q")  # Open QUEUE dialog.
+    term.expect("Queued messages")
+    term.expect("SECOND_TASK")
+    term.expect("DROP_ME")
+    term.expect("THIRD_TASK")
+    term.send("jd")  # Select second item (DROP_ME) and delete it.
+    term.expect("THIRD_TASK")
+    term.send("\x1b")  # Close QUEUE dialog.
+    gate1.write_text("go")
+    term.expect("DONE_FIRST")
+    term.expect("ECHO:SECOND_TASK")
+    term.expect("ECHO:THIRD_TASK")
+
+    # Cancel via Ctrl+X must NOT auto-run queued item; Enter in QUEUE dialog runs it when idle.
+    term.send("CANCEL_TASK\r")
+    end = time.monotonic() + 10
+    while not started2.exists() and time.monotonic() < end:
+        time.sleep(0.05)
+    assert started2.exists(), "Cancel task did not start"
+    term.expect("Stop ^X")
+    term.send("AFTER_STOP")
+    term.expect("AFTER_STOP")
+    term.send("\r")
+    term.expect("Queued (1)")
+    term.expect(" · AFTER_STOP")
+    term.send("\x18")  # Ctrl+X cancels active run.
+    term.expect("Stopped.")
+    term.send("\x14q")  # Open QUEUE dialog while idle; AFTER_STOP must still be queued.
+    term.expect("Idle · Enter runs the next queued message")
+    term.expect("AFTER_STOP")
+    term.send("\r")  # Run AFTER_STOP.
+    term.expect("ECHO:AFTER_STOP")
+
+    # Verify QUEUE dialog clear (c).
+    started2.unlink()
+    term.send("CANCEL_TASK\r")
+    end = time.monotonic() + 10
+    while not started2.exists() and time.monotonic() < end:
+        time.sleep(0.05)
+    assert started2.exists(), "Second cancel task did not start"
+    term.expect("Stop ^X")
+    term.send("CLEAR_A")
+    term.expect("CLEAR_A")
+    term.send("\r")
+    term.expect("Queued (1)")
+    term.expect(" · CLEAR_A")
+    term.send("CLEAR_B")
+    term.expect("CLEAR_B")
+    term.send("\r")
+    term.expect("Message the orchestrator…")
+    term.send("\x18")
+    term.expect("Stopped.")
+    term.send("\x14qc")  # Open QUEUE dialog and clear all items.
+    term.expect("No queued messages.")
+    term.send("\x1b")
     term.quit()
-    print("OK · editing, toggling, restoring and deleting a to-do")
+    print("OK · growing prompt, Up/Down movement, message queueing, QUEUE dialog and auto-dequeue")
+
+    workspace = root / "picker"
+    first = workspace / "first"
+    second = workspace / "Projects/bluejay-kitchen"
+    first.mkdir(parents=True)
+    (second / ".git").mkdir(parents=True)
+    term = Terminal(str(first), root=workspace)
+    term.expect("No tasks yet")
+    term.send("first draft\x0e")
+    term.expect("Open project")
+    term.send("bljk")
+    term.expect("bluejay-kitchen")
+    term.expect("~/Projects/bluejay-kitchen")
+    term.send("\r")
+    term.expect("bluejay-kitchen  ▾")
+    term.send("second draft\x0e")
+    term.expect("Open project")
+    term.send("~/missing-987654321\r")
+    term.expect("Choose an existing project directory.")
+    term.send("\x15frst")
+    term.expect("~/first")
+    term.send("\r")
+    term.expect("first draft")
+    print("OK · fuzzy discovery, opening and retry after an invalid directory")
+
+    term.send("\x0f")
+    term.expect("Switch project")
+    term.send("bljk\r")
+    term.expect("second draft")
+    term.send("\x1b[Zkd")  # Focus Projects, move to first, remove it.
+    term.expect("Remove project?")
+    term.send("j\r")
+    term.expect("bluejay-kitchen")  # Wait for sidebar to shift after removal.
+    term.send("\x1b\x01keep ")
+    term.expect("keep second draft")
+    term.send("\x0f")
+    term.expect("Switch project")
+    term.send("frst")
+    term.expect("+ Open project")
+    term.send("\x1b")
+    term.quit()
+    assert first.is_dir()
+    print("OK · fuzzy switching, removing an inactive project and retaining its neighbor's draft")
+
+    env = dict(os.environ, HOME=str(workspace), XDG_STATE_HOME=str(workspace))
+    for flag in ("-l", "--list"):
+        listing = subprocess.check_output([sys.argv[1], flag], env=env, text=True)
+        assert len(listing.splitlines()) == 1 and "~/Projects/bluejay-kitchen" in listing, listing
+    print("OK · -l and --list")

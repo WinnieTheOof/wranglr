@@ -30,18 +30,47 @@ def quota_error(text: str) -> bool:
         r"(?:weekly|5h|five.hour) (?:rate )?limit (?:reached|exceeded)", text, re.I))
 
 
+def _first_str(*values) -> str:
+    for value in values:
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return ""
+
+
+def _nested_model(event: dict, *keys: str) -> str:
+    for key in keys:
+        part = event.get(key)
+        if isinstance(part, dict):
+            name = _first_str(part.get("model"))
+            if name:
+                return name
+    return ""
+
+
 class Stream:
-    def __init__(self, activity: Callable[[str], None], usage: Callable = lambda _: None):
+    def __init__(self, activity: Callable[[str], None], usage: Callable = lambda _: None,
+                 model: Callable[[str], None] = lambda _: None):
         self.emit = activity
         self.usage = usage
+        self.on_model = model
+        self.model = ""
         self.limited = False
         self.text = ""
         self.error = ""
 
+    def _report_model(self, name) -> None:
+        cleaned = _first_str(name)
+        if cleaned and cleaned != self.model:
+            self.model = cleaned
+            self.on_model(cleaned)
+
     def agy(self, event: dict) -> None:
         # Agy sends deltas, tool records and a separate, authoritative result.
         # Never pass an unfinished response to the delegation parser.
-        if event["event"] == "step_update":
+        kind = event.get("event")
+        payload = event.get(kind) if isinstance(kind, str) and isinstance(event.get(kind), dict) else {}
+        self._report_model(_first_str(payload.get("model"), payload.get("model_name"), event.get("model")))
+        if kind == "step_update":
             step = event.get("step_update") or {}
             if step.get("step_type") != "tool":
                 return
@@ -68,6 +97,15 @@ class Stream:
             self.agy(event)
             return
         kind = event.get("type")
+        model_name = _first_str(
+            event.get("model"),
+            _nested_model(event, "init", "message", "thread", "turn", "item", "session"),
+        )
+        if not model_name and kind == "result":
+            usage_map = event.get("modelUsage")
+            if isinstance(usage_map, dict):
+                model_name = _first_str(*usage_map.keys())
+        self._report_model(model_name)
         if "rate_limits" in event or kind == "rate_limit_event":
             self.usage(event)
         if kind == "rate_limit_event":

@@ -38,6 +38,36 @@ class Provider:
     label: str
     command: tuple[str, ...] = ()
     streaming: bool = False
+    model: str = ""
+
+
+def extract_command_model(command) -> str:
+    args = list(command or ())
+    model = ""
+    for i, arg in enumerate(args):
+        if not isinstance(arg, str):
+            continue
+        if arg == "--":
+            break
+        if arg in ("-m", "--model") and i + 1 < len(args):
+            candidate = args[i + 1]
+            if isinstance(candidate, str) and candidate.strip() and not candidate.startswith("-"):
+                model = candidate.strip()
+        elif arg.startswith("--model="):
+            candidate = arg.split("=", 1)[1].strip()
+            if candidate:
+                model = candidate
+    return model
+
+
+def short_model(name: str) -> str:
+    value = (name or "").strip()
+    if not value:
+        return ""
+    parts = [part for part in value.split("/") if part]
+    if not parts:
+        return ""
+    return re.sub(r"-\d{8}$", "", parts[-1])
 
 
 def executable(name: str) -> str | None:
@@ -62,7 +92,8 @@ def discover(config: Path) -> dict[str, Provider]:
     providers = {}
     for key, (label, *flags) in BUILTINS.items():
         binary = executable(key)
-        providers[key] = Provider(label, (binary, *flags) if binary else (), streaming=True)
+        command = (binary, *flags) if binary else ()
+        providers[key] = Provider(label, command, streaming=True, model=extract_command_model(command))
 
     if config.exists():
         entries = tomllib.loads(config.read_text()).get("providers", {})
@@ -77,8 +108,13 @@ def discover(config: Path) -> dict[str, Provider]:
                     or not argv or not all(isinstance(s, str) for s in argv)
                     or not argv[0] or argv[0] == "{prompt}"):
                 raise ValueError(f"Expected a label and non-empty command array for {key}")
+            model = entry.get("model", "")
+            if not isinstance(model, str):
+                raise ValueError(f"Expected a string model for {key}")
+            model = model.strip() or extract_command_model(argv)
             binary = shutil.which(os.path.expanduser(argv[0]))
-            providers[key] = Provider(label, (os.path.abspath(binary), *argv[1:]) if binary else ())
+            providers[key] = Provider(label, (os.path.abspath(binary), *argv[1:]) if binary else (),
+                                      model=model)
     return providers
 
 
@@ -117,6 +153,7 @@ def _agy_hint(message: str) -> str:
 async def run_cli(provider: Provider, prompt: str, cwd: Path, *,
                   activity: Callable[[str], None] = lambda _: None,
                   usage: Callable[[dict], None] = lambda _: None,
+                  model: Callable[[str], None] = lambda _: None,
                   isolated: bool = False) -> str:
     if not provider.command:
         raise ProviderError(f"{provider.label} is unavailable. Check your PATH or switch with Ctrl+P.")
@@ -160,7 +197,7 @@ async def run_cli(provider: Provider, prompt: str, cwd: Path, *,
         if not provider.streaming:
             return await _read(proc.stdout)
         try:
-            return await Stream(activity, usage).read(proc.stdout)
+            return await Stream(activity, usage, model).read(proc.stdout)
         except (ValueError, TypeError, AttributeError) as exc:
             if quota_error(str(exc)):
                 raise QuotaExceeded(f"{provider.label} usage limit reached.") from exc

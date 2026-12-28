@@ -6,8 +6,9 @@ import unittest
 from pathlib import Path
 from unittest.mock import AsyncMock
 
-from wranglr.engine import Engine, parse_plan
-from wranglr.providers import Provider, ProviderError
+from wranglr.demo import demo_data
+from wranglr.engine import Engine, apply_todo_updates, extract_todo_updates, parse_plan
+from wranglr.providers import Provider, ProviderError, QuotaExceeded
 from wranglr.state import Job, Project, Store, Todo, Turn
 
 
@@ -91,6 +92,11 @@ class EngineTests(unittest.IsolatedAsyncioTestCase):
         payload = json.loads(prompt.splitlines()[-1])
         self.assertEqual(payload["request"], "Review")
         self.assertEqual(payload["open_todos"], ["@agy: check coverage"] + ["x"*160]*11)
+        self.assertEqual(len(payload["project_todos"]), 20)
+        self.assertEqual(payload["project_todos"][0], {"index": 0, "text": "Finished", "done": True})
+        self.assertEqual(payload["project_todos"][1], {"index": 1, "text": "@agy: check coverage", "done": False})
+        self.assertEqual(len(payload["project_todos"][2]["text"]), 160)
+        self.assertIn("wranglr-todos", prompt)
         self.assertNotIn("agy", prompt.splitlines()[-2])
         self.assertEqual(self.runner.await_count, 1)
 
@@ -123,6 +129,140 @@ else:
         self.assertEqual(first.reply, "worker completed")
         second = await self.execute("what happened?")
         self.assertEqual(second.reply, "Earlier answer was worker completed")
+
+    async def test_model_tracking_streaming_and_quota_handoff_clears_model(self):
+        script = """
+import json, sys
+sys.stdin.read()
+print(json.dumps({"type": "thread.started", "thread": {"model": "gpt-5.3-codex"}}))
+print(json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": "All set."}}))
+"""
+        changed_events = []
+        activity_calls = []
+        providers = {
+            "codex": Provider("Codex", (sys.executable, "-c", script), streaming=True),
+            "claude": Provider("Claude", ("fake",), model="claude-sonnet-4"),
+        }
+        self.engine = Engine(
+            providers,
+            lambda p, t: changed_events.append((t.lead, t.model)),
+            self.approve,
+            activity=lambda: activity_calls.append(True),
+        )
+        self.assertEqual({"claude": "claude-sonnet-4"}, self.engine.models)
+        turn = await self.execute("check model")
+        self.assertEqual("All set.", turn.reply)
+        self.assertEqual("gpt-5.3-codex", turn.model)
+        self.assertEqual("gpt-5.3-codex", self.engine.models["codex"])
+        self.assertIn(("codex", "gpt-5.3-codex"), changed_events)
+        self.assertTrue(activity_calls)
+
+        # Quota handoff clears node.model before invoking backup provider
+        observed_before_backup = []
+        async def handoff_runner(provider, prompt, cwd):
+            if provider.label == "Codex":
+                raise QuotaExceeded("Codex usage limit reached.")
+            observed_before_backup.append((provider.label, self.project.turns[-1].model))
+            return "Recovered on backup."
+
+        providers = {
+            "codex": Provider("Codex", ("fake",), model="gpt-5.3-codex"),
+            "agy": Provider("Agy", ("fake",), model="gemini-2.5-pro"),
+        }
+        seen_models = []
+        self.engine = Engine(
+            providers,
+            lambda p, t: seen_models.append((t.lead, t.status, t.model)),
+            self.approve,
+            runner=handoff_runner,
+        )
+        self.project.roster = {"codex": 1, "agy": 1}
+        self.project.handoff = "auto"
+        turn = await self.execute("fallback check")
+        self.assertEqual("Recovered on backup.", turn.reply)
+        self.assertEqual("agy", turn.lead)
+        self.assertEqual("gemini-2.5-pro", turn.model)
+        self.assertIn(("agy", "queued", ""), seen_models)
+        self.assertEqual([("Agy", "gemini-2.5-pro")], observed_before_backup)
+
+    async def test_extract_and_apply_todo_updates_and_engine_wiring(self):
+        reply_with_blocks = (
+            "Finished the fix.\n\n"
+            "```wranglr-todos\n"
+            '[{"action": "done", "index": 0}, {"action": "add", "text": "Write docs"}]\n'
+            "```\n\n"
+            "```WRANGLR-TODOS\n"
+            "not valid json\n"
+            "```\n"
+        )
+        cleaned, updates = extract_todo_updates(reply_with_blocks)
+        self.assertEqual("Finished the fix.", cleaned)
+        self.assertEqual([{"action": "done", "index": 0}, {"action": "add", "text": "Write docs"}], updates)
+
+        # apply_todo_updates safety, cap at 20, and changed flag
+        project = Project(Path.cwd(), "codex", todos=[Todo("First")])
+        self.assertFalse(apply_todo_updates(project, [
+            "bad",
+            {"action": "unknown", "index": 0},
+            {"action": "done", "index": True},
+            {"action": "done", "index": 99},
+            {"action": "add", "text": 123},
+            {"action": "add", "text": "   "},
+        ]))
+        self.assertEqual([Todo("First")], project.todos)
+
+        bulk = [{"action": "add", "text": f"Item {i}"} for i in range(25)]
+        self.assertTrue(apply_todo_updates(project, bulk))
+        self.assertEqual(21, len(project.todos))
+        self.assertTrue(apply_todo_updates(project, [
+            {"action": "done", "index": 0},
+            {"action": "undone", "index": 0},
+            {"action": "toggle", "index": 0},
+            {"action": "edit", "index": 0, "text": "Updated first"},
+            {"action": "delete", "index": 1},
+        ]))
+        self.assertEqual(Todo("Updated first", True), project.todos[0])
+        self.assertFalse(apply_todo_updates(project, [{"action": "done", "index": 0}]))
+
+        # Wire into Engine.execute for both delegation JSON and final replies
+        project_updates = []
+        providers = {k: Provider(k, ("fake",)) for k in ("codex", "claude")}
+        self.project = Project(Path.cwd(), "codex", roster={"codex": 1, "claude": 1},
+                               todos=[Todo("Check auth")])
+        self.runner.side_effect = [
+            json.dumps({
+                "tasks": [["claude", "Audit", "Audit auth"]],
+                "todos": [{"action": "add", "text": "Add auth test"}],
+            }),
+            "Auth looks solid.",
+            'All done.\n\n```wranglr-todos\n[{"action": "done", "index": 0}]\n```',
+        ]
+        self.engine = Engine(
+            providers, lambda *_: None, self.approve, self.runner,
+            project_changed=project_updates.append,
+        )
+        turn = await self.execute("Audit auth and track it")
+        self.assertEqual("All done.", turn.reply)
+        self.assertEqual([Todo("Check auth", True), Todo("Add auth test", False)], self.project.todos)
+        self.assertEqual(2, len(project_updates))
+
+    def test_demo_data_seeds_models_and_global_todos(self):
+        store, providers, _ = demo_data()
+        try:
+            self.assertEqual("gpt-5.3-codex", providers["codex"].model)
+            self.assertEqual("claude-sonnet-4", providers["claude"].model)
+            self.assertEqual("gemini-2.5-pro", providers["agy"].model)
+            self.assertEqual(2, len(store.global_todos()))
+            atlas = store.projects()[0]
+            self.assertEqual("atlas", atlas.name)
+            self.assertEqual(3, len(atlas.todos))
+            self.assertEqual("gpt-5.3-codex", atlas.turns[0].model)
+            self.assertEqual("gpt-5.3-codex", atlas.turns[1].model)
+            lead_job = atlas.turns[1].jobs[0]
+            self.assertEqual("claude-sonnet-4", lead_job.model)
+            self.assertEqual(["gemini-2.5-pro", "gpt-5.3-codex"], [j.model for j in lead_job.children])
+        finally:
+            store.close()
 
 
 class StoreTests(unittest.TestCase):

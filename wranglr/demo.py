@@ -43,9 +43,20 @@ async def simulate(provider: Provider, prompt: str, cwd: Path) -> str:
     ]})
 
 
+DEMO_MODELS = {
+    "codex": "gpt-5.3-codex",
+    "claude": "claude-sonnet-4",
+    "agy": "gemini-2.5-pro",
+}
+
+
 def demo_data():
-    providers = {k: Provider(v[0], ("demo",)) for k, v in BUILTINS.items()}
+    providers = {k: Provider(v[0], ("demo",), model=DEMO_MODELS[k]) for k, v in BUILTINS.items()}
     store = Store()
+    store.save_global_todos([
+        Todo("Review pull requests"),
+        Todo("Prepare release notes"),
+    ])
     root = Path.home() / "Projects"
     for name, lead in [("field-notes", "agy"), ("beacon", "claude"), ("atlas", "codex")]:
         store.visit(Project(root / name, lead))
@@ -59,22 +70,25 @@ def demo_data():
     project.todos = [Todo("Test row deletion"), Todo("Index edited rows"), Todo("Trace imports", True)]
     project.turns = [
         Turn("Where does Atlas build its search index?", "codex", start - 60, start - 56,
-             "done", "In src/search/index.ts. The rebuild runs after each import."),
+             "done", "In src/search/index.ts. The rebuild runs after each import.",
+             model=DEMO_MODELS["codex"]),
         Turn("Have @claude lead the indexing review. Use @agy for coverage and @codex for queries.",
              "codex", start, start + 38, "done",
              "Imports rebuild the entire index. Updating only changed rows should fix the slowdown. "
              "The tests cover inserts but miss deletions.", [
                  Job("claude", "Indexing", "Coordinate a read-only review of the index rebuild.",
                      "done", "Each import rebuilds every row. Add deletion coverage before optimizing.",
-                     start + 1, start + 36, role="lead", children=[
+                     start + 1, start + 36, role="lead", model=DEMO_MODELS["claude"], children=[
                          Job("agy", "Test coverage", "Check the import tests.", "done",
                              "Insert coverage exists. Add a deletion case.", start + 3, start + 17,
-                             activity=[time.strftime("%H:%M:%S", time.localtime(start+4)) + "  › Read · import.test.ts"]),
+                             activity=[time.strftime("%H:%M:%S", time.localtime(start+4)) + "  › Read · import.test.ts"],
+                             model=DEMO_MODELS["agy"]),
                          Job("codex", "Slow queries", "Inspect the query plan.", "done",
                              "The rebuild reads all rows, even after small imports.", start + 3,
-                             start + 35, activity=[time.strftime("%H:%M:%S", time.localtime(start+5)) + "  › Read · index.ts"]),
+                             start + 35, activity=[time.strftime("%H:%M:%S", time.localtime(start+5)) + "  › Read · index.ts"],
+                             model=DEMO_MODELS["codex"]),
                      ]),
-             ]),
+             ], model=DEMO_MODELS["codex"]),
     ]
     project.roster = {"codex": 1, "claude": 1, "agy": 1}
     store.visit(project)

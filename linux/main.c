@@ -113,38 +113,75 @@ void rebuild(App *a) {
     a->swarm_row = CLAMP(a->swarm_row, 0, nrows(a)-1);
 }
 
+static void sync_drafts(App *a, Json *projects) {
+    Json *previous = get(a->state, "projects");
+    // The bridge appends new projects and preserves the order of survivors.
+    int next = 0;
+    for (int i=0; i<count(previous); ++i) {
+        if (eq(str(at(previous,i),"path"), str(at(projects,next),"path"))) ++next;
+        else if (next < (int)a->drafts->len) g_ptr_array_remove_index(a->drafts, next);
+    }
+    if ((int)a->drafts->len > count(projects)) g_ptr_array_set_size(a->drafts, count(projects));
+    while ((int)a->drafts->len < count(projects)) {
+        Editor *e = g_new0(Editor, 1);
+        e->text = g_string_new(NULL);
+        g_ptr_array_add(a->drafts, e);
+    }
+}
+
 static void receive(App *a, Json *obj) {
     const char *event = str(obj, "event");
     if (eq(event, "state")) {
-        int selected = num(obj, "selected");
-        while ((int)a->drafts->len < count(get(obj, "projects"))) {
-            Editor *e = g_new0(Editor, 1);
-            e->text = g_string_new(NULL);
-            g_ptr_array_add(a->drafts, e);
-        }
+        Json *projects = get(obj, "projects");
+        int selected = CLAMP(num(obj, "selected"), 0, MAX(0, count(projects)-1));
+        sync_drafts(a, projects);
         Json *old = provider(a, a->swarm_row-1-(int)a->branches->len);
-        bool switched = selected != a->selected;
+        bool switched = !eq(str(current(a),"path"), str(at(projects,selected),"path"));
         bool changed = switched || count(turns(a)) != count(get(obj,"turns"));
+        a->selected = selected;
         if (changed) {
             a->chat_scroll = a->tree_scroll = a->swarm_row = 0;
-            a->selected = selected;
             g_hash_table_remove_all(a->folds);
         }
         Json *prev = a->state;
         a->state = json_object_get(obj);
         if (switched) {
             a->project_row = initial_row(a);
-            a->dialog = NONE;
+            a->project_todo_row = 0;
+            a->ctrl_t_chord = false;
+            if (a->dialog != OPEN) a->dialog = NONE;
         }
+        if (a->dialog == SWITCH && count(projects) != count(get(prev,"projects"))) filter_projects(a);
         a->project_row = CLAMP(a->project_row, 0, left_rows(a)-1);
+        a->project_todo_row = CLAMP(a->project_todo_row, 0, MAX(0, count(todos(a))-1));
+        if (a->dialog == QUEUE)
+            a->choice = CLAMP(a->choice, 0, MAX(0, count(queue_items(a))-1));
         rebuild(a);
         if (old && !changed)
             for (guint i=0; i<a->providers->len; ++i)
                 if (eq(str(old,"key"), str(provider(a,i),"key"))) a->swarm_row = 1+a->branches->len+i;
         json_object_put(prev);
+    } else if (eq(event, "matches")) {
+        if (a->dialog != OPEN || num(obj,"id") < a->search_seq) return;
+        json_object_put(a->matches);
+        a->matches = json_object_get(get(obj,"items"));
+        a->choice = CLAMP(a->choice, 0, MAX(0,count(a->matches)-1));
+        if (a->pending_open) open_project(a);
+    } else if (eq(event, "picker_error") || eq(event, "opened")) {
+        if (a->dialog != OPEN || num(obj,"id") < a->search_seq) return;
+        g_clear_pointer(&a->picker_error, g_free);
+        if (eq(event, "picker_error")) a->picker_error = g_strdup(str(obj,"text"));
+        else {
+            a->dialog = NONE;
+            a->focus = CHAT;
+            a->pending_open = false;
+            g_clear_pointer(&a->matches, json_object_put);
+        }
     } else if (eq(event, "sent")) {
         a->sending = false;
-        field_set(g_ptr_array_index(a->drafts, num(obj, "selected")), "");
+        int idx = num(obj, "selected");
+        if (idx >= 0 && idx < (int)a->drafts->len)
+            field_set(g_ptr_array_index(a->drafts, idx), "");
     } else if (eq(event, "skill")) {
         g_free(a->skill);
         a->skill = g_strdup(str(obj, "text"));
@@ -190,7 +227,8 @@ int main(int argc, char **argv) {
     setlocale(LC_ALL, "");
     for (int i=1; i<argc; ++i)
         if (eq(argv[i],"--doctor") || eq(argv[i],"--claude-status") || eq(argv[i],"--herdr") ||
-            eq(argv[i],"--help") || eq(argv[i],"-h")) start_engine(argv);
+            eq(argv[i],"--help") || eq(argv[i],"-h") || eq(argv[i],"--list") || eq(argv[i],"-l"))
+            start_engine(argv);
     if (!isatty(0) || !isatty(1)) {
         fputs("Wranglr needs an interactive terminal. Use ssh -t for remote commands.\n", stderr);
         return 2;
@@ -210,6 +248,7 @@ int main(int argc, char **argv) {
              .drafts=g_ptr_array_new_with_free_func(editor_free), .permissions=g_queue_new(),
              .providers=g_ptr_array_new(), .jobs=g_ptr_array_new(),
              .hits=g_array_new(FALSE,FALSE,sizeof(Hit)), .branches=g_array_new(FALSE,FALSE,sizeof(Branch)),
+             .switch_rows=g_array_new(FALSE,FALSE,sizeof(int)),
              .folds=g_hash_table_new(g_direct_hash,g_direct_equal)};
     GString *buf = g_string_new(NULL);
     initscr(); raw(); nonl(); noecho(); keypad(stdscr,TRUE); set_escdelay(40);
@@ -231,6 +270,8 @@ int main(int argc, char **argv) {
         wint_t key;
         int code;
         while (!a.quit && (code=get_wch(&key)) != ERR) {
+            dirty |= pump(&a,from[0],buf);
+            if (a.quit) { failed=true; break; }
             input(&a,key,code==KEY_CODE_YES);
             dirty=true;
             timeout(0);
@@ -252,11 +293,13 @@ int main(int argc, char **argv) {
     while (waitpid(pid,&status,0)<0 && errno==EINTR) {}
     if (failed) fputs("Wranglr engine exited. Check Python 3.11+ and your project path.\n",stderr);
     json_object_put(a.state);
+    json_object_put(a.matches);
     g_queue_free_full(a.permissions,drop_json);
     g_ptr_array_unref(a.drafts); g_ptr_array_unref(a.providers); g_ptr_array_unref(a.jobs);
     g_array_free(a.branches, TRUE); g_array_free(a.hits, TRUE); g_hash_table_unref(a.folds);
+    g_array_free(a.switch_rows, TRUE);
     g_string_free(a.outbox,TRUE);
     g_string_free(a.field.text,TRUE); g_string_free(buf,TRUE);
-    g_free(a.skill); g_free(a.notice);
+    g_free(a.skill); g_free(a.notice); g_free(a.picker_error);
     return failed || !WIFEXITED(status) || WEXITSTATUS(status);
 }

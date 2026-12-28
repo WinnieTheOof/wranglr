@@ -38,16 +38,21 @@ class Column(VerticalScroll):
             row.remove_class("cursor")
 
     def on_key(self, event: events.Key):
+        if self.app.handle_chord_key(event):
+            return
+        key = event.key
+        if key == "escape":
+            self.app.focus_chat()
+            event.stop()
+            event.prevent_default()
+            return
         rows = self.rows()
         if not rows:
             return
         self.cursor = min(self.cursor, len(rows) - 1)
         row = rows[self.cursor]
-        key = event.key
         if key in ("j", "down", "k", "up"):
             self.highlight((self.cursor + (1 if key in ("j", "down") else -1)) % len(rows))
-        elif key == "escape":
-            self.app.focus_chat()
         elif key in ("enter", "space"):
             if key == "space" and isinstance(row, JobView):
                 self.toggle(row.job)
@@ -64,11 +69,13 @@ class Column(VerticalScroll):
 
 
 class TodoRow(Link):
-    def __init__(self, index, item):
+    def __init__(self, index, item, *, on_toggle=None, on_edit=None, hint=""):
         self.index = index
         self.item = item
-        super().__init__("", lambda: self.app.change_todo("toggle", index), classes="todo")
-        self.tooltip = Text(item.text + "\nSpace  Toggle    e  Edit    d  Delete")
+        self._on_edit = on_edit
+        super().__init__("", on_toggle or (lambda: self.app.change_global_todo("toggle", index)),
+                         classes="todo")
+        self.tooltip = Text(item.text + "\n" + (hint or "Space  Toggle    a  Helper    e  Edit    d  Delete"))
 
     def on_resize(self, event: events.Resize):
         width = max(2, self.content_size.width - 4)
@@ -91,7 +98,10 @@ class TodoRow(Link):
         event.stop()
         pos = event.get_content_offset(self)
         if pos and pos.y == 0 and pos.x >= self.content_size.width - 2:
-            self.app.edit_todo(self.index)
+            if self._on_edit:
+                self._on_edit()
+            else:
+                self.app.edit_global_todo(self.index)
         else:
             self.click()
 
@@ -102,7 +112,7 @@ class Projects(Column):
 
     def initial_row(self):
         # Keep the checklist in view when the project list falls below the fold.
-        n = len(self.app.current.todos)
+        n = len(self.app.store.global_todos())
         selected = self.app.projects.index(self.app.current)
         height = sum(max(1, row.size.height) for row in self.query(TodoRow))
         if n and height + 5 + selected * 2 >= self.app.size.height - 10:
@@ -110,19 +120,49 @@ class Projects(Column):
         return n + selected
 
     def on_key(self, event: events.Key):
-        if event.key in ("e", "d") and self.cursor < len(self.app.current.todos):
+        if self.app.handle_chord_key(event):
+            return
+        todos = len(self.app.store.global_todos())
+        if event.key == "plus":
+            event.stop()
+            event.prevent_default()
+            self.app.action_add_global_todo()
+            return
+        if event.key == "a":
+            event.stop()
+            event.prevent_default()
+            self.app.draft_today_helper(self.cursor if self.cursor < todos else -1)
+            return
+        rows = self.rows()
+        if not rows:
+            return
+        self.cursor = min(self.cursor, len(rows) - 1)
+        if event.key in ("e", "d") and self.cursor < todos:
             event.stop()
             event.prevent_default()
             if event.key == "e":
-                self.app.edit_todo(self.cursor)
+                self.app.edit_global_todo(self.cursor)
             else:
-                self.app.delete_todo(self.cursor)
+                self.app.delete_global_todo(self.cursor)
+        elif event.key == "d":
+            index = self.cursor - todos
+            if 0 <= index < len(self.app.projects):
+                event.stop()
+                event.prevent_default()
+                self.app.remove_project(self.app.projects[index])
 
     def compose(self):
-        for index, item in enumerate(self.app.current.todos):
-            yield TodoRow(index, item)
-        if not self.app.current.todos:
-            yield Link("＋ Add a to-do", self.app.action_todo, classes="add-todo")
+        items = self.app.store.global_todos()
+        for index, item in enumerate(items):
+            yield TodoRow(
+                index,
+                item,
+                on_toggle=partial(self.app.change_global_todo, "toggle", index),
+                on_edit=partial(self.app.edit_global_todo, index),
+                hint="Space  Toggle    a  Helper    e  Edit    d  Delete",
+            )
+        if not items:
+            yield Link("＋ Add Today item", self.app.action_add_global_todo, classes="add-todo")
         yield Link("PROJECTS         ^O", self.app.action_projects, classes="project-heading")
         for project in self.app.projects:
             selected = project is self.app.current
@@ -139,8 +179,47 @@ class Projects(Column):
                 line.append(" *", PEACH)
             link = Link(line, partial(self.app.select, project), classes="project")
             link.set_class(selected, "current")
-            link.tooltip = shorten(project.path)
+            link.tooltip = shorten(project.path) + "\nd  Remove project"
             yield link
+        self.call_after_refresh(self.highlight)
+
+
+class ProjectTodos(Column):
+    def rows(self):
+        return [row for row in self.query(Link) if isinstance(row, TodoRow)]
+
+    def on_key(self, event: events.Key):
+        if self.app.handle_chord_key(event):
+            return
+        if event.key in ("a", "plus"):
+            event.stop()
+            event.prevent_default()
+            self.app.action_add_project_todo()
+            return
+        rows = self.rows()
+        if not rows:
+            return
+        self.cursor = min(self.cursor, len(rows) - 1)
+        if event.key in ("e", "d") and self.cursor < len(self.app.current.todos):
+            event.stop()
+            event.prevent_default()
+            if event.key == "e":
+                self.app.edit_project_todo(self.cursor)
+            else:
+                self.app.delete_project_todo(self.cursor)
+
+    def compose(self):
+        items = self.app.current.todos
+        for index, item in enumerate(items):
+            yield TodoRow(
+                index,
+                item,
+                on_toggle=partial(self.app.change_project_todo, "toggle", index),
+                on_edit=partial(self.app.edit_project_todo, index),
+                hint="Space  Toggle    a/+  Add    e  Edit    d  Delete",
+            )
+        if not items:
+            yield Link("＋ Add a project to-do", self.app.action_add_project_todo, classes="add-todo")
         self.call_after_refresh(self.highlight)
 
 
@@ -200,17 +279,24 @@ class Swarm(Column):
 
     def compose(self):
         project = self.app.current
-        lead = project.turns[-1].lead if project.active else project.lead
+        turn = project.turns[-1] if project.turns else None
+        lead = turn.lead if project.active and turn else project.lead
+        explicit = turn.model if (turn and turn.lead == lead) else ""
+        model = self.app.model_for(lead, explicit)
         yield Link(Text.assemble(("◆ ", PEACH), (self.app.label(lead), "bold " + PAPER)),
                    self.app.action_swarm, id="root-agent")
-        yield Static("  Orchestrator", id="root-role")
-        turn = project.turns[-1] if project.turns else None
+        role = Text("  Orchestrator", MUTED)
+        if model:
+            role.append(" · " + model, DIM)
+        yield Static(role, id="root-role")
         if not turn or not turn.jobs:
             message = "Waiting for assignments" if project.active else "No delegated tasks"
             yield Static(Text.assemble(("╰─ ", DIM), (message, MUTED)), id="idle")
         else:
             if turn.lead != lead:
-                yield Static(Text(f"Last run · {self.app.label(turn.lead)}", MUTED))
+                last_model = self.app.model_for(turn.lead, turn.model)
+                last_text = f"Last run · {self.app.label(turn.lead)}" + (f" · {last_model}" if last_model else "")
+                yield Static(Text(last_text, MUTED))
             for index, job in enumerate(turn.jobs):
                 last = index == len(turn.jobs) - 1
                 expanded = self.expanded.get(id(job), job.role == "lead")

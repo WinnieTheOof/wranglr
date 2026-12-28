@@ -17,6 +17,8 @@ SKILL = (Path(__file__).parent / "skills/brief-replies/SKILL.md").read_text().sp
 MAX_JOBS = 6
 MAX_BATCH = 4
 MAX_ROUNDS = 3
+MAX_TODO_UPDATES = 20
+TODO_BLOCK_RE = re.compile(r"```wranglr-todos(?:[ \t]*\r?\n|[ \t]+)(.*?)```", re.S | re.I)
 Runner = Callable[[Provider, str, Path], Awaitable[str]]
 Approval = Callable[[Project, list[Job]], Awaitable[bool]]
 Permission = Callable[[Project, str, str, str], Awaitable[bool]]
@@ -80,7 +82,16 @@ def lead_prompt(project: Project, turn: Turn, slots: dict[str, int], limit: int)
     if project.todos:
         # A long checklist should never crowd out the user's message.
         data["open_todos"] = [t.text[:160] for t in project.todos if not t.done][:12]
+        data["project_todos"] = [
+            {"index": i, "text": t.text[:160], "done": t.done}
+            for i, t in enumerate(project.todos[:20])
+        ]
         guidance += " Open to-dos are context only. Work on the current request."
+    guidance += (
+        ' You may update project to-dos when requested or when finishing tracked items by including '
+        '"todos":[...] in a delegation JSON or appending a fenced ```wranglr-todos JSON array to a '
+        'final reply (ops: {"action":"add"|"edit"|"toggle"|"done"|"undone"|"delete","index":int,"text":str}).'
+    )
     if project.isolate:
         guidance += (" Delegate edits to workers, keep your own checkout read-only. Report any retained "
                      "worktrees as pending review. Never merge them automatically.")
@@ -90,6 +101,71 @@ def lead_prompt(project: Project, turn: Turn, slots: dict[str, int], limit: int)
         f"Return a plain final reply or a delegation plan.{guidance}\n"
         f"{SKILL}\n{routing(slots, limit, isolate=project.isolate)}\n{compact(data)}"
     )
+
+
+def extract_todo_updates(text: str) -> tuple[str, list[dict]]:
+    updates: list[dict] = []
+    matched = False
+
+    def consume(match: re.Match) -> str:
+        nonlocal matched
+        matched = True
+        try:
+            parsed = json.loads(match.group(1).strip())
+        except ValueError:
+            return ""
+        items = parsed.get("todos") if isinstance(parsed, dict) else parsed
+        if isinstance(items, list):
+            updates.extend(item for item in items if isinstance(item, dict))
+        return ""
+
+    cleaned = TODO_BLOCK_RE.sub(consume, text)
+    if not matched:
+        return text.strip(), []
+    cleaned = re.sub(r"[ \t]+\n", "\n", cleaned)
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned).strip()
+    return cleaned, updates
+
+
+def apply_todo_updates(project: Project, updates: list[dict]) -> bool:
+    if not isinstance(updates, list) or not updates:
+        return False
+    before = [(t.text, t.done) for t in project.todos]
+    for op in updates[:MAX_TODO_UPDATES]:
+        if not isinstance(op, dict):
+            continue
+        action = op.get("action")
+        if not isinstance(action, str):
+            continue
+        action = action.strip().lower()
+        index = op.get("index", -1)
+        if action != "add":
+            if not isinstance(index, int) or isinstance(index, bool):
+                continue
+        else:
+            index = -1
+        text = op.get("text", "")
+        if action in ("add", "edit") and not isinstance(text, str):
+            continue
+        try:
+            project.update_todo(action, index, text if isinstance(text, str) else "")
+        except ValueError:
+            continue
+    return [(t.text, t.done) for t in project.todos] != before
+
+
+def _plan_todos(output: str) -> list[dict]:
+    text = output.strip()
+    fence = re.fullmatch(r"```(?:json)?\s*(.*?)\s*```", text, re.S | re.I)
+    if fence:
+        text = fence[1]
+    try:
+        plan = json.loads(text)
+    except ValueError:
+        return []
+    if isinstance(plan, dict) and isinstance(plan.get("todos"), list):
+        return [item for item in plan["todos"] if isinstance(item, dict)]
+    return []
 
 
 def parse_plan(output: str, available: dict, limit: int, *, domain=False) -> list[Job]:
@@ -189,7 +265,8 @@ class Pool:
 class Engine:
     def __init__(self, providers: dict[str, Provider], changed: Callable[[Project, Turn], None],
                  approve: Approval, runner: Runner = run_cli, authorize: Permission | None = None,
-                 activity: Callable[[], None] | None = None):
+                 activity: Callable[[], None] | None = None,
+                 project_changed: Callable[[Project], None] | None = None):
         self.providers = providers
         self.available = {k: v.label for k, v in providers.items() if v.command}
         self.changed = changed
@@ -197,10 +274,15 @@ class Engine:
         self.run = runner
         self.authorize = authorize
         self.activity = activity
+        self.project_changed = project_changed
         self.status = Status()
         self.usage: dict[str, Usage] = {}
+        self.models: dict[str, str] = {k: v.model for k, v in providers.items() if v.model}
 
-    async def invoke(self, key: str, prompt: str, project: Project, node: Turn | Job) -> str:
+    async def invoke(self, key: str, prompt: str, project: Project, node: Turn | Job,
+                     turn: Turn | None = None) -> str:
+        active_turn = turn if turn is not None else (node if isinstance(node, Turn) else None)
+
         def record(event: str):
             node.activity.append(time.strftime("%H:%M:%S") + "  " + event)
             del node.activity[:-30]
@@ -213,11 +295,28 @@ class Engine:
                 if snapshot:
                     self.usage[key] = snapshot
 
+        def set_model(name: str):
+            updated = self.models.get(key) != name or node.model != name
+            self.models[key] = name
+            node.model = name
+            if updated:
+                if active_turn is not None:
+                    self.changed(project, active_turn)
+                if self.activity:
+                    self.activity()
+
         provider = self.providers[key]
+        if not node.model:
+            known = provider.model or self.models.get(key, "")
+            if known:
+                node.model = known
+                if active_turn is not None:
+                    self.changed(project, active_turn)
         isolated = isinstance(node, Job) and bool(node.worktree)
         cwd = Path(node.worktree) if isolated else project.path
         if self.run is run_cli:
-            return await run_cli(provider, prompt, cwd, activity=record, usage=usage, isolated=isolated)
+            return await run_cli(provider, prompt, cwd, activity=record, usage=usage,
+                                 model=set_model, isolated=isolated)
         return await self.run(provider, prompt, cwd)
 
     async def backup(self, project: Project, pool: Pool, source: str, reason: str) -> str | None:
@@ -265,7 +364,7 @@ class Engine:
                     node.status = status
                     self.changed(project, turn)
                     try:
-                        return await self.invoke(key, prompt, project, node)
+                        return await self.invoke(key, prompt, project, node, turn)
                     except QuotaExceeded:
                         self.usage[key] = Usage(source="Limit reported by CLI", blocked=True)
                         empty = True
@@ -279,6 +378,7 @@ class Engine:
                 continue
 
             node.handoff_from = key
+            node.model = ""
             if root:
                 node.lead = target
             else:
@@ -302,7 +402,7 @@ class Engine:
         )
         self.status.start()
         try:
-            answer = await self.invoke(job.provider, prompt, project, job)
+            answer = await self.invoke(job.provider, prompt, project, job, turn)
         except BaseException:
             self.status.finish(True)
             raise
@@ -389,10 +489,16 @@ class Engine:
                     allowed = pool.slots if project.roster is not None else self.available
                     jobs = parse_plan(answer, allowed, limit)
                     if not jobs:
-                        turn.reply = answer.strip()
+                        reply, updates = extract_todo_updates(answer)
+                        if updates and apply_todo_updates(project, updates) and self.project_changed:
+                            self.project_changed(project)
+                        turn.reply = reply
                         failed = any(j.status == "failed" for j in turn.assignments)
                         turn.status, turn.ended = ("partial" if failed else "done"), time.time()
                         return
+                    plan_todos = _plan_todos(answer)
+                    if plan_todos and apply_todo_updates(project, plan_todos) and self.project_changed:
+                        self.project_changed(project)
                 turn.jobs.extend(jobs)
                 external = [j for j in jobs if j.provider not in pool.slots]
                 if external:

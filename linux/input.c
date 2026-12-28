@@ -23,6 +23,52 @@ static void insert(Editor *e, wint_t key) {
     e->pos += n;
 }
 
+typedef struct { size_t start, end; } WrapRow;
+
+static void move_vertical(Editor *e, int delta, int width) {
+    const char *base = e->text->str, *s = base;
+    g_autoptr(GArray) rows = g_array_new(FALSE, FALSE, sizeof(WrapRow));
+    int row = 0, col = 0, cur_row = 0, cur_col = 0;
+    size_t row_start = 0;
+    for (;;) {
+        int n = *s ? wcwidth(g_utf8_get_char(s)) : 0;
+        if (n < 0) n = 0;
+        if (width > 0 && (col >= width || col + n > width)) {
+            WrapRow wr = { row_start, (size_t)(s - base) };
+            g_array_append_val(rows, wr);
+            row_start = (size_t)(s - base);
+            ++row; col = 0;
+        }
+        if ((size_t)(s - base) == e->pos) { cur_row = row; cur_col = col; }
+        if (!*s) break;
+        if (*s == '\n') {
+            WrapRow wr = { row_start, (size_t)(s - base) };
+            g_array_append_val(rows, wr);
+            row_start = (size_t)(s - base + 1);
+            ++row; col = 0;
+        } else col += n;
+        s = g_utf8_next_char(s);
+    }
+    WrapRow last = { row_start, (size_t)(s - base) };
+    g_array_append_val(rows, last);
+    int target = cur_row + delta;
+    if (target < 0 || target >= (int)rows->len) return;
+    WrapRow tr = g_array_index(rows, WrapRow, target);
+    size_t limit = tr.end;
+    if (limit < e->text->len && base[limit] != '\n' && limit > tr.start)
+        limit = (size_t)(g_utf8_find_prev_char(base, base + limit) - base);
+    const char *p = base + tr.start;
+    int c = 0;
+    while ((size_t)(p - base) < limit) {
+        int n = wcwidth(g_utf8_get_char(p));
+        if (n < 0) n = 0;
+        if (c + n > cur_col) break;
+        c += n;
+        p = g_utf8_next_char(p);
+    }
+    e->pos = (size_t)(p - base);
+}
+
 static void edit(Editor *e, int k) {
     size_t before = e->pos;
     switch (k) {
@@ -62,22 +108,145 @@ static Json *detail(App *a, int index, int *total) {
 Json *detail_job(App *a) { return detail(a,a->node,NULL); }
 
 static Editor *active_editor(App *a) {
-    if (a->dialog == ADD_TODO || a->dialog == EDIT_TODO) return &a->field;
-    if (a->dialog == OPEN || (a->dialog == DETAILS && eq(str(detail_job(a),"role"),"lead")
+    if (a->dialog == ADD_GLOBAL_TODO || a->dialog == EDIT_GLOBAL_TODO ||
+        a->dialog == ADD_PROJECT_TODO || a->dialog == EDIT_PROJECT_TODO) return &a->field;
+    if (a->dialog == OPEN || a->dialog == SWITCH || (a->dialog == DETAILS && eq(str(detail_job(a),"role"),"lead")
         && !num(a->state,"asking"))) return &a->field;
     if (a->focus == CHAT && !a->dialog && !a->sending) return draft(a);
     return NULL;
 }
 
+void filter_projects(App *a) {
+    Json *projects = get(a->state,"projects");
+    g_autofree char *query = g_utf8_casefold(a->field.text->str,-1);
+    g_auto(GStrv) words = g_strsplit_set(query," \t\n",-1);
+    g_array_set_size(a->switch_rows,0);
+    a->choice = 0;
+    for (int i=0; i<count(projects); ++i) {
+        g_autofree char *path = g_utf8_casefold(str(at(projects,i),"path"),-1);
+        bool match = true;
+        for (int j=0; words[j] && match; ++j) {
+            const char *pos = path;
+            for (const char *s=words[j]; *s; s=g_utf8_next_char(s)) {
+                pos = g_utf8_strchr(pos,-1,g_utf8_get_char(s));
+                if (!pos) { match = false; break; }
+                pos = g_utf8_next_char(pos);
+            }
+        }
+        if (match) {
+            if (!*query && i == a->selected) a->choice = a->switch_rows->len;
+            g_array_append_val(a->switch_rows,i);
+        }
+    }
+}
+
+static void search(App *a) {
+    a->choice = 0;
+    a->pending_open = false;
+    g_clear_pointer(&a->picker_error,g_free);
+    g_clear_pointer(&a->matches,json_object_put);
+    command(a,"search",a->field.text->str,++a->search_seq);
+}
+
+void open_project(App *a) {
+    // Enter can arrive in the same input burst as the last query edit.
+    a->pending_open = !a->matches;
+    if (a->pending_open) return;
+    Json *match = at(a->matches,a->choice);
+    command(a,"open",match ? str(match,"path") : a->field.text->str,a->search_seq);
+}
+
 static void show(App *a, Dialog dialog) {
+    a->ctrl_t_chord = false;
+    if (a->dialog == OPEN) {
+        g_clear_pointer(&a->matches,json_object_put);
+        g_clear_pointer(&a->picker_error,g_free);
+        a->pending_open = false;
+    }
     a->dialog = dialog;
     a->choice = a->detail_scroll = 0;
     field_set(&a->field,"");
-    if (dialog == EDIT_TODO) field_set(&a->field,str(at(todos(a),a->project_row),"text"));
-    if (dialog == SWITCH) a->choice = a->selected;
+    if (dialog == EDIT_GLOBAL_TODO) field_set(&a->field,str(at(global_todos(a),a->project_row),"text"));
+    if (dialog == EDIT_PROJECT_TODO) field_set(&a->field,str(at(todos(a),a->project_todo_row),"text"));
+    if (dialog == ADD_PROJECT_TODO) a->show_project_todos = true;
+    if (dialog == OPEN) search(a);
+    if (dialog == SWITCH) filter_projects(a);
     if (dialog == LEAD)
         for (guint i=0; i<a->providers->len; ++i)
             if (eq(str(provider(a,i),"key"),str(a->state,"lead"))) a->choice = i;
+}
+
+static void toggle_project_todos(App *a) {
+    a->show_project_todos = !a->show_project_todos;
+    if (a->show_project_todos) {
+        a->project_todo_row = CLAMP(a->project_todo_row,0,MAX(0,count(todos(a))-1));
+        a->focus = PROJECT_TODOS;
+    } else if (a->focus == PROJECT_TODOS) {
+        a->focus = CHAT;
+    }
+}
+
+static void draft_today_helper(App *a, int selected_idx) {
+    Json *items = global_todos(a);
+    int n = count(items);
+    GString *prompt = g_string_new(NULL);
+    if (selected_idx >= 0 && selected_idx < n) {
+        Json *sel = at(items,selected_idx);
+        g_string_append_printf(prompt,"Help me tackle this Today item:\n- %s",str(sel,"text"));
+        bool other = false;
+        for (int i=0; i<n; ++i) {
+            if (i == selected_idx) continue;
+            Json *it = at(items,i);
+            if (num(it,"done")) continue;
+            if (!other) {
+                g_string_append(prompt,"\n\nOther open Today items:");
+                other = true;
+            }
+            g_string_append_printf(prompt,"\n- %s",str(it,"text"));
+        }
+        g_string_append(prompt,"\n\nSuggest concrete next steps and help me make progress.");
+    } else {
+        int open = 0;
+        for (int i=0; i<n; ++i) {
+            Json *it = at(items,i);
+            if (num(it,"done")) continue;
+            if (!open) g_string_append(prompt,"Help me plan and tackle my Today list:");
+            g_string_append_printf(prompt,"\n- %s",str(it,"text"));
+            ++open;
+        }
+        if (open) {
+            g_string_append(prompt,"\n\nPrioritize these, suggest concrete next steps, and help me get started.");
+        } else {
+            g_string_assign(prompt,"Help me plan my Today list and decide the highest-priority next steps.");
+        }
+    }
+    Editor *e = draft(a);
+    if (e->text->len) {
+        g_string_append(e->text,"\n\n");
+        g_string_append(e->text,prompt->str);
+        e->pos = e->text->len;
+    } else {
+        field_set(e,prompt->str);
+    }
+    g_string_free(prompt,TRUE);
+    a->dialog = NONE;
+    a->focus = CHAT;
+    notice(a,"Drafted Today helper prompt · Enter to send");
+}
+
+static void cycle_focus(App *a, int delta) {
+    Column order[4];
+    int n = 0;
+    order[n++] = PROJECTS;
+    order[n++] = CHAT;
+    if (a->show_project_todos) order[n++] = PROJECT_TODOS;
+    order[n++] = SWARM;
+    int idx = 0;
+    for (int i=0; i<n; ++i) if (order[i] == a->focus) { idx = i; break; }
+    a->focus = order[(idx + n + delta) % n];
+    if (a->focus == PROJECTS) a->project_row = initial_row(a);
+    if (a->focus == PROJECT_TODOS)
+        a->project_todo_row = CLAMP(a->project_todo_row,0,MAX(0,count(todos(a))-1));
 }
 
 static void inspect(App *a, int turn, int node) {
@@ -89,17 +258,20 @@ static void inspect(App *a, int turn, int node) {
 
 int options(App *a) {
     switch (a->dialog) {
-    case SWITCH: return count(get(a->state,"projects"))+1;
+    case OPEN: return count(a->matches);
+    case SWITCH: return a->switch_rows->len+1;
     case LEAD: return a->providers->len;
     case SETTINGS: return 5;
-    case DELETE_TODO: return 2;
+    case DELETE_GLOBAL_TODO: case DELETE_PROJECT_TODO: case REMOVE_PROJECT: return 2;
+    case QUEUE: return count(queue_items(a));
     case POLICY: return 3+a->providers->len;
     default: return 0;
     }
 }
 
 static void select_project(App *a, int i) {
-    command(a,"select",NULL,i);
+    Json *p = at(get(a->state,"projects"),i);
+    command(a,"select",p ? str(p,"path") : NULL,i);
     a->focus = CHAT;
     show(a,NONE);
 }
@@ -109,22 +281,45 @@ const char *policies[] = {"ask","off","auto"};
 static void choose(App *a) {
     int i = a->choice;
     switch (a->dialog) {
-    case ADD_TODO: case EDIT_TODO: {
+    case ADD_GLOBAL_TODO: case EDIT_GLOBAL_TODO: {
         g_autofree char *value=g_strdup(a->field.text->str);
         if (!*g_strstrip(value)) { notice(a,"Enter a to-do."); return; }
-        bool add=a->dialog==ADD_TODO;
-        if (add) a->project_row=count(todos(a));
-        command(a,add?"todo.add":"todo.edit",value,a->project_row);
-        if (!showing(a,PROJECTS)) notice(a,"Saved to project to-dos · F2 to view");
+        bool add=a->dialog==ADD_GLOBAL_TODO;
+        if (add) a->project_row=count(global_todos(a));
+        command(a,add?"global_todo.add":"global_todo.edit",value,a->project_row);
+        if (!showing(a,PROJECTS)) notice(a,"Saved to Today · F2 to view");
         break;
     }
-    case DELETE_TODO:
-        if (i==1) command(a,"todo.delete",NULL,a->project_row);
+    case DELETE_GLOBAL_TODO:
+        if (i==1) command(a,"global_todo.delete",NULL,a->project_row);
         break;
-    case OPEN: command(a,"open",a->field.text->str,0); a->focus=CHAT; break;
+    case ADD_PROJECT_TODO: case EDIT_PROJECT_TODO: {
+        g_autofree char *value=g_strdup(a->field.text->str);
+        if (!*g_strstrip(value)) { notice(a,"Enter a to-do."); return; }
+        bool add=a->dialog==ADD_PROJECT_TODO;
+        a->show_project_todos = true;
+        if (add) a->project_todo_row=count(todos(a));
+        command(a,add?"todo.add":"todo.edit",value,a->project_todo_row);
+        break;
+    }
+    case DELETE_PROJECT_TODO:
+        if (i==1) command(a,"todo.delete",NULL,a->project_todo_row);
+        break;
+    case REMOVE_PROJECT:
+        if (i==1) command(a,"remove_project",NULL,a->project_row-count(global_todos(a)));
+        break;
+    case QUEUE:
+        if (!count(queue_items(a))) return;
+        if (num(current(a),"active")) {
+            notice(a,"Waiting for the current turn to finish.");
+            return;
+        }
+        command(a,"queue.run",NULL,0);
+        break;
+    case OPEN: open_project(a); return;
     case SWITCH:
         if (i == options(a)-1) show(a,OPEN);
-        else select_project(a,i);
+        else select_project(a,switch_index(a,i));
         return;
     case LEAD: command(a,"lead",str(provider(a,i),"key"),0); break;
     case SETTINGS:
@@ -166,14 +361,19 @@ static void fold(App *a, int idx, int mode) {
 }
 
 static void send_prompt(App *a) {
-    if (!a->sending && draft(a)->text->len) {
-        a->sending = true;
-        command(a,"send",draft(a)->text->str,0);
-    }
+    if (a->sending) return;
+    bool nonspace = false;
+    for (const char *s = draft(a)->text->str; *s; s = g_utf8_next_char(s))
+        if (!g_unichar_isspace(g_utf8_get_char(s))) { nonspace = true; break; }
+    if (!nonspace) return;
+    a->sending = true;
+    command(a,"send",draft(a)->text->str,0);
 }
 
 static void page_scroll(App *a, int delta) {
     if (!g_queue_is_empty(a->permissions)) a->permission_scroll = MAX(0,a->permission_scroll+delta);
+    else if (a->dialog == OPEN || a->dialog == SWITCH)
+        a->choice = CLAMP(a->choice+delta,0,MAX(0,options(a)-1));
     else if (a->dialog) a->detail_scroll = MAX(0,a->detail_scroll+delta);
     else a->chat_scroll = MAX(0,a->chat_scroll-delta);
 }
@@ -181,6 +381,7 @@ static void page_scroll(App *a, int delta) {
 static void mouse(App *a) {
     MEVENT m;
     if (getmouse(&m)!=OK) return;
+    a->ctrl_t_chord = false;
     if (m.bstate & (BUTTON4_PRESSED | BUTTON5_PRESSED)) {
         page_scroll(a,(m.bstate & BUTTON4_PRESSED) ? -3 : 3);
         return;
@@ -191,11 +392,24 @@ static void mouse(App *a) {
         if (m.x<h.x || m.x>=h.x+h.width || m.y<h.y || m.y>=h.y+h.height) continue;
         int i = h.index;
         switch (h.key) {
-        case HIT_TODO: case HIT_EDIT:
+        case HIT_GLOBAL_TODO: case HIT_GLOBAL_EDIT:
             a->project_row=i;
-            if (h.key==HIT_EDIT) show(a,EDIT_TODO);
+            if (h.key==HIT_GLOBAL_EDIT) show(a,EDIT_GLOBAL_TODO);
+            else command(a,"global_todo.toggle",NULL,i);
+            break;
+        case HIT_ADD_GLOBAL_TODO: show(a,ADD_GLOBAL_TODO); break;
+        case HIT_PROJECT_TODO: case HIT_PROJECT_TODO_EDIT:
+            a->focus=PROJECT_TODOS;
+            a->project_todo_row=i;
+            if (h.key==HIT_PROJECT_TODO_EDIT) show(a,EDIT_PROJECT_TODO);
             else command(a,"todo.toggle",NULL,i);
             break;
+        case HIT_ADD_PROJECT_TODO:
+            a->show_project_todos = true;
+            show(a,ADD_PROJECT_TODO);
+            break;
+        case HIT_TOGGLE_PROJECT_TODOS: toggle_project_todos(a); break;
+        case HIT_QUEUE: show(a,QUEUE); break;
         case HIT_PROJECT: select_project(a,i); break;
         case HIT_JOB: inspect(a,count(turns(a))-1,i); break;
         case HIT_FOLD: a->focus=SWARM; a->swarm_row=i+1; fold(a,i,0); break;
@@ -213,15 +427,52 @@ static void mouse(App *a) {
     }
 }
 
+static void picker_input(App *a, int k) {
+    int n = options(a);
+    if (k == KEY_UP || k == 16 || k == KEY_DOWN || k == 14) {
+        if (n) a->choice = (a->choice + (k == KEY_UP || k == 16 ? n-1 : 1)) % n;
+    } else if (k == KEY_HOME) a->choice = 0;
+    else if (k == KEY_END) a->choice = MAX(0,n-1);
+    else if (k == '\r') choose(a);
+    else if (k == '\n') return;
+    else if (k == '\t' && a->dialog == OPEN) {
+        Json *item = at(a->matches,a->choice);
+        if (!item) return;
+        const char *path = str(item,"display");
+        if (!*path) path = str(item,"path");
+        field_set(&a->field,path);
+        if (!g_str_has_suffix(path,"/")) g_string_append_c(a->field.text,'/');
+        a->field.pos = a->field.text->len;
+        search(a);
+    } else {
+        size_t length = a->field.text->len;
+        edit(&a->field,k);
+        if (length != a->field.text->len) {
+            if (a->dialog == OPEN) search(a);
+            else filter_projects(a);
+        }
+    }
+}
+
 void input(App *a, wint_t key, bool special) {
-    if (special && key == PASTE_END) { a->paste=false; return; }
+    if (special && key == PASTE_END) {
+        a->paste=false;
+        if (a->dialog == OPEN) search(a);
+        if (a->dialog == SWITCH) filter_projects(a);
+        return;
+    }
     if (special && key == PASTE_START) { a->paste=true; return; }
     if (!a->paste && !special && key == 17) { a->quit=true; return; }
     if (!a->state || COLS < 38 || LINES < 17 || (special && key == KEY_RESIZE)) return;
     if (a->paste || (!special && key >= 128)) {
         Editor *e = active_editor(a);
-        if (e && !special && g_queue_is_empty(a->permissions))
-            insert(e,key == '\r' ? '\n' : key == '\t' ? ' ' : key);
+        if (e && !special && g_queue_is_empty(a->permissions)) {
+            bool single = a->dialog == OPEN || a->dialog == SWITCH;
+            wint_t ch = key == '\t' ? ' ' : (key == '\r' || key == '\n') ? (single ? ' ' : '\n') : key;
+            insert(e,ch);
+            if (!a->paste && a->dialog == OPEN) search(a);
+            if (!a->paste && a->dialog == SWITCH) filter_projects(a);
+        }
         return;
     }
     int k = key == KEY_ENTER ? '\r' : (int)key;
@@ -231,7 +482,18 @@ void input(App *a, wint_t key, bool special) {
     }
     Json *request = g_queue_peek_head(a->permissions);
     if (request) {
+        a->ctrl_t_chord = false;
         if (k == 25 || k == 27) command(a,"permission", k == 25 ? "yes":"no",num(request,"token"));
+        return;
+    }
+    if (a->ctrl_t_chord) {
+        a->ctrl_t_chord = false;
+        if (k == 27) return;
+        if (k == 't' || k == 'T' || k == 20) toggle_project_todos(a);
+        else if (k == 'a' || k == 'A') { a->show_project_todos = true; show(a,ADD_PROJECT_TODO); }
+        else if (k == 'g' || k == 'G') show(a,ADD_GLOBAL_TODO);
+        else if (k == 'h' || k == 'H') draft_today_helper(a,-1);
+        else if (k == 'q' || k == 'Q') show(a,QUEUE);
         return;
     }
     if (k == 27) {
@@ -240,10 +502,20 @@ void input(App *a, wint_t key, bool special) {
         else a->focus=CHAT;
         return;
     }
+    if (a->dialog == OPEN || a->dialog == SWITCH) {
+        picker_input(a,k);
+        return;
+    }
     bool down = k==KEY_DOWN || k=='j', up = k==KEY_UP || k=='k';
     if (a->dialog) {
         int n = options(a);
-        if (n && k == KEY_HOME) a->choice = 0;
+        if (a->dialog == QUEUE && n && k == 'd') {
+            command(a,"queue.delete",NULL,a->choice);
+            if (a->choice >= n-1 && a->choice > 0) --a->choice;
+        } else if (a->dialog == QUEUE && n && k == 'c') {
+            command(a,"queue.clear",NULL,0);
+            a->choice = 0;
+        } else if (n && k == KEY_HOME) a->choice = 0;
         else if (n && k == KEY_END) a->choice = n-1;
         else if (n && (down || up || k=='\t' || k==KEY_BTAB)) {
             a->choice=(a->choice+(up || k==KEY_BTAB ? n-1:1))%n;
@@ -260,8 +532,7 @@ void input(App *a, wint_t key, bool special) {
     }
     switch (k) {
     case '\t': case KEY_BTAB:
-        a->focus=(a->focus+(k=='\t'?1:2))%3;
-        if (a->focus == PROJECTS) a->project_row=initial_row(a);
+        cycle_focus(a, k=='\t' ? 1 : -1);
         return;
     case KEY_F(1): show(a,HELP); return;
     case KEY_F(2):
@@ -275,29 +546,43 @@ void input(App *a, wint_t key, bool special) {
         return;
     case KEY_F(4): show(a,SETTINGS); return;
     case KEY_F(5): command(a,"refresh",NULL,0); notice(a,"Refreshing usage"); return;
+    case KEY_F(6): toggle_project_todos(a); return;
     case 2: a->hide_left=a->hide_right=!(a->hide_left || a->hide_right); a->focus=CHAT; return;
     case 7: inspect(a,count(turns(a))-1,-1); return;
     case 14: show(a,OPEN); return;
     case 15: show(a,SWITCH); return;
     case 16: show(a,LEAD); return;
     case 18: a->focus=SWARM; a->swarm_row=MIN(nrows(a)-1,1+(int)a->branches->len); return;
-    case 20: show(a,ADD_TODO); return;
+    case 20: a->ctrl_t_chord = true; return;
     case 24: command(a,"cancel",NULL,0); return;
     }
     if (a->focus == CHAT) {
         if (k=='\r') send_prompt(a);
+        else if (!a->sending && (k==KEY_UP || k==KEY_DOWN))
+            move_vertical(draft(a), k==KEY_UP ? -1 : 1, a->composer_width);
         else if (!a->sending) edit(draft(a),k);
     } else if (a->focus == PROJECTS) {
-        int n=left_rows(a), items=count(todos(a));
+        int n=left_rows(a), items=count(global_todos(a));
         if (up || down) a->project_row=(a->project_row+(up?n-1:1))%n;
         else if (k==KEY_HOME) a->project_row=0;
         else if (k==KEY_END) a->project_row=n-1;
-        else if (k=='+') show(a,ADD_TODO);
+        else if (k=='+') show(a,ADD_GLOBAL_TODO);
+        else if (k=='a') draft_today_helper(a, a->project_row<items ? a->project_row : -1);
         else if (a->project_row<items) {
-            if (k=='\r' || k==' ') command(a,"todo.toggle",NULL,a->project_row);
-            if (k=='e') show(a,EDIT_TODO);
-            if (k=='d') show(a,DELETE_TODO);
-        } else if (k=='\r') select_project(a,a->project_row-items);
+            if (k=='\r' || k==' ') command(a,"global_todo.toggle",NULL,a->project_row);
+            if (k=='e') show(a,EDIT_GLOBAL_TODO);
+            if (k=='d') show(a,DELETE_GLOBAL_TODO);
+        } else if (k=='d') show(a,REMOVE_PROJECT);
+        else if (k=='\r') select_project(a,a->project_row-items);
+    } else if (a->focus == PROJECT_TODOS) {
+        int n=count(todos(a));
+        if (n && (up || down)) a->project_todo_row=(a->project_todo_row+(up?n-1:1))%n;
+        else if (n && k==KEY_HOME) a->project_todo_row=0;
+        else if (n && k==KEY_END) a->project_todo_row=n-1;
+        else if (k=='a' || k=='+') show(a,ADD_PROJECT_TODO);
+        else if (n && (k=='\r' || k==' ')) command(a,"todo.toggle",NULL,a->project_todo_row);
+        else if (n && k=='e') show(a,EDIT_PROJECT_TODO);
+        else if (n && k=='d') show(a,DELETE_PROJECT_TODO);
     } else {
         int n = nrows(a), row = a->swarm_row, jobs = a->branches->len;
         if (up || down) a->swarm_row=(row+(up?n-1:1))%n;

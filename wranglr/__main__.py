@@ -33,27 +33,141 @@ async def check_agy(provider):
             raise ProviderError("Agy timed out after 60 seconds. Check your connection and agy login.") from exc
 
 
-def main(native=None):
+COMMON_PROJECT_DIRS = ("Projects", "projects", "src", "code", "dev", "work", "repos", "workspace")
+MAX_AMBIGUOUS_CANDIDATES = 5
+
+
+class ProjectLookupError(ValueError):
+    """Raised when a CLI project argument cannot be resolved to one directory."""
+
+
+def shorten_path(path: Path) -> str:
+    for home in (Path.home(), Path.home().resolve()):
+        if path == home:
+            return "~"
+        if path.is_relative_to(home):
+            return "~/" + str(path.relative_to(home))
+    return str(path)
+
+
+def _is_subsequence(needle: str, haystack: str) -> bool:
+    it = iter(haystack)
+    return all(ch in it for ch in needle)
+
+
+def _format_ambiguous(query: str, paths: list[Path]) -> str:
+    shown = paths[:MAX_AMBIGUOUS_CANDIDATES]
+    names = [p.name or str(p) for p in shown]
+    width = max(len(name) for name in names)
+    header = f"Multiple projects match '{query}'"
+    if len(paths) > MAX_AMBIGUOUS_CANDIDATES:
+        header += f" ({len(paths)} matches, showing first {MAX_AMBIGUOUS_CANDIDATES})"
+    lines = [f"{header}:"]
+    for name, path in zip(names, shown):
+        lines.append(f"  {name:<{width}}  {shorten_path(path)}")
+    return "\n".join(lines)
+
+
+def format_projects(projects) -> str:
+    if not projects:
+        return "No saved projects yet."
+    names = [p.name for p in projects]
+    leads = [p.lead or "-" for p in projects]
+    name_w = max(len(name) for name in names)
+    lead_w = max(len(lead) for lead in leads)
+    return "\n".join(
+        f"{name:<{name_w}}  {lead:<{lead_w}}  {shorten_path(project.path)}"
+        for project, name, lead in zip(projects, names, leads)
+    )
+
+
+def resolve_project(project: Path, store: Store) -> Path:
+    expanded = project.expanduser()
+    if expanded.is_dir():
+        return expanded.resolve()
+
+    raw = str(project)
+    needle = raw.strip().lower()
+    if needle:
+        saved: list[tuple[str, Path]] = []
+        seen: set[Path] = set()
+        for item in store.projects():
+            if not item.path.is_dir():
+                continue
+            resolved = item.path.resolve()
+            if resolved in seen:
+                continue
+            seen.add(resolved)
+            saved.append((item.name or str(resolved), resolved))
+
+        if saved:
+            matchers = [
+                lambda: [p for name, p in saved if name.lower() == needle],
+                lambda: [p for name, p in saved if needle in name.lower()],
+                lambda: [p for _, p in saved if needle in shorten_path(p).lower() or needle in str(p).lower()],
+                lambda: [p for name, p in saved if _is_subsequence(needle, name.lower())],
+            ]
+            if "/" in needle or os.sep in needle:
+                matchers.append(lambda: [
+                    p for _, p in saved
+                    if _is_subsequence(needle, shorten_path(p).lower()) or _is_subsequence(needle, str(p).lower())
+                ])
+            for matcher in matchers:
+                matches = matcher()
+                if len(matches) == 1:
+                    return matches[0]
+                if len(matches) > 1:
+                    raise ProjectLookupError(_format_ambiguous(raw, matches))
+
+        if not project.is_absolute() and not raw.startswith("~") and ".." not in project.parts:
+            home = Path.home()
+            candidates: list[Path] = []
+            seen_candidates: set[Path] = set()
+            for candidate in (home / project, *(home / folder / project for folder in COMMON_PROJECT_DIRS)):
+                if candidate.is_dir():
+                    resolved = candidate.resolve()
+                    if resolved not in seen_candidates:
+                        seen_candidates.add(resolved)
+                        candidates.append(resolved)
+            if len(candidates) == 1:
+                return candidates[0]
+            if len(candidates) > 1:
+                raise ProjectLookupError(_format_ambiguous(raw, candidates))
+
+    raise ProjectLookupError(f"Not a directory: {expanded.resolve()}")
+
+
+def main(native=None, argv=None):
     parser = argparse.ArgumentParser(prog="wranglr", description="Wranglr · One orchestrator chat per project.")
-    parser.add_argument("project", nargs="?", type=Path, help="directory to open")
+    parser.add_argument("project", nargs="?", type=Path, help="directory or saved project name to open")
     parser.add_argument("--herdr", action="store_true", help="start or reattach to a persistent Herdr Core terminal")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--demo", action="store_true", help="open a simulated offline workspace")
     mode.add_argument("--doctor", nargs="?", const="all", choices=("all", "agy"),
                       help="list provider executables, or add agy to send one small diagnostic prompt")
     mode.add_argument("--claude-status", action="store_true", help="read Claude status-line quota JSON from stdin")
-    args = parser.parse_args()
+    mode.add_argument("-l", "--list", action="store_true", help="list saved projects")
+    args = parser.parse_args(argv)
     if args.herdr:
         from .herdr import attach
-        if args.doctor or args.claude_status or (args.project and args.demo):
+        if args.doctor or args.claude_status or args.list or (args.project and args.demo):
             parser.error("--herdr takes a project directory or --demo")
         try:
             return attach(args.project, args.demo, native is not None)
         except (ValueError, KeyError, TypeError, OSError) as exc:
             parser.exit(1, f"Could not open Herdr session: {exc}\n")
-    state = data_dir(Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state")), "chat.sqlite3")
+    state = data_dir(Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state"), "chat.sqlite3")
     if args.claude_status:
         save_claude_status(state, json.load(sys.stdin))
+        return
+    if args.list:
+        if args.project:
+            parser.error("--list does not take a project argument")
+        store = Store(state)
+        try:
+            print(format_projects(store.projects()))
+        finally:
+            store.close()
         return
     if args.demo:
         if args.project:
@@ -61,11 +175,14 @@ def main(native=None):
         if native:
             from .demo import demo_data
             store, providers, usage = demo_data()
-            return native(store, providers, None, usage)
+            try:
+                return native(store, providers, None, usage)
+            finally:
+                store.close()
         from .demo import demo_app
         app = demo_app()
     else:
-        config = data_dir(Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")), "providers.toml")
+        config = data_dir(Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config"), "providers.toml")
         try:
             providers = discover(config / "providers.toml")
         except (ValueError, OSError) as exc:
@@ -81,13 +198,26 @@ def main(native=None):
             for name, provider in providers.items():
                 print(f"{name:15} {provider.command[0] if provider.command else 'unavailable'}")
             return
-        path = args.project.expanduser().resolve() if args.project else None
-        if path and not path.is_dir():
-            parser.error(f"Not a directory: {path}")
+        store = Store(state)
+        try:
+            path = resolve_project(args.project, store) if args.project else None
+        except ProjectLookupError as exc:
+            store.close()
+            parser.error(str(exc))
+        except BaseException:
+            store.close()
+            raise
         if native:
-            return native(Store(state), providers, path, None)
-        from .app import Wranglr
-        app = Wranglr(Store(state), providers, path)
+            try:
+                return native(store, providers, path, None)
+            finally:
+                store.close()
+        try:
+            from .app import Wranglr
+            app = Wranglr(store, providers, path)
+        except BaseException:
+            store.close()
+            raise
 
     try:
         app.run()

@@ -80,6 +80,42 @@ static const char *name(App *a, const char *key) {
     return key;
 }
 
+static const char *provider_model(App *a, const char *key) {
+    for (guint i=0; i<a->providers->len; ++i)
+        if (eq(key,str(provider(a,i),"key"))) return str(provider(a,i),"model");
+    return "";
+}
+
+static const char *node_model(App *a, Json *node, const char *key) {
+    const char *m = str(node,"model");
+    return *m ? m : provider_model(a,key);
+}
+
+static bool has_nonspace(const char *s) {
+    while (*s) {
+        if (!g_unichar_isspace(g_utf8_get_char(s))) return true;
+        s = g_utf8_next_char(s);
+    }
+    return false;
+}
+
+static char *single_line(const char *s) {
+    GString *out = g_string_new(NULL);
+    bool space = false;
+    for (; *s; s = g_utf8_next_char(s)) {
+        gunichar ch = g_utf8_get_char(s);
+        if (g_unichar_isspace(ch)) {
+            if (out->len && !space) { g_string_append_c(out,' '); space = true; }
+        } else {
+            char bytes[8];
+            int n = g_unichar_to_utf8(ch,bytes);
+            g_string_append_len(out,bytes,n);
+            space = false;
+        }
+    }
+    return g_string_free(out,FALSE);
+}
+
 static int tint(const char *key) {
     return eq(key,"codex") ? GREEN : eq(key,"claude") ? GOLD : LILAC;
 }
@@ -142,6 +178,22 @@ static void display_lines(App *a, GArray *lines, int y, int x, int h, int w, int
 }
 
 /* Editor positions are byte offsets. Layout and the cursor use terminal cells. */
+static int editor_rows(Editor *e, int w) {
+    if (w < 1) return 1;
+    int row = 1, col = 0;
+    const char *s = e->text->str;
+    for (;;) {
+        int n = *s ? wcwidth(g_utf8_get_char(s)) : 0;
+        if (n < 0) n = 0;
+        if (col >= w || col + n > w) { ++row; col = 0; }
+        if (!*s) break;
+        if (*s == '\n') { ++row; col = 0; }
+        else col += n;
+        s = g_utf8_next_char(s);
+    }
+    return row;
+}
+
 static void editor(Editor *e, int y, int x, int h, int w, bool focus, const char *empty) {
     int row=0, col=0, cy=0, cx=0;
     const char *s=e->text->str, *start=s;
@@ -175,7 +227,7 @@ static void projects(App *a, int w) {
     put(1,5,w-6,TEXT|A_BOLD,SIDE,"Wranglr");
     hit(a,0,0,3,w,KEY_F(2),0);
     rule(3,0,w,focus?GOLD:DIM,SIDE);
-    Json *list=get(a->state,"projects"), *items=todos(a);
+    Json *list=get(a->state,"projects"), *items=global_todos(a);
     int n=count(items), done=0, cursor=focus?a->project_row:-1;
     int top=7, height=LINES-top-4, row=0, bottom=0;
     // Give each item up to two lines. Keep projects below the checklist.
@@ -194,13 +246,13 @@ static void projects(App *a, int w) {
     int step=heading+2+count(list)*2<=height ? 2:1;
     if (cursor>=n) bottom=heading+3+(cursor-n)*step;
     int scroll=MAX(0,bottom-height);
-    put(5,2,6,focus?GOLD:DIM,SIDE,"TO-DO");
-    if (n) label(5,9,w-16,done==n?GREEN:DIM,SIDE,"%d/%d",done,n);
+    put(5,2,6,focus?GOLD:DIM,SIDE,"TODAY");
+    if (n) label(5,8,w-15,done==n?GREEN:DIM,SIDE,"%d/%d",done,n);
     put(5,w-7,5,DIM,SIDE,"+  ^T");
-    hit(a,5,0,1,w,20,0);
+    hit(a,5,0,1,w,HIT_ADD_GLOBAL_TODO,0);
     if (!n && !scroll) {
-        put(top,2,w-4,DIM,SIDE,"+ Add a to-do");
-        hit(a,top,0,1,w,20,0);
+        put(top,2,w-4,DIM,SIDE,"+ Add Today item");
+        hit(a,top,0,1,w,HIT_ADD_GLOBAL_TODO,0);
     }
     for (row=scroll; row<(int)lines->len && row<scroll+height; ++row) {
         Line l=g_array_index(lines,Line,row);
@@ -212,8 +264,8 @@ static void projects(App *a, int w) {
             put(y,w-2,1,DIM,bg,"⋯");
         }
         put(y,4,w-7,l.fg,bg,l.s);
-        hit(a,y,0,1,w,HIT_TODO,i);
-        hit(a,y,w-3,1,3,HIT_EDIT,i);
+        hit(a,y,0,1,w,HIT_GLOBAL_TODO,i);
+        hit(a,y,w-3,1,3,HIT_GLOBAL_EDIT,i);
     }
     int title_y=top+heading-scroll;
     if (title_y>=top && title_y<top+height) {
@@ -264,10 +316,92 @@ static const char *recent_activity(App *a, Json *turn) {
     return count(events)?json_object_get_string(at(events,count(events)-1)):NULL;
 }
 
+static void project_todo_drawer(App *a, int y, int x, int h, int w, int pad) {
+    bool focus = a->focus == PROJECT_TODOS;
+    Json *items = todos(a);
+    int n = count(items), done = 0;
+    for (int i = 0; i < n; ++i) done += num(at(items,i),"done");
+    fill(y,x+1,h,w-2,SIDE);
+    rule(y,x+1,w-2,focus?GOLD:DIM,SIDE);
+    int left = x + pad, width = w - 2*pad;
+    put(y+1,left,13,focus?GOLD|A_BOLD:DIM,SIDE,"PROJECT TO-DO");
+    if (n) label(y+1,left+14,MAX(0,width-26),done==n?GREEN:DIM,SIDE,"%d/%d",done,n);
+    int add_x = x + w - pad - 10;
+    put(y+1,add_x,5,focus?GOLD:DIM,SIDE,"+ Add");
+    put(y+1,x+w-pad-3,3,DIM,SIDE,"×F6");
+    hit(a,y+1,x+1,1,w-2,HIT_TOGGLE_PROJECT_TODOS,0);
+    hit(a,y+1,add_x-1,1,7,HIT_ADD_PROJECT_TODO,0);
+    int area = h - 2;
+    if (!n) {
+        put(y+2,left,width,DIM,SIDE,"+ Add a project to-do");
+        hit(a,y+2,x+1,1,w-2,HIT_ADD_PROJECT_TODO,0);
+        return;
+    }
+    int cursor = CLAMP(a->project_todo_row,0,n-1);
+    int first = MAX(0,cursor-area+1);
+    for (int i=0; i<area && first+i<n; ++i) {
+        int idx = first + i, ry = y + 2 + i;
+        Json *item = at(items,idx);
+        bool complete = num(item,"done");
+        int bg = focus && idx==cursor ? SELECTED : SIDE;
+        fill(ry,x+1,1,w-2,bg);
+        put(ry,left,1,complete?GREEN:DIM,bg,complete?"✓":"○");
+        put(ry,left+2,MAX(1,width-5),complete?DIM:TEXT,bg,str(item,"text"));
+        put(ry,x+w-pad-1,1,DIM,bg,"⋯");
+        hit(a,ry,x+1,1,w-2,HIT_PROJECT_TODO,idx);
+        hit(a,ry,x+w-pad-2,1,3,HIT_PROJECT_TODO_EDIT,idx);
+    }
+}
+
+static void queue_strip(App *a, int y, int x, int w, int pad) {
+    Json *q = queue_items(a);
+    int n = count(q);
+    if (!n) return;
+    int left = x + pad, width = w - 2*pad;
+    fill(y,x+1,1,w-2,SIDE);
+    g_autofree char *head = g_strdup_printf("Queued (%d)",n);
+    int hlen = (int)strlen(head);
+    put(y,left,MIN(hlen,width),GOLD|A_BOLD,SIDE,head);
+    const char *first = json_object_get_string(at(q,0));
+    g_autofree char *preview = single_line(first ? first : "");
+    if (width > hlen + 8)
+        label(y,left+hlen,width-hlen-5,DIM,SIDE," · %s",preview);
+    if (width > hlen + 5)
+        put(y,x+w-pad-4,4,DIM,SIDE,"^T q");
+    hit(a,y,x+1,1,w-2,HIT_QUEUE,0);
+}
+
 static void conversation(App *a, int x, int w) {
     Json *t=latest(a);
     int pad=w>=56?3:2, width=w-2*pad, left=x+pad;
-    int top=4, box=LINES-7, h=box-top-1;
+    a->composer_width = width;
+    int top=4;
+    int qn = count(queue_items(a));
+    int qrows = qn > 0 ? 1 : 0;
+    int min_h = LINES < 24 ? 2 : 3;
+    int max_h = MIN(8, MAX(2, (LINES - 10) / 3));
+    int eh = CLAMP(editor_rows(draft(a), width), min_h, max_h);
+    int min_chat = LINES < 22 ? 2 : 4;
+    int drawer_h = 0;
+    if (a->show_project_todos) {
+        int tn = count(todos(a));
+        int want_drawer = 2 + CLAMP(tn, 1, 5);
+        int avail = (LINES - 5 - eh - qrows) - top - 1 - min_chat;
+        if (avail < 3 && eh > 2) {
+            int take = MIN(eh - 2, 3 - avail);
+            eh -= take;
+            avail += take;
+        }
+        drawer_h = CLAMP(want_drawer, 0, MAX(0, avail));
+        if (drawer_h < 3) drawer_h = 0;
+    } else {
+        int max_eh = (LINES - 5 - qrows) - top - 1 - min_chat;
+        if (eh > max_eh) eh = MAX(2, max_eh);
+    }
+    int box = LINES - eh - 5;
+    int qy = qrows ? box - 1 : box;
+    int drawer_y = drawer_h ? qy - drawer_h : qy;
+    int h = MAX(1, drawer_y - top - 1);
     label(1,left,width-(t?16:0),TEXT|A_BOLD,BASE,"%s  ▾",str(current(a),"name"));
     if (t) {
         g_autofree char *summary=status(t);
@@ -319,17 +453,22 @@ static void conversation(App *a, int x, int w) {
         if (num(a->state,"xp"))
             label(2,x+w-pad-17,17,LILAC,BASE,"   Lv %d  ·  %d XP",xp/50+1,xp);
         display_lines(a,lines,top,left,h,width,BASE,&a->chat_scroll,true);
-        if (a->chat_scroll) put(box-1,left,width,GOLD,BASE,"↓  PgDn to latest");
+        if (a->chat_scroll) put(drawer_y-1,left,width,GOLD,BASE,"↓  PgDn to latest");
     }
+    if (drawer_h) project_todo_drawer(a,drawer_y,x,drawer_h,w,pad);
+    if (qrows) queue_strip(a,qy,x,w,pad);
     bool focus=a->focus==CHAT, busy=num(current(a),"active");
-    fill(box,x+1,5,w-2,FIELD);
+    bool can_send=has_nonspace(draft(a)->text->str);
+    fill(box,x+1,eh+3,w-2,FIELD);
     rule(box,x+1,w-2,focus?GOLD:DIM,FIELD);
-    rule(box+4,x+1,w-2,focus?GOLD:DIM,FIELD);
-    editor(draft(a),box+1,left,2,width,focus,"Message the orchestrator…");
-    label(box+3,left,width-9,tint(lead(a)),FIELD,"◆ %s ▾%s",name(a,lead(a)),width>36?"   ·  Brief replies":"");
-    put(box+3,x+w-pad-8,8,(busy?BAR:SEND)|A_BOLD,FIELD,busy?" Stop ^X":" Send ↵ ");
-    hit(a,box+3,left,1,width-9,16,0);
-    hit(a,box+3,x+w-pad-8,1,8,busy?24:HIT_CHAT,1);
+    rule(box+eh+2,x+1,w-2,focus?GOLD:DIM,FIELD);
+    editor(draft(a),box+1,left,eh,width,focus,"Message the orchestrator…");
+    label(box+eh+1,left,width-10,tint(lead(a)),FIELD,"◆ %s ▾%s",name(a,lead(a)),width>38?"   ·  Brief replies":"");
+    const char *btn = busy ? (can_send ? " Queue ↵ " : " Stop ^X ") : " Send ↵  ";
+    int btn_style = (busy && !can_send ? BAR : SEND) | A_BOLD;
+    put(box+eh+1,x+w-pad-9,9,btn_style,FIELD,btn);
+    hit(a,box+eh+1,left,1,width-10,16,0);
+    hit(a,box+eh+1,x+w-pad-9,1,9,(busy && !can_send)?24:HIT_CHAT,1);
 }
 
 static void percent(Json *p, const char *key, int y, int x, int bg) {
@@ -369,7 +508,7 @@ static int roster(App *a, int x, int w) {
 }
 
 static int node_height(App *a, int row, int step) {
-    if (!row) return step>2?3:2;
+    if (!row) return step>2 || !a->branches->len ? 3:2;
     Branch b=branch(a,row-1);
     return step+(b.expanded && count(get(b.job,"activity")) ? 1:0);
 }
@@ -396,19 +535,54 @@ static void swarm(App *a, int x, int w) {
         int h=node_height(a,i,step), bg=focus && i==cursor?SELECTED:SIDE;
         fill(y,x+1,MIN(h,end-y),w-2,bg);
         if (!i) {
+            Json *turn=latest(a);
+            bool running=num(current(a),"active");
+            const char *lkey=lead(a);
+            Json *mnode=(turn && eq(str(turn,"lead"),lkey))?turn:NULL;
+            const char *m=node_model(a,mnode,lkey);
             put(y,x+2,1,GOLD,bg,"◆");
-            put(y,x+4,w-5,TEXT|A_BOLD,bg,name(a,lead(a)));
-            put(y+1,x+4,w-5,DIM,bg,"Orchestrator");
-            hit(a,y,x,2,w,HIT_JOB,-1);
+            put(y,x+4,running ? MAX(1,w-20) : w-5,TEXT|A_BOLD,bg,name(a,lkey));
+            if (running) {
+                g_autofree char *summary=status(turn);
+                put(y,x+w-16,15,GOLD,bg,summary);
+            }
+            if (*m) {
+                const char *role=((int)strlen(m)+15<=w-5)?"Orchestrator":"Orch";
+                label(y+1,x+4,w-5,DIM,bg,"%s · %s",role,m);
+            } else {
+                put(y+1,x+4,w-5,DIM,bg,"Orchestrator");
+            }
+            if (running) {
+                const char *activity=recent_activity(a,turn);
+                if (h>2 && y+2<end) {
+                    if (activity) put(y+2,x+4,w-5,DIM,bg,activity);
+                    else if (!last) put(y+2,x+4,w-5,DIM,bg,"Waiting for tasks");
+                }
+            } else if (!last && y+2<end) {
+                put(y+2,x+4,w-5,DIM,bg,"No tasks yet · ^R Workers");
+            }
+            hit(a,y,x,MIN(h,end-y),w,HIT_JOB,-1);
         } else {
             Branch b=branch(a,i-1);
             Json *job=b.job, *activity=get(job,"activity");
             const char *key=str(job,"provider");
-            int left=x+2+b.depth*3, width=w-3-b.depth*3;
+            const char *m=node_model(a,job,key);
+            bool is_lead=eq(str(job,"role"),"lead");
+            int left=x+2+b.depth*2, width=w-3-b.depth*2;
             put(y,left,3,DIM,bg,b.expanded?"└─▾":"└─▸");
-            label(y,left+4,width-4,tint(key)|A_BOLD,bg,"@%s%s",key,
-                  eq(str(job,"role"),"lead")?"  Lead":"");
-            put(y+1,left+3,width-3,step==2?status_color(job):TEXT,bg,str(job,"title"));
+            g_autofree char *tag=g_strdup_printf("@%s",key);
+            int tlen=(int)strlen(tag);
+            put(y,left+4,MIN(tlen,width-4),tint(key)|A_BOLD,bg,tag);
+            if (*m && width-4>tlen+3)
+                label(y,left+4+tlen,width-4-tlen,DIM,bg," · %s",m);
+            else if (is_lead && width-4>tlen+2)
+                put(y,left+4+tlen,width-4-tlen,GOLD,bg,"  Lead");
+            if (is_lead && *m) {
+                put(y+1,left+3,7,GOLD,bg,"Lead · ");
+                put(y+1,left+10,MAX(1,width-10),step==2?status_color(job):TEXT,bg,str(job,"title"));
+            } else {
+                put(y+1,left+3,width-3,step==2?status_color(job):TEXT,bg,str(job,"title"));
+            }
             int next=y+2;
             if (step>=3 && next<end) {
                 g_autofree char *summary=status(job);
@@ -426,13 +600,19 @@ static void swarm(App *a, int x, int w) {
 static const char *help =
     "Tab / Shift+Tab    Cycle panels\n"
     "Esc                Return to chat or dismiss\n"
-    "Enter / Ctrl+J     Send or insert a line\n"
+    "Enter / Ctrl+J     Send/queue or insert a line\n"
+    "↑ ↓ (in chat)      Move across multi-line drafts\n"
     "Ctrl+N / Ctrl+O    Open or switch project\n"
-    "Ctrl+T             Add a project to-do\n"
-    "Space / e / d      Toggle, edit or delete a to-do\n"
+    "Type / ↑ ↓         Filter and select a project\n"
+    "Tab                Browse subfolders in Open\n"
+    "d                  Remove a project in Projects\n"
+    "Ctrl+T             To-dos & queue chord (t/a/g/h/q)\n"
+    "F6                 Toggle project to-do drawer\n"
+    "Space / e / d / a  Toggle, edit, delete or Today helper\n"
+    "Queue dialog       d Delete, c Clear, Enter Run next\n"
     "Ctrl+P / Ctrl+R    Pick lead or workers\n"
     "Ctrl+G             Inspect the latest swarm\n"
-    "j k / ↑ ↓          Move in sidebars\n"
+    "j k / ↑ ↓          Move in sidebars and drawers\n"
     "h l / ← →          Collapse or expand\n"
     "Space / + −        Toggle or adjust worker slots\n"
     "PgUp / PgDn        Scroll history or activity\n"
@@ -443,15 +623,20 @@ static const char *help =
 
 static char *option(App *a, int i) {
     Json *p=provider(a,i);
-    if (a->dialog==DELETE_TODO) return g_strdup(i?"Delete":"Keep");
-    if (a->dialog==SWITCH) {
-        Json *project=at(get(a->state,"projects"),i);
-        if (!project) return g_strdup("+ Open project");
-        return g_strdup_printf("%s %s   %s",i==a->selected?"◆":" ",str(project,"name"),str(project,"path"));
+    if (a->dialog==DELETE_GLOBAL_TODO || a->dialog==DELETE_PROJECT_TODO) return g_strdup(i?"Delete":"Keep");
+    if (a->dialog==REMOVE_PROJECT) return g_strdup(i?"Remove":"Keep");
+    if (a->dialog==QUEUE) {
+        const char *msg = json_object_get_string(at(queue_items(a),i));
+        g_autofree char *clean = single_line(msg ? msg : "");
+        return g_strdup_printf("%d. %s", i+1, clean);
     }
-    if (a->dialog==LEAD)
-        return g_strdup_printf("%s %s   @%s%s",eq(str(p,"key"),str(a->state,"lead"))?"◆":" ",
-               str(p,"label"),str(p,"key"),num(p,"installed")?"":"   unavailable");
+    if (a->dialog==LEAD) {
+        const char *m = str(p,"model");
+        g_autofree char *id = *m ? g_strdup_printf("@%s · %s",str(p,"key"),m)
+                                 : g_strdup_printf("@%s",str(p,"key"));
+        return g_strdup_printf("%s %s   %s%s",eq(str(p,"key"),str(a->state,"lead"))?"◆":" ",
+               str(p,"label"),id,num(p,"installed")?"":"   unavailable");
+    }
     if (a->dialog==SETTINGS) {
         if (!i) return g_strdup_printf("Quota handoffs       %s  ›",str(a->state,"policy"));
         if (i==1) return g_strdup_printf("Show XP              %s",num(a->state,"xp")?"on":"off");
@@ -480,8 +665,12 @@ static void worktree_paths(Json *node, GArray *lines, int width) {
 static void details(App *a, GArray *lines, int width) {
     Json *job=detail_job(a), *turn=at(turns(a),a->turn), *o=job?job:turn;
     const char *key=str(o,job?"provider":"lead");
+    const char *m=node_model(a,o,key);
     g_autofree char *summary=status(o);
-    append(lines,tint(key)|A_BOLD,0,-1,g_strdup_printf("@%s  ·  %s",key,job?str(job,"title"):"Orchestrator"));
+    if (*m)
+        append(lines,tint(key)|A_BOLD,0,-1,g_strdup_printf("@%s · %s  ·  %s",key,m,job?str(job,"title"):"Orchestrator"));
+    else
+        append(lines,tint(key)|A_BOLD,0,-1,g_strdup_printf("@%s  ·  %s",key,job?str(job,"title"):"Orchestrator"));
     append(lines,status_color(o),0,-1,g_strdup(summary));
     if (job) worktree_paths(job,lines,width);
     else {
@@ -504,16 +693,59 @@ static void details(App *a, GArray *lines, int width) {
     }
 }
 
+static void draw_picker(App *a, int y, int left, int h, int width) {
+    bool opening=a->dialog==OPEN;
+    fill(y+2,left-1,1,width+2,FIELD);
+    editor(&a->field,y+2,left,1,width,true,opening?"Search or enter a directory":"Filter open projects");
+    int n=options(a), area=h-7, first=MAX(0,a->choice-area+1);
+    for (int i=first; i<n && i-first<area; ++i) {
+        int row=y+4+i-first, bg=i==a->choice?SELECTED:SIDE;
+        fill(row,left-1,1,width+2,bg);
+        hit(a,row,left-1,1,width+2,HIT_ROW,i);
+        if (!opening && i==n-1) {
+            put(row,left,width,GOLD,bg,"+ Open project");
+            continue;
+        }
+        int index=opening ? i : switch_index(a,i);
+        Json *item=at(opening ? a->matches : get(a->state,"projects"),index);
+        bool marked=opening ? num(item,"open") : index==a->selected;
+        if (marked) put(row,left,1,GOLD,bg,"◆");
+        if (num(item,"git")) put(row,left+2,3,GREEN,bg,"git");
+        int offset=opening ? 6 : 2;
+        int name_width=MIN((int)g_utf8_strlen(str(item,"name"),-1), (width-offset)/2);
+        put(row,left+offset,name_width,TEXT|A_BOLD,bg,str(item,"name"));
+        offset+=name_width+2;
+        if (offset < width) {
+            const char *path=str(item,"display");
+            if (!*path) path=str(item,"path");
+            int length=g_utf8_strlen(path,-1);
+            if (length>width-offset) {
+                put(row,left+offset++,1,DIM,bg,"…");
+                path=g_utf8_offset_to_pointer(path,length-(width-offset));
+            }
+            put(row,left+offset,width-offset,DIM,bg,path);
+        }
+    }
+    if (!n) put(y+4,left,width,DIM,SIDE,a->matches?"No matches":"Searching…");
+    if (a->picker_error) put(y+h-3,left,width,RED,SIDE,a->picker_error);
+    put(y+h-2,left,width,DIM,SIDE,opening?"↑ ↓ Move   Tab Browse   Enter Open   Esc Back":
+                                          "↑ ↓ Move   Enter Choose   Esc Back");
+}
+
 static void draw_dialog(App *a, Json *request) {
     const char *titles[]={"","Open project","Switch project","Choose orchestrator","Settings",
                           "Quota handoffs","Swarm activity","Keyboard shortcuts","Brief replies",
-                          "Add to-do","Edit to-do","Delete to-do?"};
-    int w=MIN(COLS-4,request || a->dialog==DETAILS || a->dialog==SKILL?78:60);
+                          "Add Today item","Edit Today item","Delete Today item?",
+                          "Add project to-do","Edit project to-do","Delete project to-do?",
+                          "Remove project?","Queued messages"};
+    bool picker=!request && (a->dialog==OPEN || a->dialog==SWITCH);
+    int w=MIN(COLS-4,request || picker || a->dialog==DETAILS || a->dialog==SKILL || a->dialog==QUEUE?78:60);
     int n=request?0:options(a);
     bool ask=a->dialog==DETAILS && eq(str(detail_job(a),"role"),"lead");
-    bool todo=a->dialog==ADD_TODO || a->dialog==EDIT_TODO;
-    bool field=!request && (a->dialog==OPEN || ask || todo);
-    int h=MIN(LINES-2,n?n+6:!request && (a->dialog==OPEN || todo)?9:23);
+    bool todo=a->dialog==ADD_GLOBAL_TODO || a->dialog==EDIT_GLOBAL_TODO ||
+              a->dialog==ADD_PROJECT_TODO || a->dialog==EDIT_PROJECT_TODO;
+    bool field=!request && (ask || todo);
+    int h=MIN(LINES-2,picker?21:a->dialog==QUEUE?MAX(9,MIN(18,n+6)):n?n+6:!request && todo?9:23);
     int x=(COLS-w)/2, y=(LINES-h)/2, left=x+3, width=w-6;
     g_array_set_size(a->hits,0);
     cursor_y=-1;
@@ -521,11 +753,37 @@ static void draw_dialog(App *a, Json *request) {
     rule(y,x,w,GOLD,SIDE);
     rule(y+h-1,x,w,DIM,SIDE);
     put(y+1,left,width,GOLD|A_BOLD,SIDE,request?"Permission required":titles[a->dialog]);
+    if (picker) { draw_picker(a,y,left,h,width); return; }
     const char *hint="PgUp / PgDn  Scroll     Esc  Close";
     int area=h-5-(field?3:0);
-    if (n) {
-        if (a->dialog==DELETE_TODO)
-            put(y+2,left,width,TEXT,SIDE,str(at(todos(a),a->project_row),"text"));
+    if (a->dialog==QUEUE && !request) {
+        bool busy=num(current(a),"active");
+        if (!n) {
+            put(y+3,left,width,DIM,SIDE,"No queued messages.");
+            hint="Esc  Close";
+        } else {
+            put(y+2,left,width,DIM,SIDE,busy?"Auto-runs when the current turn finishes":
+                                             "Idle · Enter runs the next queued message");
+            int first=MAX(0,a->choice-area+1);
+            for (int i=first; i<n && i-first<area; ++i) {
+                g_autofree char *s=option(a,i);
+                int bg=i==a->choice?SELECTED:SIDE, row=y+3+i-first;
+                fill(row,left-1,1,width+2,bg);
+                put(row,left,width,i==a->choice?GOLD|A_BOLD:TEXT,bg,s);
+                hit(a,row,left-1,1,width+2,HIT_ROW,i);
+            }
+            hint=busy?"↑ ↓ Move   d Delete   c Clear   Esc Close":
+                      "↑ ↓ Move   Enter Run next   d Delete   c Clear   Esc Close";
+        }
+    } else if (n) {
+        if (a->dialog==DELETE_GLOBAL_TODO)
+            put(y+2,left,width,TEXT,SIDE,str(at(global_todos(a),a->project_row),"text"));
+        if (a->dialog==DELETE_PROJECT_TODO)
+            put(y+2,left,width,TEXT,SIDE,str(at(todos(a),a->project_todo_row),"text"));
+        if (a->dialog==REMOVE_PROJECT) {
+            Json *project=at(get(a->state,"projects"),a->project_row-count(global_todos(a)));
+            label(y+2,left,width,TEXT,SIDE,"%s · Delete saved chat and to-dos",str(project,"name"));
+        }
         int first=MAX(0,a->choice-area+1);
         for (int i=first; i<n && i-first<area; ++i) {
             g_autofree char *s=option(a,i);
@@ -547,11 +805,9 @@ static void draw_dialog(App *a, Json *request) {
             details(a,lines,width);
             hint="Tab  Next agent    PgUp / PgDn  Scroll    Esc  Close";
         } else if (todo) {
-            put(y+3,left,width,DIM,SIDE,str(current(a),"name"));
+            bool global=a->dialog==ADD_GLOBAL_TODO || a->dialog==EDIT_GLOBAL_TODO;
+            put(y+3,left,width,DIM,SIDE,global?"Global · shared across projects":str(current(a),"name"));
             hint="Enter  Save     Esc  Cancel";
-        } else if (a->dialog==OPEN) {
-            wrap(lines,width,DIM,0,"Directory path");
-            hint="Enter  Open     Esc  Back";
         } else wrap(lines,width,TEXT,0,a->dialog==HELP?help:a->skill);
         display_lines(a,lines,y+3,left,area,width,SIDE,request?&a->permission_scroll:&a->detail_scroll,false);
     }
@@ -559,7 +815,7 @@ static void draw_dialog(App *a, Json *request) {
         fill(y+h-5,left-1,2,width+2,FIELD);
         bool waiting=ask && num(a->state,"asking");
         editor(&a->field,y+h-5,left,2,width,!waiting,
-               waiting?"Waiting for lead…":ask?"Ask this lead…":todo?"What needs doing?":"~/Projects/my-app");
+               waiting?"Waiting for lead…":ask?"Ask this lead…":"What needs doing?");
     }
     put(y+h-2,left,width,request?GOLD:DIM,SIDE,hint);
 }
@@ -570,15 +826,19 @@ static void footer(App *a) {
     bool demo=num(a->state,"demo");
     put(y,1,9,(demo?BAR:SEND)|A_BOLD,FIELD,demo?" DEMO ":" WRANGLR ");
     int x=demo?9:12;
-    const char *hint=COLS>100?"Tab Focus   F2 Projects   F3 Swarm   ^P Lead   ^R Workers   F4 Settings   F1 Help":
-                         COLS>=72?"Tab Focus  ^P Lead  ^R Workers  F4 Settings  F1 Help":"Tab Focus  F1 Help";
-    if (a->focus==PROJECTS) hint=a->project_row<count(todos(a)) ?
-        "Space Toggle   e Edit   d Delete   ^T Add   ^O Projects   Esc Chat":
-        "↑ ↓ Move   Enter Open   ^T To-do   ^O Projects   Esc Chat";
+    const char *hint=COLS>100?"Tab Focus  F2 Projects  F3 Swarm  F6 To-dos  ^T Menu  ^P Lead  ^R Workers  F4 Settings  F1 Help":
+                         COLS>=72?"Tab Focus  ^T Menu  ^P Lead  ^R Workers  F4 Settings  F1 Help":"Tab Focus  F1 Help";
+    if (a->focus==PROJECTS) hint=a->project_row<count(global_todos(a)) ?
+        "Space Toggle   a Helper   e Edit   d Delete   + Add   ^T Menu   Esc Chat":
+        "↑ ↓ Move   Enter Open   d Remove   ^O Projects   ^T Menu   Esc Chat";
+    if (a->focus==PROJECT_TODOS) hint="Space Toggle   a/+ Add   e Edit   d Delete   F6 Hide   Esc Chat";
     if (a->focus==SWARM) hint=a->swarm_row>(int)a->branches->len ?
         "Space Toggle    + − Slots    F5 Refresh    Esc Chat":"↑ ↓ Move    Space Expand    Enter Inspect    Esc Chat";
     bool message=g_get_monotonic_time()<a->until;
-    put(y,x,COLS-x-9,message?GOLD:TEXT,FIELD,message?a->notice:hint);
+    if (a->ctrl_t_chord)
+        put(y,x,COLS-x-9,GOLD,FIELD,"^T: t Project to-dos · a Add project · g Add Today · h Helper · q Queue · Esc Cancel");
+    else
+        put(y,x,COLS-x-9,message?GOLD:TEXT,FIELD,message?a->notice:hint);
     put(y,COLS-8,8,TEXT,FIELD,"^Q Quit");
     hit(a,y,COLS-8,1,8,17,0);
 }
@@ -594,7 +854,7 @@ void draw(App *a) {
         put(1,2,COLS-3,GOLD,BASE,"◥◣  Wranglr   ·   Finding providers…");
     else {
         int l=showing(a,PROJECTS)?24:0;
-        int r=showing(a,SWARM)?31:0;
+        int r=showing(a,SWARM)?(COLS>=114?34:31):0;
         bool center=COLS-l-r>=38;
         if (!center) { if (l) l=COLS; else r=COLS; }
         if (l) projects(a,l);

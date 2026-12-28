@@ -23,11 +23,14 @@ class Job:
     activity: list[str] = field(default_factory=list)
     messages: list[dict[str, str]] = field(default_factory=list)
     worktree: str = ""
+    model: str = ""
 
     @classmethod
     def load(cls, data: dict) -> "Job":
-        data["children"] = [cls.load(child) for child in data.get("children", [])]
-        return cls(**data)
+        values = dict(data)
+        values["children"] = [cls.load(child) for child in values.get("children", [])]
+        values["model"] = values.get("model") or ""
+        return cls(**values)
 
 
 @dataclass
@@ -42,6 +45,7 @@ class Turn:
     id: int | None = None
     handoff_from: str = ""
     activity: list[str] = field(default_factory=list)
+    model: str = ""
 
     @property
     def assignments(self) -> list[Job]:
@@ -58,6 +62,7 @@ class Turn:
         values = json.loads(data)
         values["jobs"] = [Job.load(j) for j in values["jobs"]]
         values["id"] = row_id
+        values["model"] = values.get("model") or ""
         turn = cls(**values)
         if not turn.ended:
             turn.stop("Interrupted before a final reply. Check the project for partial changes.")
@@ -70,6 +75,29 @@ class Todo:
     done: bool = False
 
 
+def update_todo_list(items: list[Todo], action: str, index: int = -1, text: str = "") -> None:
+    if action not in ("add", "edit", "toggle", "done", "undone", "delete"):
+        raise ValueError("Unknown to-do action.")
+    if action != "add" and not 0 <= index < len(items):
+        raise ValueError("Select a to-do first.")
+    if action in ("add", "edit"):
+        text = " ".join(text.split())
+        if not text:
+            raise ValueError("Enter a to-do.")
+        if action == "add":
+            items.append(Todo(text))
+        else:
+            items[index].text = text
+    elif action == "toggle":
+        items[index].done = not items[index].done
+    elif action == "done":
+        items[index].done = True
+    elif action == "undone":
+        items[index].done = False
+    elif action == "delete":
+        items.pop(index)
+
+
 @dataclass
 class Project:
     path: Path
@@ -80,24 +108,28 @@ class Project:
     handoff: str = "ask"
     todos: list[Todo] = field(default_factory=list)
     isolate: bool = False
+    queue: list[str] = field(default_factory=list)
 
     def update_todo(self, action: str, index: int = -1, text: str = "") -> None:
-        if action != "add" and not 0 <= index < len(self.todos):
-            raise ValueError("Select a to-do first.")
-        if action in ("add", "edit"):
-            text = " ".join(text.split())
-            if not text:
-                raise ValueError("Enter a to-do.")
-            if action == "add":
-                self.todos.append(Todo(text))
-            else:
-                self.todos[index].text = text
-        elif action == "toggle":
-            self.todos[index].done = not self.todos[index].done
-        elif action == "delete":
-            self.todos.pop(index)
-        else:
-            raise ValueError("Unknown to-do action.")
+        update_todo_list(self.todos, action, index, text)
+
+    def enqueue(self, text: str) -> str:
+        cleaned = text.strip()
+        if not cleaned:
+            raise ValueError("Enter a message.")
+        self.queue.append(cleaned)
+        return cleaned
+
+    def dequeue(self) -> str | None:
+        return self.queue.pop(0) if self.queue else None
+
+    def remove_queued(self, index: int) -> str:
+        if not 0 <= index < len(self.queue):
+            raise ValueError("Select a queued message first.")
+        return self.queue.pop(index)
+
+    def clear_queue(self) -> None:
+        self.queue.clear()
 
     @property
     def slots(self) -> dict[str, int]:
@@ -140,6 +172,22 @@ class Store:
         with self.db:
             self.db.execute("INSERT OR REPLACE INTO settings VALUES (?,?)", (key, json.dumps(value)))
 
+    def global_todos(self) -> list[Todo]:
+        raw = self.setting("global_todos", [])
+        if not isinstance(raw, list):
+            return []
+        return [Todo(item["text"], bool(item.get("done", False)))
+                for item in raw if isinstance(item, dict) and isinstance(item.get("text"), str)]
+
+    def save_global_todos(self, items: list[Todo]) -> None:
+        self.configure("global_todos", [asdict(t) for t in items])
+
+    def update_global_todo(self, action: str, index: int = -1, text: str = "") -> list[Todo]:
+        items = self.global_todos()
+        update_todo_list(items, action, index, text)
+        self.save_global_todos(items)
+        return items
+
     def visit(self, project: Project) -> None:
         with self.db:
             preferences = {"handoff": project.handoff, "roster": project.roster,
@@ -151,6 +199,14 @@ class Store:
                 INSERT INTO projects VALUES (?, ?, ?)
                 ON CONFLICT(path) DO UPDATE SET lead=excluded.lead, visited=excluded.visited
             """, (str(project.path), project.lead, time.time()))
+
+    def remove_project(self, path: Path) -> bool:
+        with self.db:
+            row = self.db.execute("DELETE FROM projects WHERE path=?", (str(path),))
+            self.db.execute("DELETE FROM turns WHERE project=?", (str(path),))
+            self.db.executemany("DELETE FROM settings WHERE key=?",
+                                [(f"{key}:{path}",) for key in ("handoff", "roster", "isolate", "todos")])
+            return row.rowcount > 0
 
     def save(self, project: Project, turn: Turn) -> None:
         with self.db:

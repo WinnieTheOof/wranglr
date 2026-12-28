@@ -18,37 +18,43 @@ static inline int count(Json *a) { return a ? (int)json_object_array_length(a) :
 static inline Json *at(Json *a, int i) { return i < 0 || i >= count(a) ? NULL : json_object_array_get_idx(a, i); }
 static inline bool eq(const char *a, const char *b) { return !g_strcmp0(a, b); }
 
-typedef enum { PROJECTS, CHAT, SWARM } Column;
+typedef enum { PROJECTS, CHAT, PROJECT_TODOS, SWARM } Column;
 typedef enum { NONE, OPEN, SWITCH, LEAD, SETTINGS, POLICY, DETAILS, HELP, SKILL,
-               ADD_TODO, EDIT_TODO, DELETE_TODO } Dialog;
+               ADD_GLOBAL_TODO, EDIT_GLOBAL_TODO, DELETE_GLOBAL_TODO,
+               ADD_PROJECT_TODO, EDIT_PROJECT_TODO, DELETE_PROJECT_TODO,
+               REMOVE_PROJECT, QUEUE } Dialog;
 enum { TEXT=1, DIM, GOLD, GREEN, BLUE, RED, LILAC, COAL, BAR, SEND };
 enum { PASTE_START=KEY_MAX+5, PASTE_END, HIT_PROJECT, HIT_JOB, HIT_FOLD, HIT_SLOT, HIT_ROW, HIT_CHAT, HIT_TURN,
-       HIT_TODO, HIT_EDIT };
+       HIT_GLOBAL_TODO, HIT_GLOBAL_EDIT, HIT_ADD_GLOBAL_TODO,
+       HIT_PROJECT_TODO, HIT_PROJECT_TODO_EDIT, HIT_ADD_PROJECT_TODO, HIT_TOGGLE_PROJECT_TODOS, HIT_QUEUE };
 typedef struct { GString *text; size_t pos; } Editor;
 typedef struct { Json *job; int depth, index; bool expanded; } Branch;
 typedef struct { int y, x, height, width, key, index; } Hit;
 typedef struct {
-    Json *state;
+    Json *state, *matches;
     GQueue *permissions;
     GString *outbox;
     GPtrArray *drafts, *providers, *jobs;
-    GArray *branches, *hits;
+    GArray *branches, *hits, *switch_rows;
     GHashTable *folds;
     Editor field;
-    char *skill, *notice;
+    char *skill, *notice, *picker_error;
     gint64 until;
-    int fd, selected, project_row, swarm_row, chat_scroll, tree_scroll;
-    int choice, turn, node, detail_scroll, permission_scroll;
+    int fd, selected, project_row, project_todo_row, swarm_row, chat_scroll, tree_scroll;
+    int choice, turn, node, detail_scroll, permission_scroll, search_seq, composer_width;
     Column focus;
     Dialog dialog;
-    bool hide_left, hide_right, paste, sending, quit;
+    bool hide_left, hide_right, show_project_todos, ctrl_t_chord, paste, sending, quit, pending_open;
 } App;
 
 static inline Json *current(App *a) { return at(get(a->state, "projects"), a->selected); }
+static inline int switch_index(App *a, int row) { return g_array_index(a->switch_rows, int, row); }
 static inline Json *todos(App *a) { return get(a->state, "todos"); }
-static inline int left_rows(App *a) { return count(todos(a)) + count(get(a->state,"projects")); }
+static inline Json *global_todos(App *a) { return get(a->state, "global_todos"); }
+static inline Json *queue_items(App *a) { return get(a->state, "queue"); }
+static inline int left_rows(App *a) { return count(global_todos(a)) + count(get(a->state,"projects")); }
 static inline int initial_row(App *a) {
-    int n = count(todos(a));
+    int n = count(global_todos(a));
     if (n && 2*n+3+a->selected >= LINES-10) return 0;
     return n+a->selected;
 }
@@ -65,6 +71,7 @@ static inline const char *lead(App *a) {
 }
 
 static inline bool showing(App *a, Column panel) {
+    if (panel == PROJECT_TODOS) return a->show_project_todos;
     if (a->focus == panel) return true;
     if (panel == SWARM) return !a->hide_right && COLS >= 108;
     return !a->hide_left && COLS >= 81 && (COLS >= 108 || a->focus != SWARM);
@@ -75,6 +82,8 @@ void notice(App *, const char *message);
 void rebuild(App *);
 void input(App *, wint_t key, bool special);
 void field_set(Editor *, const char *);
+void filter_projects(App *);
+void open_project(App *);
 void palette(void);
 void draw(App *);
 int options(App *);

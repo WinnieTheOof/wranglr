@@ -33,6 +33,7 @@ Link:hover { background: $rk-line; color: $rk-text; }
 #logo, #swarm-heading { height: 4; padding: 1 2 0 2; border-bottom: solid $rk-line; }
 .section { height: 1; color: $rk-muted; margin: 1 2; }
 .section Static { width: 1fr; }
+#today-helper { color: $rk-peach; width: auto; margin-right: 1; }
 #add { color: $rk-muted; width: auto; }
 #projects { width: 100%; height: 1fr; padding: 0 1; }
 .todo { height: 1; padding-left: 1; }
@@ -57,6 +58,30 @@ Link:hover { background: $rk-line; color: $rk-text; }
 .prose { padding: 0 0 0 2; }
 .answer { margin-bottom: 2; }
 .receipt, #progress { margin: 1 0 0 2; width: auto; max-width: 94%; }
+#project-todos-drawer {
+    display: none;
+    height: auto;
+    max-height: 9;
+    margin: 0 2 1 2;
+    background: $rk-panel;
+    border-top: solid $rk-line;
+    padding: 0 1;
+}
+#project-todos-drawer:focus-within { border-top: solid #bf876d; }
+#project-todos-header { height: 1; padding: 0 1; color: $rk-muted; }
+#project-todos-title { width: 1fr; }
+#project-todos-add { width: auto; color: $rk-peach; margin-right: 2; }
+#project-todos-close { width: auto; color: $rk-dim; }
+#project-todos { height: auto; max-height: 6; padding: 0; }
+#queue-bar {
+    display: none;
+    height: 1;
+    margin: 0 2 1 2;
+    padding: 0 2;
+    background: $rk-panel;
+    color: $rk-muted;
+    text-overflow: ellipsis;
+}
 #compose {
     height: auto;
     margin: 0 2 1 2;
@@ -66,7 +91,7 @@ Link:hover { background: $rk-line; color: $rk-text; }
 }
 #compose:focus-within { border: round #bf876d; }
 #editor, #editor:focus {
-    height: 2;
+    height: 3;
     padding: 0;
     border: none;
     color: $rk-text;
@@ -84,19 +109,29 @@ Link:hover { background: $rk-line; color: $rk-text; }
 #bar { height: 1; padding: 0 2; background: #202531; }
 #bar Link { width: auto; margin-right: 3; }
 #bar #key-quit { dock: right; margin-right: 0; }
+#chord-hint { display: none; width: 1fr; color: $rk-peach; }
+.chord #bar Link { display: none; }
+.chord #bar #key-quit { display: block; }
+.chord #chord-hint { display: block; }
 #demo { width: auto; color: $rk-ink; background: $rk-mint; margin-right: 2; text-style: bold; }
 .no-left #left, .no-right #right { display: none; }
 
 .tiny #skill, .tiny #key-quit, .tiny #badge { display: none; }
 .tiny #bar { padding: 0 1; }
 .tiny #bar Link { margin-right: 1; }
+.tiny #project-todos-drawer { margin: 0 1 1 1; }
+.tiny #queue-bar { margin: 0 1 1 1; padding: 0 1; }
 .tiny #compose { margin: 0 1 1 1; }
 .tiny #top { padding: 1 1 0 1; }
 .tiny #chat { padding: 1 1 0 1; }
 .short #bird { display: none; }
 .short #top, .short #logo, .short #swarm-heading { height: 3; padding: 0 2; }
 .flat .example, .flat #subtitle, .flat #xp { display: none; }
+.flat #project-todos-drawer { max-height: 5; margin-bottom: 0; }
+.flat #project-todos { max-height: 3; }
+.flat #queue-bar { margin-bottom: 0; }
 .flat #compose { margin-bottom: 0; }
+.flat #editor, .flat #editor:focus { height: 2; }
 Dialog { align: center middle; background: #080b11 70%; }
 .dialog {
     width: 62;
@@ -122,6 +157,17 @@ Dialog { align: center middle; background: #080b11 70%; }
 .dialog OptionList:focus > .option-list--option-highlighted {
     background: #353d51; color: $rk-text; text-style: bold;
 }
+.fuzzy-dialog { width: 74; }
+.fuzzy-dialog Input { margin-bottom: 1; }
+.fuzzy-dialog OptionList, .fuzzy-dialog OptionList:focus {
+    max-height: 44vh; height: auto; background: $rk-card; padding: 0; border: none;
+}
+.fuzzy-dialog OptionList > .option-list--option { padding: 0 1; }
+.fuzzy-dialog OptionList > .option-list--option-highlighted,
+.fuzzy-dialog OptionList:focus > .option-list--option-highlighted {
+    background: #353d51; color: $rk-text; text-style: bold;
+}
+#path-note.error { color: #ff8796; }
 
 Column:focus { background: #1b202b; }
 Link.cursor, Link.cursor:hover { background: #353d51; color: $rk-text; }
@@ -131,7 +177,8 @@ Link.cursor, Link.cursor:hover { background: #353d51; color: $rk-text; }
 #activity { height: 85%; }
 #activity #reports { height: 1fr; max-height: 100%; }
 #activity #ask { margin-top: 1; }
-.compact #key-workers, .compact #key-swarm { display: none; }
-.tiny #key-settings, .tiny #key-lead { display: none; }
+#queue-note { margin-top: 0; margin-bottom: 1; }
+.compact #key-workers, .compact #key-swarm, .compact #key-to-dos { display: none; }
+.tiny #key-settings, .tiny #key-lead, .tiny #key-menu { display: none; }
 .single #center { display: none; }
 .single #left, .single #right { width: 1fr; }

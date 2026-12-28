@@ -1,8 +1,9 @@
 """Small interactive pieces shared by the workspace and its dialogs."""
 
+import asyncio
 import os
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from functools import partial
 from pathlib import Path
 
@@ -14,8 +15,11 @@ from textual.screen import ModalScreen
 from textual.widgets import Input, OptionList, Static, TextArea
 from textual.widgets.option_list import Option
 
-from .providers import ProviderError
-from .state import Job, Turn
+from .projects import (
+    discover_projects, fuzzy_score, resolve_directory, search_projects, shorten_path,
+)
+from .providers import ProviderError, short_model
+from .state import Job, Project, Turn
 
 PEACH = "#ffb186"
 MINT = "#81dbbf"
@@ -31,7 +35,7 @@ STATES = {"done": ("✓", MINT), "failed": ("×", RED), "stopped": ("■", MUTED
 
 
 def shorten(path: Path) -> str:
-    return "~/" + str(path.relative_to(Path.home())) if path.is_relative_to(Path.home()) else str(path)
+    return shorten_path(path)
 
 
 def elapsed(item: Job | Turn) -> str:
@@ -63,6 +67,8 @@ class Link(Static):
 
 class Composer(TextArea):
     def on_key(self, event: events.Key) -> None:
+        if self.app.handle_chord_key(event):
+            return
         if event.key in ("enter", "ctrl+j", "shift+enter", "alt+enter"):
             event.prevent_default()
             event.stop()
@@ -106,13 +112,17 @@ class Picker(Dialog):
 
 
 class EditTodo(Dialog):
-    def __init__(self, value: str = ""):
+    def __init__(self, value: str = "", title: str = "", note: str = ""):
         super().__init__()
         self.value = value
+        self.heading = title or ("Edit to-do" if value else "Add to-do")
+        self.note = note
 
     def compose(self):
         with Vertical(classes="dialog"):
-            yield Static("Edit to-do" if self.value else "Add to-do", classes="heading")
+            yield Static(self.heading, classes="heading")
+            if self.note:
+                yield Static(self.note, classes="note", markup=False)
             yield Input(self.value, placeholder="What needs doing?", select_on_focus=False)
             with Horizontal(classes="keys"):
                 yield Link("Enter  Save   ", self.save)
@@ -132,50 +142,418 @@ class EditTodo(Dialog):
             self.notify("Enter a to-do.")
 
 
-class AddProject(Dialog):
-    def __init__(self, parent: Path):
+class QueueDialog(Dialog):
+    """Inspect and manage queued follow-up messages for the current project."""
+
+    BINDINGS = [
+        ("escape", "close", "Close"),
+        ("d", "delete_selected", "Delete"),
+        ("c", "clear_all", "Clear"),
+        ("enter", "send_next", "Send next"),
+    ]
+
+    def __init__(self, project: Project):
         super().__init__()
-        self.directory = parent
+        self.project = project
 
     def compose(self) -> ComposeResult:
-        with Vertical(classes="dialog"):
+        with Vertical(classes="dialog wide", id="queue-dialog"):
+            yield Static("Queued messages", classes="heading")
+            yield Static("", id="queue-note", classes="note", markup=False)
+            yield OptionList(id="queue-options")
+            with Horizontal(classes="keys"):
+                yield Link("Enter  Send next   ", self.action_send_next, id="queue-run")
+                yield Link("d  Delete   ", self.action_delete_selected, id="queue-delete")
+                yield Link("c  Clear   ", self.action_clear_all, id="queue-clear")
+                yield Link("Esc  Close", self.action_close)
+
+    def on_mount(self) -> None:
+        self.refresh_queue()
+        self.query_one("#queue-options", OptionList).focus()
+
+    def refresh_queue(self, selected: int | None = None) -> None:
+        if not self.is_mounted:
+            return
+        queue = self.project.queue
+        options = self.query_one("#queue-options", OptionList)
+        if selected is None:
+            selected = options.highlighted if options.highlighted is not None else 0
+        options.clear_options()
+        note = self.query_one("#queue-note", Static)
+        run_link = self.query_one("#queue-run", Link)
+        delete_link = self.query_one("#queue-delete", Link)
+        clear_link = self.query_one("#queue-clear", Link)
+        if not queue:
+            options.display = False
+            note.update("No queued messages.")
+            run_link.display = False
+            delete_link.display = False
+            clear_link.display = False
+            return
+        options.display = True
+        delete_link.display = True
+        clear_link.display = True
+        run_link.display = not self.project.active
+        note.update(
+            "Auto-runs when the current turn finishes."
+            if self.project.active
+            else "Idle · Enter sends the next queued message."
+        )
+        for index, message in enumerate(queue):
+            preview = " ".join(message.split())
+            if len(preview) > 96:
+                preview = preview[:95] + "…"
+            options.add_option(Option(Text.assemble((f"{index + 1}. ", PEACH), (preview, PAPER))))
+        options.highlighted = max(0, min(selected, len(queue) - 1))
+
+    def action_delete_selected(self) -> None:
+        if not self.project.queue:
+            return
+        options = self.query_one("#queue-options", OptionList)
+        index = options.highlighted
+        if index is None or not 0 <= index < len(self.project.queue):
+            index = 0
+        self.project.remove_queued(index)
+        self.app.update_queue_bar(refresh_dialog=False)
+        self.refresh_queue(min(index, max(0, len(self.project.queue) - 1)))
+
+    def action_clear_all(self) -> None:
+        if not self.project.queue:
+            return
+        self.project.clear_queue()
+        self.app.update_queue_bar(refresh_dialog=False)
+        self.refresh_queue(0)
+
+    def action_send_next(self) -> None:
+        if not self.project.queue:
+            return
+        if self.project.active:
+            self.notify("Waiting for the current turn to finish.")
+            return
+        error = self.app.can_start_turn(self.project)
+        if error == "unavailable":
+            self.dismiss(None)
+            self.app.action_provider()
+            return
+        if error:
+            self.notify(error, severity="error")
+            return
+        next_request = self.project.dequeue()
+        self.dismiss(None)
+        if next_request is not None:
+            self.app.start_turn(self.project, next_request)
+
+    @on(OptionList.OptionSelected)
+    def selected_option(self, event: OptionList.OptionSelected) -> None:
+        self.action_send_next()
+
+    def on_key(self, event: events.Key) -> None:
+        if event.key in ("j", "k"):
+            options = self.query_one("#queue-options", OptionList)
+            if options.option_count:
+                if event.key == "j":
+                    options.action_cursor_down()
+                else:
+                    options.action_cursor_up()
+            event.stop()
+            event.prevent_default()
+
+
+class FilterOptions(OptionList, can_focus=False):
+    """OptionList that stays unfocused so keyboard input stays in the filter field."""
+
+
+class ProjectSwitcher(Dialog):
+    def __init__(self, projects: list[Project], current: Project):
+        super().__init__()
+        self.projects = list(projects)
+        self.current = current
+        self.entries: list[Project | None] = []
+        self._last_query: str | None = None
+
+    def compose(self) -> ComposeResult:
+        with Vertical(classes="dialog fuzzy-dialog"):
+            yield Static("Projects", classes="heading")
+            yield Input("", placeholder="Filter projects…", select_on_focus=False)
+            yield FilterOptions(id="switcher-options")
+            yield Static("↑↓  Navigate    Enter  Select    Esc  Back", classes="keys")
+
+    def on_mount(self) -> None:
+        self.refresh_options("")
+        self.query_one(Input).focus()
+
+    def _option_for(self, project: Project | None) -> Option:
+        if project is None:
+            return Option(Text("+ Open project", PEACH))
+        glyph, color = ("◆ ", PEACH) if project is self.current else ("◇ ", DIM)
+        if project.active:
+            glyph, color = "● ", MINT
+        return Option(Text.assemble(
+            (glyph, color),
+            (project.name, "bold " + PAPER if project is self.current else PAPER),
+            ("   " + shorten(project.path), MUTED),
+        ))
+
+    def refresh_options(self, query: str) -> None:
+        text = query.strip()
+        if not text:
+            entries: list[Project | None] = [*self.projects, None]
+            selected = self.projects.index(self.current) if self.current in self.projects else 0
+        else:
+            ranked = []
+            for index, project in enumerate(self.projects):
+                name_score = fuzzy_score(text, project.name)
+                path_score = fuzzy_score(text, shorten(project.path))
+                if name_score is not None:
+                    score = max(name_score + 20, path_score) if path_score is not None else name_score + 20
+                else:
+                    score = path_score
+                if score is not None:
+                    ranked.append((score, -index, project))
+            ranked.sort(key=lambda item: item[:2], reverse=True)
+            entries = [project for _, _, project in ranked]
+            entries.append(None)
+            selected = 0
+
+        self.entries = entries
+        self._last_query = query
+        options = self.query_one(OptionList)
+        options.clear_options()
+        options.add_options([self._option_for(entry) for entry in entries])
+        if entries:
+            options.highlighted = selected
+
+    def _dismiss_index(self, index: int | None) -> None:
+        if index is None or not 0 <= index < len(self.entries):
+            return
+        entry = self.entries[index]
+        self.dismiss("add" if entry is None else entry)
+
+    @on(Input.Changed)
+    def filter_projects(self, event: Input.Changed) -> None:
+        if event.value != self._last_query:
+            self.refresh_options(event.value)
+
+    def on_key(self, event: events.Key) -> None:
+        if event.key in ("up", "down", "ctrl+n", "ctrl+p"):
+            event.prevent_default()
+            event.stop()
+            field = self.query_one(Input)
+            if self._last_query != field.value:
+                self.refresh_options(field.value)
+            options = self.query_one(OptionList)
+            if options.option_count:
+                if event.key in ("down", "ctrl+n"):
+                    options.action_cursor_down()
+                else:
+                    options.action_cursor_up()
+
+    @on(Input.Submitted)
+    def select_current(self, event: Input.Submitted) -> None:
+        if self._last_query != event.value:
+            self.refresh_options(event.value)
+        self._dismiss_index(self.query_one(OptionList).highlighted)
+
+    @on(OptionList.OptionSelected)
+    def selected_option(self, event: OptionList.OptionSelected) -> None:
+        self._dismiss_index(event.option_index)
+
+
+class AddProject(Dialog):
+    def __init__(self, current: Path, known: Iterable[Path] = ()):
+        super().__init__()
+        self.current = current
+        self.known = tuple(known)
+        self.candidates = self._seed_candidates()
+        self.matches: list[dict] = []
+        self._last_query: str | None = None
+        self._prev_query: str | None = None
+        self._scanning = False
+        self._error = ""
+
+    def _seed_candidates(self) -> list[dict]:
+        seen: set[Path] = set()
+        items: list[dict] = []
+        for raw in (self.current, *self.known):
+            if raw is None:
+                continue
+            try:
+                path = raw.expanduser().resolve(strict=True)
+            except (OSError, RuntimeError, ValueError):
+                continue
+            if path in seen or not path.is_dir():
+                continue
+            seen.add(path)
+            git = path / ".git"
+            try:
+                is_git = git.is_dir() or git.is_file()
+            except OSError:
+                is_git = False
+            items.append({
+                "path": str(path),
+                "name": path.name or str(path),
+                "display": shorten_path(path),
+                "git": is_git,
+                "open": True,
+            })
+        return items
+
+    def compose(self) -> ComposeResult:
+        with Vertical(classes="dialog wide fuzzy-dialog"):
             yield Static("Open project", classes="heading")
-            yield Input(str(self.directory / "") + os.sep, placeholder="~/Projects/my-app",
-                        select_on_focus=False)
-            yield Static("Choose a trusted directory. Agents run here.", id="path-note", markup=False)
-            yield Static("Tab  Complete path    Enter  Open    Esc  Back", classes="keys")
+            yield Input("", placeholder="Search projects or enter path…", select_on_focus=False)
+            yield FilterOptions(id="project-options")
+            yield Static("", id="path-note", markup=False)
+            yield Static("↑↓  Select    Tab  Complete    Enter  Open    Esc  Back", classes="keys")
 
-    def on_mount(self):
-        self.query_one(Input).action_end()
+    def on_mount(self) -> None:
+        self.refresh_matches("")
+        self.query_one(Input).focus()
+        self.run_worker(self._discover(), exclusive=True)
 
-    def on_key(self, event: events.Key):
+    async def _discover(self) -> None:
+        self._scanning = True
+        self._update_note()
+        try:
+            discovered = await asyncio.to_thread(
+                discover_projects, current=self.current, known=self.known
+            )
+        except (OSError, RuntimeError, ValueError):
+            discovered = self.candidates
+        finally:
+            self._scanning = False
+        if not self.is_mounted:
+            return
+        self.candidates = discovered
+        self.refresh_matches(self.query_one(Input).value)
+
+    @staticmethod
+    def _format_candidate(item: dict) -> Text:
+        glyph, color = ("◆ ", PEACH) if item.get("open") else ("◇ ", DIM)
+        line = Text.assemble((glyph, color), (item["name"], "bold " + PAPER))
+        tags = []
+        if item.get("open"):
+            tags.append(("open", MINT))
+        if item.get("git"):
+            tags.append(("git", ICE))
+        if tags:
+            line.append("  ")
+            for idx, (label, style) in enumerate(tags):
+                if idx:
+                    line.append(" · ", DIM)
+                line.append(label, style)
+        line.append("   " + item["display"], MUTED)
+        return line
+
+    def _update_note(self) -> None:
+        if not self.is_mounted:
+            return
+        note = self.query_one("#path-note", Static)
+        note.set_class(bool(self._error), "error")
+        if self._error:
+            note.update(self._error)
+            return
+        query = self.query_one(Input).value.strip()
+        if self._scanning:
+            note.update("Scanning projects…  Choose a trusted directory. Agents run here.")
+        elif self.matches:
+            note.update("Choose a trusted directory. Agents run here.")
+        elif query:
+            note.update("No matching project. Enter a full directory path.")
+        else:
+            note.update("Choose a trusted directory. Agents run here.")
+
+    def _show_error(self, message: str) -> None:
+        self._error = message
+        self._update_note()
+
+    def refresh_matches(self, query: str) -> None:
+        options = self.query_one(OptionList)
+        previous = None
+        if self.matches and options.highlighted is not None and 0 <= options.highlighted < len(self.matches):
+            previous = self.matches[options.highlighted]["path"]
+        self.matches = search_projects(query, self.candidates, current=self.current, limit=30)
+        self._last_query = query
+        options.clear_options()
+        if self.matches:
+            options.add_options([Option(self._format_candidate(item)) for item in self.matches])
+            if previous is not None and query == self._prev_query:
+                selected = next((i for i, item in enumerate(self.matches) if item["path"] == previous), 0)
+            else:
+                selected = 0
+            options.highlighted = selected
+        options.display = bool(self.matches)
+        self._prev_query = query
+        self._update_note()
+
+    @on(Input.Changed)
+    def filter_matches(self, event: Input.Changed) -> None:
+        self._error = ""
+        if event.value == self._last_query:
+            self._update_note()
+            return
+        self.refresh_matches(event.value)
+
+    def on_key(self, event: events.Key) -> None:
+        if event.key in ("up", "down", "ctrl+n", "ctrl+p"):
+            event.prevent_default()
+            event.stop()
+            field = self.query_one(Input)
+            if self._last_query != field.value:
+                self.refresh_matches(field.value)
+            options = self.query_one(OptionList)
+            if options.option_count:
+                if event.key in ("down", "ctrl+n"):
+                    options.action_cursor_down()
+                else:
+                    options.action_cursor_up()
+            return
         if event.key == "tab":
             event.prevent_default()
             event.stop()
             field = self.query_one(Input)
-            base, part = os.path.split(os.path.expanduser(field.value))
-            try:
-                matches = sorted(x.name for x in Path(base).iterdir()
-                                 if x.name.startswith(part) and x.is_dir())
-            except OSError:
-                matches = []
-            if matches:
-                field.value = os.path.join(base, os.path.commonprefix(matches))
-                if len(matches) == 1:
-                    field.value += os.sep
+            if self._last_query != field.value:
+                self.refresh_matches(field.value)
+            options = self.query_one(OptionList)
+            idx = options.highlighted
+            if self.matches and idx is not None and 0 <= idx < len(self.matches):
+                item = self.matches[idx]
+                base = item["path"] if field.value.strip().startswith(os.sep) else item["display"]
+                completed = base if base.endswith(os.sep) else base + os.sep
+                self._error = ""
+                field.value = completed
                 field.action_end()
-            self.query_one("#path-note").update("   ".join(matches[:6]) or "No matching folder.")
+                self.refresh_matches(completed)
+            else:
+                self._show_error("No matching folder.")
 
     @on(Input.Submitted)
-    def open(self, event: Input.Submitted):
-        try:
-            path = Path(event.value).expanduser().resolve()
-            if event.value.strip() and path.is_dir():
+    def open(self, event: Input.Submitted) -> None:
+        value = event.value
+        if self._last_query != value:
+            self.refresh_matches(value)
+        options = self.query_one(OptionList)
+        idx = options.highlighted
+        if self.matches and idx is not None and 0 <= idx < len(self.matches):
+            path = resolve_directory(self.matches[idx]["path"], self.current)
+            if path is not None:
                 self.dismiss(path)
                 return
-        except (ValueError, RuntimeError, OSError):
-            pass
-        self.query_one("#path-note").update("Enter the path to an existing directory.")
+        path = resolve_directory(value, self.current)
+        if path is not None:
+            self.dismiss(path)
+            return
+        self._show_error("Enter the path to an existing directory.")
+
+    @on(OptionList.OptionSelected)
+    def choose_option(self, event: OptionList.OptionSelected) -> None:
+        idx = event.option_index
+        if 0 <= idx < len(self.matches):
+            path = resolve_directory(self.matches[idx]["path"], self.current)
+            if path is not None:
+                self.dismiss(path)
+                return
+        self._show_error("Enter the path to an existing directory.")
 
 
 class Details(Dialog):
@@ -312,6 +690,15 @@ class JobView(Link):
         super().__init__(self.label(), lambda: self.app.inspect_turn(turn, job))
         self.tooltip = "Click the arrow to expand. Enter opens activity."
 
+    def on_mount(self):
+        self.update(self.label())
+
+    def _model(self) -> str:
+        try:
+            return self.app.model_for(self.job.provider, self.job.model)
+        except Exception:
+            return short_model(self.job.model)
+
     def on_click(self, event: events.Click):
         event.prevent_default()
         event.stop()
@@ -326,10 +713,13 @@ class JobView(Link):
         indent = "\n" + self.prefix + stem
         key = self.job.provider
         lead = self.job.role == "lead"
+        model = self._model()
         line = Text.assemble((self.prefix + branch, DIM), ("▾ " if self.expanded else "▸ ", MUTED),
                              ("@" + key, "bold " + COLORS.get(key, ICE)))
         if lead:
             line.append(f"  Lead ({len(self.job.children)})", PEACH)
+        if model:
+            line.append(indent, DIM).append(model, DIM)
         if self.job.handoff_from:
             line.append(indent, DIM).append("↳ from @" + self.job.handoff_from, PEACH)
         line.append(indent, DIM).append(self.job.title, PAPER)
@@ -407,7 +797,10 @@ class Activity(Details):
     def update_activity(self):
         turn, job = self.turn, self.job
         node = job or turn
-        name = f"{job.title}  ·  @{job.provider}" if job else f"Swarm  ·  @{turn.lead}"
+        key = job.provider if job else turn.lead
+        model = self.app.model_for(key, node.model)
+        tag = f"@{key} · {model}" if model else f"@{key}"
+        name = f"{job.title}  ·  {tag}" if job else f"Swarm  ·  {tag}"
         self.query_one(".heading").update(Text(name, "bold " + PEACH))
         body = status_line(node)
         trees = [j for j in ([job, *job.children] if job else turn.assignments) if j.worktree]
@@ -435,10 +828,13 @@ class Activity(Details):
                 body.append("\n\nWaiting for the lead…", PEACH)
         self.query_one("#activity-text").update(body)
 
-    @staticmethod
-    def append_report(body: Text, job: Job, prefix: str):
+    def append_report(self, body: Text, job: Job, prefix: str):
+        model = self.app.model_for(job.provider, job.model)
         body.append(f"\n\n{prefix}{job.title}  ", "bold " + PAPER)
-        body.append(f"@{job.provider}   ", COLORS.get(job.provider, ICE))
+        body.append(f"@{job.provider}", COLORS.get(job.provider, ICE))
+        if model:
+            body.append(f" · {model}", DIM)
+        body.append("   ")
         body.append_text(status_line(job))
         body.append("\n" + job.task, MUTED)
         if job.activity:

@@ -1,25 +1,29 @@
 import asyncio
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
-from textual.widgets import Input
+from textual.widgets import Input, OptionList
 
 from wranglr.app import Wranglr
 from wranglr.demo import demo_app
+from wranglr.projects import shorten_path
 from wranglr.providers import Provider
 from wranglr.state import Store
-from wranglr.widgets import AddProject, Approval, Details, JobView, Picker
+from wranglr.widgets import (
+    AddProject, Approval, Details, JobView, Picker, ProjectSwitcher, QueueDialog,
+)
 
 PLAN = json.dumps({"tasks": [{"provider": "claude", "title": "Review", "task": "Check docs"}]})
 
 
 class InterfaceTests(unittest.IsolatedAsyncioTestCase):
-    def make_app(self, runner):
+    def make_app(self, runner, path: Path | None = None):
         providers = {k: Provider(k.capitalize(), ("fake",)) for k in ("codex", "claude")}
-        app = Wranglr(Store(), providers, runner=runner)
+        app = Wranglr(Store(), providers, path=path, runner=runner)
         self.addCleanup(app.store.close)
         return app
 
@@ -194,3 +198,289 @@ class InterfaceTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual("Claude", app.engine.run.call_args.args[0].label)
             await pilot.press("escape", "escape")
             self.assertIs(app.focused, app.editor)
+
+    async def test_add_project_fuzzy_search_tab_completion_and_invalid_path(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            alpha = root / "alpha-service"
+            beta = root / "beta-portal"
+            nested = beta / "nested-ui"
+            gamma = root / "gamma-docs"
+            (alpha / ".git").mkdir(parents=True)
+            nested.mkdir(parents=True)
+            gamma.mkdir()
+            discovered = [
+                {"path": str(alpha), "name": alpha.name, "display": shorten_path(alpha),
+                 "git": True, "open": True},
+                {"path": str(beta), "name": beta.name, "display": shorten_path(beta),
+                 "git": False, "open": False},
+                {"path": str(gamma), "name": gamma.name, "display": shorten_path(gamma),
+                 "git": False, "open": False},
+            ]
+            app = self.make_app(AsyncMock(), path=alpha)
+            with patch("wranglr.widgets.discover_projects", return_value=discovered):
+                async with app.run_test(size=(128, 36)) as pilot, asyncio.timeout(8):
+                    await pilot.press("ctrl+n")
+                    self.assertIsInstance(app.screen, AddProject)
+                    await pilot.pause()
+                    self.assertIsInstance(app.focused, Input)
+                    await pilot.press("g", "d")
+                    self.assertIsInstance(app.focused, Input)
+                    self.assertEqual(str(gamma), app.screen.matches[0]["path"])
+                    await pilot.press("enter")
+                    self.assertEqual(gamma, app.current.path)
+
+                    await pilot.press("ctrl+n")
+                    await pilot.pause()
+                    await pilot.press("b", "p", "tab")
+                    field = app.screen.query_one(Input)
+                    self.assertTrue(field.value.endswith(os.sep))
+                    self.assertIn("beta-portal", field.value)
+                    self.assertIsInstance(app.focused, Input)
+                    self.assertIn(str(nested), [m["path"] for m in app.screen.matches])
+                    await pilot.press("ctrl+n")
+                    self.assertIsInstance(app.focused, Input)
+                    self.assertEqual(1, app.screen.query_one(OptionList).highlighted)
+                    await pilot.press("enter")
+                    self.assertEqual(nested, app.current.path)
+
+                    await pilot.press("ctrl+n")
+                    await pilot.pause()
+                    app.screen.query_one(Input).value = str(root / "does-not-exist")
+                    await pilot.press("enter")
+                    self.assertIsInstance(app.screen, AddProject)
+                    note = app.screen.query_one("#path-note")
+                    self.assertTrue(note.has_class("error"))
+                    self.assertIn("existing directory", str(note.content).lower())
+                    await pilot.press("escape")
+                    self.assertNotIsInstance(app.screen, AddProject)
+
+    async def test_fuzzy_project_switcher_ctrl_o(self):
+        app = demo_app()
+        self.addCleanup(app.store.close)
+        async with app.run_test(size=(128, 36)) as pilot, asyncio.timeout(8):
+            await pilot.press("ctrl+o")
+            self.assertIsInstance(app.screen, ProjectSwitcher)
+            self.assertIsInstance(app.focused, Input)
+            await pilot.press("f", "n")
+            self.assertEqual("field-notes", app.screen.entries[0].name)
+            await pilot.press("enter")
+            self.assertEqual("field-notes", app.current.name)
+
+            await pilot.press("ctrl+o", "down", "enter")
+            self.assertIsInstance(app.screen, AddProject)
+            await pilot.press("escape")
+
+            await pilot.press("ctrl+o", "b", "c", "n", "enter")
+            self.assertEqual("beacon", app.current.name)
+
+    async def test_remove_project_and_guards(self):
+        release = asyncio.Event()
+
+        async def hold(*args):
+            await release.wait()
+            return "Done."
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            first_dir = root / "first"
+            second_dir = root / "second"
+            third_dir = root / "third"
+            for directory in (first_dir, second_dir, third_dir):
+                directory.mkdir()
+
+            app = self.make_app(hold, path=first_dir)
+            second = app.project(second_dir)
+            third = app.project(third_dir)
+            app.store.visit(second)
+            app.store.visit(third)
+            first = app.current
+
+            async with app.run_test(size=(128, 36)) as pilot, asyncio.timeout(8):
+                app.select(third)
+                await pilot.pause()
+                await pilot.press("a", "enter")
+                self.assertTrue(third.active)
+
+                app.select(second)
+                await pilot.pause()
+                await pilot.press("shift+tab", "j", "d")
+                self.assertNotIsInstance(app.screen, Picker)
+                self.assertIn(third, app.projects)
+
+                release.set()
+                await pilot.pause()
+                self.assertFalse(third.active)
+
+                await pilot.press("d")
+                self.assertIsInstance(app.screen, Picker)
+                self.assertEqual("Remove project?", app.screen.heading)
+                await pilot.press("escape")
+                self.assertIn(third, app.projects)
+
+                await pilot.press("d", "down", "enter")
+                self.assertEqual([first, second], app.projects)
+                self.assertEqual({first.path, second.path}, {p.path for p in app.store.projects()})
+                self.assertIs(app.current, second)
+
+                first.draft = "back to first"
+                await pilot.press("d", "down", "enter")
+                self.assertIs(app.current, first)
+                self.assertEqual([first], app.projects)
+                self.assertEqual([first.path], [p.path for p in app.store.projects()])
+                self.assertEqual("back to first", app.editor.text)
+
+                await pilot.press("shift+tab", "d")
+                self.assertNotIsInstance(app.screen, Picker)
+                self.assertEqual([first], app.projects)
+                self.assertEqual([first.path], [p.path for p in app.store.projects()])
+
+    async def test_swarm_provider_and_model_display(self):
+        app = demo_app()
+        self.addCleanup(app.store.close)
+        app.engine.models["codex"] = "openai/gpt-5.4-codex-20260101"
+        self.assertEqual("gpt-5.4-codex", app.model_for("codex"))
+        self.assertEqual("custom-v1", app.model_for("codex", "vendor/custom-v1-20260202"))
+        app.engine.models.pop("codex", None)
+        self.assertEqual("gpt-5.3-codex", app.model_for("codex"))
+
+        async with app.run_test(size=(128, 36)) as pilot, asyncio.timeout(8):
+            self.assertIn("gpt-5.3-codex", str(app.query_one("#root-role").content))
+            job_texts = [str(view.content) for view in app.team.query(JobView)]
+            self.assertTrue(any("claude-sonnet-4" in text for text in job_texts))
+            self.assertTrue(any("gemini-2.5-pro" in text for text in job_texts))
+            self.assertTrue(any("gpt-5.3-codex" in text for text in job_texts))
+
+            await pilot.press("ctrl+g")
+            self.assertIn("@codex · gpt-5.3-codex", str(app.screen.query_one(".heading").content))
+            activity_body = str(app.screen.query_one("#activity-text").content)
+            self.assertIn("@claude · claude-sonnet-4", activity_body)
+            self.assertIn("@agy · gemini-2.5-pro", activity_body)
+            await pilot.press("tab")
+            self.assertIn("@claude · claude-sonnet-4", str(app.screen.query_one(".heading").content))
+            await pilot.press("escape")
+
+            await pilot.press("ctrl+p")
+            self.assertIsInstance(app.screen, Picker)
+            options = app.screen.query_one(OptionList)
+            rendered = [str(options.get_option_at_index(i).prompt) for i in range(options.option_count)]
+            self.assertTrue(any("@codex · gpt-5.3-codex" in line for line in rendered))
+            self.assertTrue(any("@claude · claude-sonnet-4" in line for line in rendered))
+            self.assertTrue(any("@agy · gemini-2.5-pro" in line for line in rendered))
+            await pilot.press("escape")
+
+    async def test_growing_prompt_box_on_change_mount_select_and_resize(self):
+        app = demo_app()
+        self.addCleanup(app.store.close)
+        async with app.run_test(size=(128, 36)) as pilot, asyncio.timeout(8):
+            self.assertEqual(3, app.editor.size.height)
+
+            app.editor.load_text("\n".join(f"line {i}" for i in range(7)))
+            await pilot.pause()
+            self.assertEqual(7, app.editor.size.height)
+
+            app.editor.load_text("\n".join(f"line {i}" for i in range(15)))
+            await pilot.pause()
+            self.assertEqual(10, app.editor.size.height)
+
+            first = app.current
+            second = app.projects[1]
+            app.select(second)
+            await pilot.pause()
+            self.assertEqual(3, app.editor.size.height)
+
+            app.select(first)
+            await pilot.pause()
+            self.assertEqual(10, app.editor.size.height)
+
+            app.editor.load_text("")
+            await pilot.pause()
+            self.assertEqual(3, app.editor.size.height)
+
+            await pilot.resize_terminal(100, 18)
+            await pilot.pause()
+            self.assertTrue(app.has_class("flat"))
+            self.assertEqual(2, app.editor.size.height)
+
+    async def test_message_queueing_auto_dequeue_stop_and_queue_dialog(self):
+        gate1 = asyncio.Event()
+        gate2 = asyncio.Event()
+        gate3 = asyncio.Event()
+        gates = [gate1, gate2, gate3]
+        calls = []
+
+        async def run(provider, prompt, cwd):
+            index = len(calls)
+            calls.append(prompt)
+            await gates[index].wait()
+            return f"Reply {index + 1}"
+
+        app = self.make_app(run)
+        async with app.run_test(size=(128, 36)) as pilot, asyncio.timeout(8):
+            app.editor.load_text("First turn")
+            await pilot.press("enter")
+            await pilot.pause()
+            self.assertTrue(app.current.active)
+            self.assertIn("Stop  ^X", str(app.send_button.content))
+            self.assertFalse(app.queue_bar.display)
+
+            app.editor.load_text("Second turn")
+            await pilot.pause()
+            self.assertIn("Queue  ↵", str(app.send_button.content))
+            await pilot.press("enter")
+            await pilot.pause()
+            self.assertEqual("", app.editor.text)
+            self.assertEqual(["Second turn"], app.current.queue)
+            self.assertTrue(app.queue_bar.display)
+            self.assertIn("Queued (1)", str(app.queue_bar.content))
+            self.assertIn("Stop  ^X", str(app.send_button.content))
+
+            app.editor.load_text("Third turn")
+            await pilot.press("enter")
+            await pilot.pause()
+            self.assertEqual(["Second turn", "Third turn"], app.current.queue)
+            self.assertIn("Queued (2)", str(app.queue_bar.content))
+
+            # Finishing turn 1 auto-dequeues and starts turn 2.
+            gate1.set()
+            await pilot.pause()
+            await pilot.pause()
+            self.assertEqual(2, len(app.current.turns))
+            self.assertEqual("Second turn", app.current.turns[1].request)
+            self.assertEqual(["Third turn"], app.current.queue)
+            self.assertTrue(app.current.active)
+
+            # Stopping turn 2 must NOT auto-dequeue turn 3.
+            await pilot.press("ctrl+x")
+            await pilot.pause()
+            self.assertFalse(app.current.active)
+            self.assertEqual("stopped", app.current.turns[1].status)
+            self.assertEqual(["Third turn"], app.current.queue)
+            self.assertTrue(app.queue_bar.display)
+
+            # Manage queue via Ctrl+T q: delete, clear, and send next when idle.
+            app.current.enqueue("Fourth turn")
+            app.update_queue_bar()
+            await pilot.press("ctrl+t", "q")
+            self.assertIsInstance(app.screen, QueueDialog)
+            await pilot.press("d")
+            self.assertEqual(["Fourth turn"], app.current.queue)
+            await pilot.press("enter")
+            await pilot.pause()
+            self.assertNotIsInstance(app.screen, QueueDialog)
+            self.assertEqual(3, len(app.current.turns))
+            self.assertEqual("Fourth turn", app.current.turns[2].request)
+            self.assertEqual([], app.current.queue)
+            self.assertFalse(app.queue_bar.display)
+
+            app.current.enqueue("Clear me")
+            app.update_queue_bar()
+            await pilot.click("#queue-bar")
+            self.assertIsInstance(app.screen, QueueDialog)
+            await pilot.press("c")
+            self.assertEqual([], app.current.queue)
+            await pilot.press("escape")
+            self.assertNotIsInstance(app.screen, QueueDialog)
+
+            gate3.set()
+            await pilot.pause()
