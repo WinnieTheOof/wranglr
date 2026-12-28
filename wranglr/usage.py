@@ -171,7 +171,7 @@ async def read_usage(key: str, binary: str, directory: Path) -> Usage | None:
                 if key == "agy":
                     output, _ = await proc.communicate()
                     return agy_usage(json.loads(output))
-                client = {"name": "rookery", "title": "Rookery", "version": "0.1.0"}
+                client = {"name": "wranglr", "title": "Wranglr", "version": "0.1.0"}
                 await _rpc(proc, {"id": 1, "method": "initialize", "params": {"clientInfo": client}})
                 await _rpc(proc, {"method": "initialized", "params": {}})
                 result = await _rpc(proc, {"id": 2, "method": "account/rateLimits/read",

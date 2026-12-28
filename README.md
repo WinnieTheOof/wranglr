@@ -1,21 +1,42 @@
-# Rookery
+# Wranglr
 
 Run a team of CLI agents from one conversation per project. Choose Codex,
 Claude Code, Agy or a custom CLI to lead. Ask for the outcome in plain language,
 or name the workers and divide the work yourself.
 
-![Rookery's offline demo with three projects, one conversation and three completed assignments](docs/preview.png)
+![Wranglr's offline demo with three projects, one conversation and three completed assignments](docs/preview.png)
 
-## Start
+## Omarchy and Arch Linux
 
-Use Python 3.11+ on macOS or Linux. From a fresh checkout, create an isolated
+The Linux interface is written in C17 with ncursesw. It shares the Python
+3.11+ orchestration engine with macOS over private pipes. Only the Python
+standard library is needed on Linux.
+
+Build and launch the offline demo from the checkout.
+
+```sh
+sudo pacman -S --needed base-devel pkgconf python ncurses json-c glib2
+./bin/wranglr --demo
+```
+
+The launcher runs Make when needed, including after a pull. To install
+a system command tracked by pacman, run `makepkg -si` in the checkout
+as a regular user with `base-devel` installed. Then use `wranglr --demo`
+or `wranglr ~/Projects/my-app` from anywhere. Rebuild the package after
+updating the checkout. Use a UTF-8 terminal with 256 colors.
+
+## macOS
+
+Use Python 3.11+ and Textual. From a fresh checkout, create an isolated
 environment and install the project.
 
 ```sh
 python3 -m venv .venv
 .venv/bin/python -m pip install -e .
-./bin/rookery --demo
+./bin/wranglr --demo
 ```
+
+## First run
 
 The demo uses scripted responses and in-memory projects. Press **Tab**, **↓**,
 then **Enter** to inspect the indexing lead. Ask a question there, or press
@@ -24,15 +45,15 @@ low Codex quota, then send `@codex: Check the index` and approve a handoff to
 Agy with **Ctrl+Y**. In the demo F5 cycles between 4%, 0% and 18% remaining.
 
 For real work, install and sign in to at least one provider CLI separately.
-The doctor command lists the executables Rookery found. It does not check login
+The doctor command lists the executables Wranglr found. It does not check login
 status, model access or available credits.
 
 ```sh
-./bin/rookery --doctor
-./bin/rookery ~/Projects/my-app
+./bin/wranglr --doctor
+./bin/wranglr ~/Projects/my-app
 ```
 
-With no path, Rookery opens the most recent project, or the current directory
+With no path, Wranglr opens the most recent project, or the current directory
 on first launch. A terminal at least 108 columns wide shows both sidebars.
 
 ## Give the lead a task
@@ -40,7 +61,7 @@ on first launch. A terminal at least 108 columns wide shows both sidebars.
 > Have @claude lead the indexing review. Use @agy for coverage and @codex
 > for queries. Keep this read-only and tell me the most useful fix.
 
-The [preset skill](rookery/skills/brief-replies/SKILL.md) asks the orchestrator
+The [preset skill](wranglr/skills/brief-replies/SKILL.md) asks the orchestrator
 to answer simple requests directly. For larger tasks it can appoint domain
 leads to coordinate their own workers. Each domain lead summarizes its branch
 for the main orchestrator. Only the final answer goes into the project chat.
@@ -94,8 +115,8 @@ question. Click a past task count to reopen that turn.
 
 The provider list shows **remaining** percentages for the rolling five-hour
 and seven-day windows. Running providers move to the top, then the configured
-lead and enabled workers. A dash means no current reading. Hover a row to see
-the source. Rookery refreshes in the background every three minutes and drops
+lead and enabled workers. A dash means no current reading. On macOS, hover a row to see
+the source. Wranglr refreshes in the background every three minutes and drops
 readings after ten minutes or when their window resets. No model calls are
 needed to poll usage.
 
@@ -103,9 +124,9 @@ needed to poll usage.
    does not put a provider in the backup pool.
 2. Open **F4 → Quota handoffs**. The default asks once per route per turn.
    **Ctrl+Y** permits that route, and **Esc** declines. To allow automatic
-   switches for this project, select **Automatic → Agy** or let Rookery
+   switches for this project, select **Automatic → Agy** or let Wranglr
    choose among enabled providers. **Off** disables transfers.
-3. At 5% or less in either window, Rookery can move the main orchestrator,
+3. At 5% or less in either window, Wranglr can move the main orchestrator,
    domain leads, high-priority assignments and explicit `@provider:` jobs.
    Other work stays put until quota is exhausted. An explicit quota rejection
    can trigger one retry on another provider. Ordinary errors stay on the
@@ -127,9 +148,9 @@ The swarm records the route. The configured project lead stays unchanged.
   Third-party model pools are separate.
 - Claude uses supported rate-limit events when provided. An existing
   [Claude Code status line](https://code.claude.com/docs/en/statusline) can
-  also pipe its input JSON to `/absolute/path/to/rookery/bin/rookery --claude-status`
+  also pipe its input JSON to `/absolute/path/to/wranglr/bin/wranglr --claude-status`
   before rendering its usual output. The helper keeps only usage figures
-  and reset times in the local state directory. Rookery does not change
+  and reset times in the local state directory. Wranglr does not change
   Claude's configuration.
 - Custom provider commands have no built-in quota feed. A failed call with
   an explicit quota error can still trigger a handoff.
@@ -147,21 +168,24 @@ The swarm records the route. The configured project lead stays unchanged.
 - A turn can run six assignments total across three top-level batches, with
   up to four concurrent delegated calls. Each domain lead may launch one
   batch of workers. A lead releases its slot while its workers run.
-- A CLI call times out after 15 minutes. Rookery limits plain output, stderr
+- A CLI call times out after 15 minutes. Wranglr limits plain output, stderr
   and individual streamed events to 2 MiB each. Built-in adapters extract
   supported tool names and selected file or command names. Activity depends
-  on what the CLI emits. Only Rookery-managed agents appear in the tree.
-- The SQLite database at `~/.local/state/rookery/chat.sqlite3` (or under
+  on what the CLI emits. Only Wranglr-managed agents appear in the tree.
+- The SQLite database at `~/.local/state/wranglr/chat.sqlite3` (or under
   `$XDG_STATE_HOME`) stores chats, branch questions, worker reports, recent
   activity and settings as plaintext. Drafts stay in memory while switching
   projects. The main orchestrator gets up to 8,000 characters of recent chat
   and up to 1,600 characters per direct report. Switching the orchestrator
   shares this context with the next provider. Providers may keep their own logs.
 
+Earlier Rookery installations keep their existing state and configuration
+under `rookery/` until the corresponding files exist under `wranglr/`.
+
 ## Add a CLI
 
-Define a provider in `~/.config/rookery/providers.toml` (or under
-`$XDG_CONFIG_HOME`). Restart Rookery to load changes. Reusing an existing
+Define a provider in `~/.config/wranglr/providers.toml` (or under
+`$XDG_CONFIG_HOME`). Restart Wranglr to load changes. Reusing an existing
 provider ID replaces its command.
 
 ```toml
@@ -176,7 +200,7 @@ failure. For CLIs that need a positional prompt, add `"{prompt}"` as a
 separate argument. Enable the provider in the roster or choose it as lead.
 
 An orchestrator must follow the supplied prompt and return either plain text
-or a JSON object like this when delegating. Rookery validates the whole
+or a JSON object like this when delegating. Wranglr validates the whole
 batch before starting it. Append `"lead"` as a fourth value to give a
 domain lead permission to coordinate workers. Object-form assignments
 with `provider`, `title`, `task` and optional `role` and `priority` are also
@@ -187,6 +211,9 @@ accepted. Mark critical work with a fifth value of `"high"` after the role.
 ```
 
 ## Test
+
+On Linux, `make test` runs the shared engine tests and drives the compiled
+interface through a pseudo-terminal. On macOS, run the Textual suite with
 
 ```sh
 .venv/bin/python -m unittest discover -s tests -v

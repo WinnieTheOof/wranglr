@@ -7,11 +7,11 @@ from unittest.mock import AsyncMock
 
 from textual.widgets import Input
 
-from rookery.app import Rookery
-from rookery.demo import demo_app
-from rookery.providers import Provider
-from rookery.state import Store
-from rookery.widgets import AddProject, Approval, Details, JobView, Picker
+from wranglr.app import Wranglr
+from wranglr.demo import demo_app
+from wranglr.providers import Provider
+from wranglr.state import Store
+from wranglr.widgets import AddProject, Approval, Details, JobView, Picker
 
 PLAN = json.dumps({"tasks": [{"provider": "claude", "title": "Review", "task": "Check docs"}]})
 
@@ -19,7 +19,7 @@ PLAN = json.dumps({"tasks": [{"provider": "claude", "title": "Review", "task": "
 class InterfaceTests(unittest.IsolatedAsyncioTestCase):
     def make_app(self, runner):
         providers = {k: Provider(k.capitalize(), ("fake",)) for k in ("codex", "claude")}
-        app = Rookery(Store(), providers, runner=runner)
+        app = Wranglr(Store(), providers, runner=runner)
         self.addCleanup(app.store.close)
         return app
 

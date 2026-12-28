@@ -7,15 +7,13 @@ import unittest
 from pathlib import Path
 from unittest.mock import AsyncMock
 
-from rookery.demo import demo_app
-from rookery.engine import Engine
-from rookery.providers import Provider, ProviderError, QuotaExceeded, run_cli
-from rookery.state import Project, Turn
-from rookery.swarm import ProviderRow
-from rookery.usage import (
+from wranglr.demo import demo_app
+from wranglr.engine import Engine
+from wranglr.providers import Provider, ProviderError, QuotaExceeded, run_cli
+from wranglr.state import Project, Turn
+from wranglr.usage import (
     Usage, Window, agy_usage, claude_event, codex_usage, percent, read_usage, save_claude_status,
 )
-from rookery.widgets import Handoff
 
 
 class UsageTests(unittest.IsolatedAsyncioTestCase):
@@ -194,6 +192,8 @@ class RoutingTests(unittest.IsolatedAsyncioTestCase):
 
 class QuotaUITests(unittest.IsolatedAsyncioTestCase):
     async def test_demo_approval_changes_active_order_without_auto_permission(self):
+        from wranglr.widgets import Handoff
+        from wranglr.swarm import ProviderRow
         app = demo_app()
         self.addCleanup(app.store.close)
         release = asyncio.Event()

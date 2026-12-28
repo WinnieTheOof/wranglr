@@ -6,7 +6,6 @@ import re
 import time
 from pathlib import Path
 
-from .app import Rookery
 from .providers import BUILTINS, Provider
 from .state import Job, Project, Store, Turn
 from .usage import Usage, Window
@@ -44,20 +43,19 @@ async def simulate(provider: Provider, prompt: str, cwd: Path) -> str:
     ]})
 
 
-def demo_app() -> Rookery:
+def demo_data():
     providers = {k: Provider(v[0], ("demo",)) for k, v in BUILTINS.items()}
     store = Store()
     root = Path.home() / "Projects"
     for name, lead in [("field-notes", "agy"), ("beacon", "claude"), ("atlas", "codex")]:
         store.visit(Project(root / name, lead))
-    app = Rookery(store, providers, runner=simulate, demo=True)
-    app.engine.usage.update({
+    usage = {
         "codex": Usage(Window(18), Window(62), "Simulated Codex"),
         "claude": Usage(Window(76), Window(48), "Simulated Claude"),
         "agy": Usage(Window(93), Window(85), "Simulated Agy"),
-    })
+    }
     start = time.time() - 150
-    project = app.current
+    project = store.projects()[0]
     project.turns = [
         Turn("Where does Atlas build its search index?", "codex", start - 60, start - 56,
              "done", "In src/search/index.ts. The rebuild runs after each import."),
@@ -81,4 +79,13 @@ def demo_app() -> Rookery:
     store.visit(project)
     for turn in project.turns:
         store.save(project, turn)
+    return store, providers, usage
+
+
+def demo_app():
+    from .app import Wranglr
+
+    store, providers, usage = demo_data()
+    app = Wranglr(store, providers, runner=simulate, demo=True)
+    app.engine.usage.update(usage)
     return app

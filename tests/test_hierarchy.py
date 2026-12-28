@@ -5,9 +5,9 @@ import unittest
 from pathlib import Path
 from unittest.mock import AsyncMock
 
-from rookery.engine import Engine, MAX_JOBS
-from rookery.providers import Provider, ProviderError, run_cli
-from rookery.state import Job, Project, Store, Turn
+from wranglr.engine import Engine, MAX_JOBS
+from wranglr.providers import Provider, ProviderError, run_cli
+from wranglr.state import Job, Project, Store, Turn
 
 
 def plan(*jobs):

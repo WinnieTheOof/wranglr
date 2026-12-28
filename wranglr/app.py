@@ -22,9 +22,9 @@ from .widgets import (
 )
 
 
-class Rookery(App):
-    TITLE = "Rookery"
-    CSS_PATH = "rookery.tcss"
+class Wranglr(App):
+    TITLE = "Wranglr"
+    CSS_PATH = "wranglr.tcss"
     ENABLE_COMMAND_PALETTE = False
     BINDINGS = [
         ("ctrl+n", "add", "Add project"),
@@ -78,7 +78,7 @@ class Rookery(App):
     def compose(self) -> ComposeResult:
         with Horizontal(id="workspace"):
             with Vertical(id="left"):
-                yield Static(Text.assemble(("◥◣ ", PEACH), ("Rookery", "bold " + PAPER)), id="logo")
+                yield Static(Text.assemble(("◥◣ ", PEACH), ("Wranglr", "bold " + PAPER)), id="logo")
                 with Horizontal(classes="section"):
                     yield Link("PROJECTS  ‹", lambda: self.action_toggle("left"))
                     yield Link("+  ^N", self.action_add, id="add")
@@ -462,7 +462,7 @@ class Rookery(App):
             ("Ctrl+J", "New line"), ("Ctrl+X", "Stop this run"), ("Ctrl+Q", "Stop all runs and quit"),
         ]:
             guide.append(keys.ljust(18), MINT).append(label + "\n")
-        self.push_screen(Details("Rookery  ·  Shortcuts", guide))
+        self.push_screen(Details("Wranglr  ·  Shortcuts", guide))
 
     def example(self, request: str):
         if not self.editor.text.strip():

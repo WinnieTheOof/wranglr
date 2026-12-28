@@ -1,0 +1,122 @@
+"""Exercise the actual Linux UI on a pseudo-terminal, without provider accounts."""
+
+import os
+import pty
+import re
+import select
+import signal
+import subprocess
+import sys
+import tempfile
+import termios
+import time
+from pathlib import Path
+
+
+class Terminal:
+    def __init__(self, *args, root):
+        self.fd, tty = pty.openpty()
+        termios.tcsetwinsize(tty, (36, 128))
+        env = dict(os.environ, TERM="xterm-256color", LC_ALL="C.UTF-8", HOME=str(root),
+                   XDG_CONFIG_HOME=str(root), XDG_STATE_HOME=str(root))
+        # Isolate discovery from any CLIs the person running the tests uses.
+        tools = root / "tools"
+        tools.mkdir(exist_ok=True)
+        if not (tools / "python3").exists():
+            (tools / "python3").symlink_to(sys.executable)
+        env["PATH"] = str(tools)
+        self.process = subprocess.Popen([sys.argv[1], *args], env=env, stdin=tty, stdout=tty, stderr=tty)
+        os.close(tty)
+        self.buffer = b""
+
+    def send(self, data):
+        os.write(self.fd, data.encode())
+
+    def expect(self, token, timeout=15):
+        end = time.monotonic() + timeout
+        while time.monotonic() < end:
+            if token.encode() in self.buffer:
+                self.buffer = self.buffer.split(token.encode(), 1)[1]
+                return
+            if select.select([self.fd], [], [], .1)[0]:
+                try:
+                    self.buffer += os.read(self.fd, 65536)
+                except OSError:
+                    break
+        clean = re.sub(rb"\x1b\[[0-9;?]*[A-Za-z]", b"", self.buffer)
+        raise AssertionError(f"Expected {token!r}, saw {clean[-1600:].decode(errors='replace')!r}")
+
+    def resize(self, rows, columns):
+        termios.tcsetwinsize(self.fd, (rows, columns))
+        self.process.send_signal(signal.SIGWINCH)
+
+    def quit(self):
+        self.send("\x11")
+        assert self.process.wait(timeout=10) == 0
+        os.close(self.fd)
+
+
+with tempfile.TemporaryDirectory() as home:
+    root = Path(home)
+    term = Terminal("--demo", root=root)
+    term.expect("Wranglr")
+    term.expect("Indexing")
+    term.expect("18%")
+    term.send("\tj\r")
+    term.expect("Swarm activity")
+    term.expect("Ask this lead")
+    term.send("What next?\r")
+    term.expect("touches every row")
+    term.send("\x1b\x1b")
+    term.expect("Tab Focus")
+    term.send("\x1b[15~")  # F5
+    term.expect("Refreshing usage")
+    term.send("@codex: Check the index\r")
+    term.expect("Permission required")
+    term.expect("@agy")
+    term.send("\x19")
+    term.expect("Demo complete")
+    term.resize(24, 80)
+    term.expect("Message the orchestrator")
+    term.send("\x12")
+    term.expect("PROVIDERS")
+    term.send("\x1b\x0f")
+    term.expect("Switch project")
+    term.send("j\r")
+    term.expect("What should the team tackle?")
+    term.send("\x1bOS")  # F4
+    term.expect("Quota handoffs")
+    term.send("\r")
+    term.expect("Ask before switching")
+    term.send("k\r")
+    term.expect("Choose an enabled provider")
+    term.quit()
+    assert not (root / "wranglr/chat.sqlite3").exists()
+    print("OK · demo, lead follow-up, quota handoff, resize and navigation")
+
+    term = Terminal("--demo", root=root)
+    term.expect("18%")
+    term.send("\x1b[15~")
+    term.expect("Refreshing usage")
+    term.send("Test the reset flow\r")
+    term.expect("Permission required")
+    term.quit()
+    print("OK · exit with a pending approval")
+
+    config = root / "wranglr"
+    config.mkdir(exist_ok=True)
+    (config / "providers.toml").write_text(
+        '[providers.local]\ncommand = ["/bin/sh", "-c", "read line; echo offline-report"]\n')
+    term = Terminal(str(root), root=root)
+    term.expect("Message the orchestrator")
+    term.send("\x1b[200~check ünicode\nline two\x1b[201~")
+    term.expect("line two")
+    term.send("\r")
+    term.expect("offline-report")
+    term.quit()
+    term = Terminal(str(root), root=root)
+    term.expect("check ünicode")
+    term.expect("line two")
+    term.expect("offline-report")
+    term.quit()
+    print("OK · local provider, Unicode paste and restored chat")

@@ -6,7 +6,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from rookery.providers import Provider, ProviderError, discover, executable, run_cli
+from wranglr.providers import Provider, ProviderError, discover, executable, run_cli
 
 
 class ProviderTests(unittest.IsolatedAsyncioTestCase):
@@ -31,7 +31,7 @@ class ProviderTests(unittest.IsolatedAsyncioTestCase):
 label = "Custom"
 command = ["/bin/echo", "{prompt}"]
 ''')
-        with patch("rookery.providers.executable", return_value=None):
+        with patch("wranglr.providers.executable", return_value=None):
             custom = discover(config)["local"]
         prompt = 'literal $(touch unsafe) " ; echo extra'
         self.assertEqual(prompt, await run_cli(custom, prompt, self.root))
@@ -59,7 +59,7 @@ command = ["/bin/echo", "{prompt}"]
             os.kill(int((self.root / "pid").read_text()), 0)
 
     async def test_timeout_and_output_limit(self):
-        with patch("rookery.providers.TIMEOUT", 0.1), self.assertRaisesRegex(ProviderError, "timed out"):
+        with patch("wranglr.providers.TIMEOUT", 0.1), self.assertRaisesRegex(ProviderError, "timed out"):
             await run_cli(Provider("delay", ("/bin/sleep", "5")), "", self.root)
         noisy = Provider("noisy", (sys.executable, "-c", "print('x' * 3000000)"))
         async with asyncio.timeout(3):
