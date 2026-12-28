@@ -36,12 +36,21 @@ async def check_agy(provider):
 def main(native=None):
     parser = argparse.ArgumentParser(prog="wranglr", description="Wranglr · One orchestrator chat per project.")
     parser.add_argument("project", nargs="?", type=Path, help="directory to open")
+    parser.add_argument("--herdr", action="store_true", help="start or reattach to a persistent Herdr Core terminal")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--demo", action="store_true", help="open a simulated offline workspace")
     mode.add_argument("--doctor", nargs="?", const="all", choices=("all", "agy"),
                       help="list provider executables, or add agy to send one small diagnostic prompt")
     mode.add_argument("--claude-status", action="store_true", help="read Claude status-line quota JSON from stdin")
     args = parser.parse_args()
+    if args.herdr:
+        from .herdr import attach
+        if args.doctor or args.claude_status or (args.project and args.demo):
+            parser.error("--herdr takes a project directory or --demo")
+        try:
+            return attach(args.project, args.demo, native is not None)
+        except (ValueError, KeyError, TypeError, OSError) as exc:
+            parser.exit(1, f"Could not open Herdr session: {exc}\n")
     state = data_dir(Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state")), "chat.sqlite3")
     if args.claude_status:
         save_claude_status(state, json.load(sys.stdin))

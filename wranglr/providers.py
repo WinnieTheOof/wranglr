@@ -116,7 +116,8 @@ def _agy_hint(message: str) -> str:
 
 async def run_cli(provider: Provider, prompt: str, cwd: Path, *,
                   activity: Callable[[str], None] = lambda _: None,
-                  usage: Callable[[dict], None] = lambda _: None) -> str:
+                  usage: Callable[[dict], None] = lambda _: None,
+                  isolated: bool = False) -> str:
     if not provider.command:
         raise ProviderError(f"{provider.label} is unavailable. Check your PATH or switch with Ctrl+P.")
     argv = [prompt if arg == "{prompt}" else arg for arg in provider.command]
@@ -140,9 +141,16 @@ async def run_cli(provider: Provider, prompt: str, cwd: Path, *,
             finally:
                 proc.stdin.close()
 
+    env = dict(os.environ, PWD=str(cwd))
+    if isolated:
+        # A caller launched from a Git hook can still point Git at the parent
+        # checkout despite the worker having its own current directory.
+        for key in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR",
+                    "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_PREFIX"):
+            env.pop(key, None)
     try:
         proc = await asyncio.create_subprocess_exec(
-            *argv, cwd=cwd, start_new_session=True, limit=MAX_OUTPUT,
+            *argv, cwd=cwd, env=env, start_new_session=True, limit=MAX_OUTPUT,
             stdin=asyncio.subprocess.PIPE if use_stdin else asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
         )

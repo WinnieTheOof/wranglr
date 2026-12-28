@@ -18,7 +18,7 @@ from .swarm import Projects, ProviderRow, Swarm
 from .usage import LOW, Usage, Window, read_usage
 from .widgets import (
     COLORS, DIM, ICE, MINT, MUTED, PAPER, PEACH, RED, AddProject, Approval, Composer,
-    Activity, Details, Handoff, JobView, Link, Picker, Transcript, shorten, status_line,
+    Activity, Details, EditTodo, Handoff, JobView, Link, Picker, Transcript, shorten, status_line,
 )
 
 
@@ -28,6 +28,7 @@ class Wranglr(App):
     ENABLE_COMMAND_PALETTE = False
     BINDINGS = [
         ("ctrl+n", "add", "Add project"),
+        Binding("ctrl+t", "todo", "Add to-do", priority=True),
         ("ctrl+o", "projects", "Projects"),
         ("ctrl+p", "provider", "Orchestrator"),
         ("ctrl+g", "swarm", "Swarm"),
@@ -78,13 +79,15 @@ class Wranglr(App):
     def compose(self) -> ComposeResult:
         with Horizontal(id="workspace"):
             with Vertical(id="left"):
-                yield Static(Text.assemble(("◥◣ ", PEACH), ("Wranglr", "bold " + PAPER)), id="logo")
+                yield Link(Text.assemble(("◥◣ ", PEACH), ("Wranglr", "bold " + PAPER)),
+                           lambda: self.action_toggle("left"), id="logo")
                 with Horizontal(classes="section"):
-                    yield Link("PROJECTS  ‹", lambda: self.action_toggle("left"))
-                    yield Link("+  ^N", self.action_add, id="add")
+                    self.todo_header = Link("", self.action_todo)
+                    yield self.todo_header
+                    yield Link("+  ^T", self.action_todo, id="add")
                 self.project_list = Projects(id="projects")
                 yield self.project_list
-                yield Link("＋ Open project", self.action_add, id="open")
+                yield Link("+ Open project    ^N", self.action_add, id="open")
             with Vertical(id="center"):
                 with Horizontal(id="top"):
                     self.location = Link("", self.action_projects, id="location")
@@ -233,7 +236,7 @@ class Wranglr(App):
         self.resize_panels()
         column = self.project_list if side == "left" else self.team
         if side == "left":
-            column.cursor = self.projects.index(self.current)
+            column.cursor = self.project_list.initial_row()
         column.focus()
         self.call_after_refresh(column.highlight)
 
@@ -263,6 +266,8 @@ class Wranglr(App):
         self.focus_column("right")
 
     def action_settings(self):
+        project = self.current
+
         def choose(index):
             if index == 0:
                 self.gamify = not self.gamify
@@ -272,14 +277,22 @@ class Wranglr(App):
                 self.configure_handoffs()
             elif index == 2:
                 self.action_usage()
+            elif index == 3 and not project.active and not self.demo:
+                project.isolate = not project.isolate
+                self.store.visit(project)
+                self.notify("Isolate workers " + ("on" if project.isolate else "off"))
         state = "On" if self.gamify else "Off"
         mode = self.current.handoff.replace("to:", "auto → ")
         refresh = "Simulate Codex usage" if self.demo else "Refresh usage"
         items = [Option(f"Swarm XP            {state}"), Option(f"Quota handoffs      {mode}"),
-                 Option(f"{refresh}    F5")]
+                 Option(f"{refresh}    F5"),
+                 Option(f"Isolate workers     {'On' if project.isolate else 'Off'}",
+                        disabled=project.active or self.demo)]
+        isolation_note = ("Isolation requires a real project." if self.demo else
+                          "Isolated workers use clean Git worktrees. Edits stay there for review.")
         self.push_screen(Picker("Settings", items, note=(
             "Each successful delegated turn earns 10 XP. A level takes 50 XP. "
-            "Handoff permission is saved for this project.")), choose)
+            "Handoffs and isolation are saved per project. " + isolation_note)), choose)
 
     def configure_handoffs(self):
         project = self.current
@@ -317,6 +330,7 @@ class Wranglr(App):
             self.editor.load_text(project.draft)
             self.editor.move_cursor(self.editor.document.end)
             self.team.cursor = 0
+            self.project_list.scroll_home(animate=False)
             self.redraw()
         self.focus_chat()
 
@@ -326,14 +340,10 @@ class Wranglr(App):
         self.chat.refresh(recompose=True)
         self.update_header()
         self.call_after_refresh(self.chat.anchor)
-        self.call_after_refresh(self.reveal_current)
-
-    def reveal_current(self):
-        for link in self.project_list.query(".current"):
-            link.scroll_visible(animate=False)
 
     def update_header(self):
         project = self.current
+        self.update_todo_header()
         self.location.update(Text.assemble((project.name + "  ▾", "bold " + PAPER),
                                            ("\n" + shorten(project.path), MUTED)))
         lead = project.turns[-1].lead if project.active else project.lead
@@ -391,6 +401,43 @@ class Wranglr(App):
             self.unread.add(project.path)
             self.project_list.refresh(recompose=True)
 
+    def update_todo_header(self):
+        items = self.current.todos
+        line = Text("TO-DO", MUTED)
+        if items:
+            done = sum(item.done for item in items)
+            line.append(f"  {done}/{len(items)}", MINT if done == len(items) else DIM)
+        self.todo_header.update(line)
+
+    def action_todo(self):
+        self.edit_todo(-1)
+
+    def edit_todo(self, index: int):
+        def finish(result):
+            if result:
+                action, text = result
+                if action == "delete":
+                    self.delete_todo(index)
+                else:
+                    self.change_todo(action, index, text)
+        initial = self.current.todos[index].text if index >= 0 else ""
+        self.push_screen(EditTodo(initial), finish)
+
+    def delete_todo(self, index: int):
+        def confirm(choice):
+            if choice == 1:
+                self.change_todo("delete", index)
+        self.push_screen(Picker("Delete to-do?", [Option("Keep"), Option("Delete")],
+                                note=self.current.todos[index].text), confirm)
+
+    def change_todo(self, action, index, text=""):
+        self.current.update_todo(action, index, text)
+        self.store.visit(self.current)
+        self.update_todo_header()
+        n = len(self.current.todos)
+        self.project_list.cursor = n - 1 if action == "add" else max(0, min(index, n - 1))
+        self.project_list.refresh(recompose=True)
+
     def action_projects(self):
         items = [Option(Text.assemble((p.name, "bold " + PAPER),
                                      ("   " + shorten(p.path), MUTED))) for p in self.projects]
@@ -445,7 +492,7 @@ class Wranglr(App):
         self.push_screen(Details("Brief replies  ·  active", Text(SKILL)))
 
     def action_guide(self):
-        guide = Text("One thread per directory. Agents share files. Open trusted projects only.\n\n")
+        guide = Text("One thread per directory. F4 enables isolated worker worktrees.\n\n")
         guide.append("Choose workers in the right column. ", "bold " + PEACH)
         guide.append("Click or Space toggles a provider. −/+ set parallel slots. "
                      "An @mention enables that provider for one turn. For instant dispatch, "
@@ -457,6 +504,8 @@ class Wranglr(App):
             ("F2 / F3", "Projects / swarm sidebar"), ("F4", "Settings and quota handoffs"),
             ("F5", "Refresh 5h / 7d remaining. — means unknown."),
             ("Ctrl+O / N", "Switch / open project"), ("Ctrl+P", "Choose orchestrator"),
+            ("Ctrl+T", "Add a project to-do"),
+            ("Space / e / d", "Toggle, edit or delete the selected to-do"),
             ("Ctrl+R", "Worker roster"), ("Ctrl+G", "Activity. Tab through agents to ask a lead."),
             ("Ctrl+B", "Toggle both sidebars"), ("PgUp / Dn", "Scroll chat"),
             ("Ctrl+J", "New line"), ("Ctrl+X", "Stop this run"), ("Ctrl+Q", "Stop all runs and quit"),

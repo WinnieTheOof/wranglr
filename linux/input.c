@@ -62,6 +62,7 @@ static Json *detail(App *a, int index, int *total) {
 Json *detail_job(App *a) { return detail(a,a->node,NULL); }
 
 static Editor *active_editor(App *a) {
+    if (a->dialog == ADD_TODO || a->dialog == EDIT_TODO) return &a->field;
     if (a->dialog == OPEN || (a->dialog == DETAILS && eq(str(detail_job(a),"role"),"lead")
         && !num(a->state,"asking"))) return &a->field;
     if (a->focus == CHAT && !a->dialog && !a->sending) return draft(a);
@@ -72,6 +73,7 @@ static void show(App *a, Dialog dialog) {
     a->dialog = dialog;
     a->choice = a->detail_scroll = 0;
     field_set(&a->field,"");
+    if (dialog == EDIT_TODO) field_set(&a->field,str(at(todos(a),a->project_row),"text"));
     if (dialog == SWITCH) a->choice = a->selected;
     if (dialog == LEAD)
         for (guint i=0; i<a->providers->len; ++i)
@@ -89,7 +91,8 @@ int options(App *a) {
     switch (a->dialog) {
     case SWITCH: return count(get(a->state,"projects"))+1;
     case LEAD: return a->providers->len;
-    case SETTINGS: return 4;
+    case SETTINGS: return 5;
+    case DELETE_TODO: return 2;
     case POLICY: return 3+a->providers->len;
     default: return 0;
     }
@@ -106,6 +109,18 @@ const char *policies[] = {"ask","off","auto"};
 static void choose(App *a) {
     int i = a->choice;
     switch (a->dialog) {
+    case ADD_TODO: case EDIT_TODO: {
+        g_autofree char *value=g_strdup(a->field.text->str);
+        if (!*g_strstrip(value)) { notice(a,"Enter a to-do."); return; }
+        bool add=a->dialog==ADD_TODO;
+        if (add) a->project_row=count(todos(a));
+        command(a,add?"todo.add":"todo.edit",value,a->project_row);
+        if (!showing(a,PROJECTS)) notice(a,"Saved to project to-dos · F2 to view");
+        break;
+    }
+    case DELETE_TODO:
+        if (i==1) command(a,"todo.delete",NULL,a->project_row);
+        break;
     case OPEN: command(a,"open",a->field.text->str,0); a->focus=CHAT; break;
     case SWITCH:
         if (i == options(a)-1) show(a,OPEN);
@@ -117,6 +132,7 @@ static void choose(App *a) {
         if (i == 1) command(a,"xp",NULL,0);
         if (i == 2) show(a,SKILL);
         if (i == 3) { command(a,"refresh",NULL,0); show(a,NONE); }
+        if (i == 4) command(a,"isolate",NULL,0);
         return;
     case POLICY: {
         g_autofree char *target = g_strconcat("to:",str(provider(a,i-3),"key"),NULL);
@@ -175,6 +191,11 @@ static void mouse(App *a) {
         if (m.x<h.x || m.x>=h.x+h.width || m.y<h.y || m.y>=h.y+h.height) continue;
         int i = h.index;
         switch (h.key) {
+        case HIT_TODO: case HIT_EDIT:
+            a->project_row=i;
+            if (h.key==HIT_EDIT) show(a,EDIT_TODO);
+            else command(a,"todo.toggle",NULL,i);
+            break;
         case HIT_PROJECT: select_project(a,i); break;
         case HIT_JOB: inspect(a,count(turns(a))-1,i); break;
         case HIT_FOLD: a->focus=SWARM; a->swarm_row=i+1; fold(a,i,0); break;
@@ -240,13 +261,13 @@ void input(App *a, wint_t key, bool special) {
     switch (k) {
     case '\t': case KEY_BTAB:
         a->focus=(a->focus+(k=='\t'?1:2))%3;
-        if (a->focus == PROJECTS) a->project_row=a->selected;
+        if (a->focus == PROJECTS) a->project_row=initial_row(a);
         return;
     case KEY_F(1): show(a,HELP); return;
     case KEY_F(2):
         a->hide_left=showing(a,PROJECTS);
         a->focus=a->hide_left ? CHAT : PROJECTS;
-        a->project_row=a->selected;
+        a->project_row=initial_row(a);
         return;
     case KEY_F(3):
         a->hide_right=showing(a,SWARM);
@@ -260,16 +281,23 @@ void input(App *a, wint_t key, bool special) {
     case 15: show(a,SWITCH); return;
     case 16: show(a,LEAD); return;
     case 18: a->focus=SWARM; a->swarm_row=MIN(nrows(a)-1,1+(int)a->branches->len); return;
+    case 20: show(a,ADD_TODO); return;
     case 24: command(a,"cancel",NULL,0); return;
     }
     if (a->focus == CHAT) {
         if (k=='\r') send_prompt(a);
         else if (!a->sending) edit(draft(a),k);
     } else if (a->focus == PROJECTS) {
-        int n = count(get(a->state,"projects"));
+        int n=left_rows(a), items=count(todos(a));
         if (up || down) a->project_row=(a->project_row+(up?n-1:1))%n;
-        if (k=='\r') select_project(a,a->project_row);
-        if (k=='+') show(a,OPEN);
+        else if (k==KEY_HOME) a->project_row=0;
+        else if (k==KEY_END) a->project_row=n-1;
+        else if (k=='+') show(a,ADD_TODO);
+        else if (a->project_row<items) {
+            if (k=='\r' || k==' ') command(a,"todo.toggle",NULL,a->project_row);
+            if (k=='e') show(a,EDIT_TODO);
+            if (k=='d') show(a,DELETE_TODO);
+        } else if (k=='\r') select_project(a,a->project_row-items);
     } else {
         int n = nrows(a), row = a->swarm_row, jobs = a->branches->len;
         if (up || down) a->swarm_row=(row+(up?n-1:1))%n;

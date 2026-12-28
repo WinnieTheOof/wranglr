@@ -22,6 +22,7 @@ class Job:
     children: list["Job"] = field(default_factory=list)
     activity: list[str] = field(default_factory=list)
     messages: list[dict[str, str]] = field(default_factory=list)
+    worktree: str = ""
 
     @classmethod
     def load(cls, data: dict) -> "Job":
@@ -64,6 +65,12 @@ class Turn:
 
 
 @dataclass
+class Todo:
+    text: str
+    done: bool = False
+
+
+@dataclass
 class Project:
     path: Path
     lead: str
@@ -71,6 +78,26 @@ class Project:
     draft: str = ""
     roster: dict[str, int] | None = None
     handoff: str = "ask"
+    todos: list[Todo] = field(default_factory=list)
+    isolate: bool = False
+
+    def update_todo(self, action: str, index: int = -1, text: str = "") -> None:
+        if action != "add" and not 0 <= index < len(self.todos):
+            raise ValueError("Select a to-do first.")
+        if action in ("add", "edit"):
+            text = " ".join(text.split())
+            if not text:
+                raise ValueError("Enter a to-do.")
+            if action == "add":
+                self.todos.append(Todo(text))
+            else:
+                self.todos[index].text = text
+        elif action == "toggle":
+            self.todos[index].done = not self.todos[index].done
+        elif action == "delete":
+            self.todos.pop(index)
+        else:
+            raise ValueError("Unknown to-do action.")
 
     @property
     def slots(self) -> dict[str, int]:
@@ -115,10 +142,11 @@ class Store:
 
     def visit(self, project: Project) -> None:
         with self.db:
-            self.db.execute("INSERT OR REPLACE INTO settings VALUES (?,?)",
-                            ("handoff:" + str(project.path), json.dumps(project.handoff)))
-            self.db.execute("INSERT OR REPLACE INTO settings VALUES (?,?)",
-                            ("roster:" + str(project.path), json.dumps(project.roster)))
+            preferences = {"handoff": project.handoff, "roster": project.roster,
+                           "isolate": project.isolate, "todos": [asdict(t) for t in project.todos]}
+            self.db.executemany("INSERT OR REPLACE INTO settings VALUES (?,?)",
+                                [(f"{key}:{project.path}", json.dumps(value))
+                                 for key, value in preferences.items()])
             self.db.execute("""
                 INSERT INTO projects VALUES (?, ?, ?)
                 ON CONFLICT(path) DO UPDATE SET lead=excluded.lead, visited=excluded.visited
@@ -140,7 +168,9 @@ class Store:
             rows = self.db.execute("SELECT id,data FROM turns WHERE project=? ORDER BY id", (path,))
             projects.append(Project(Path(path), lead, [Turn.load(data, key) for key, data in rows],
                                     roster=self.setting("roster:" + path),
-                                    handoff=self.setting("handoff:" + path, "ask")))
+                                    handoff=self.setting("handoff:" + path, "ask"),
+                                    todos=[Todo(**t) for t in self.setting("todos:" + path, [])],
+                                    isolate=self.setting("isolate:" + path, False)))
         return projects
 
     def close(self) -> None:

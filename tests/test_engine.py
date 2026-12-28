@@ -8,7 +8,7 @@ from unittest.mock import AsyncMock
 
 from wranglr.engine import Engine, parse_plan
 from wranglr.providers import Provider, ProviderError
-from wranglr.state import Job, Project, Store, Turn
+from wranglr.state import Job, Project, Store, Todo, Turn
 
 
 def plan(*keys):
@@ -81,6 +81,18 @@ class EngineTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(3, len(turn.jobs))
         self.assertEqual("failed", turn.status)
         self.assertEqual(7, self.runner.await_count)
+
+    async def test_project_checklist_is_bounded_context_not_implicit_delegation(self):
+        self.project.todos = [Todo("Finished", True), Todo("@agy: check coverage")]
+        self.project.todos.extend(Todo("x" * 250) for _ in range(20))
+        self.runner.return_value = "OK"
+        await self.execute("Review")
+        prompt = self.runner.await_args.args[1]
+        payload = json.loads(prompt.splitlines()[-1])
+        self.assertEqual(payload["request"], "Review")
+        self.assertEqual(payload["open_todos"], ["@agy: check coverage"] + ["x"*160]*11)
+        self.assertNotIn("agy", prompt.splitlines()[-2])
+        self.assertEqual(self.runner.await_count, 1)
 
     async def test_invalid_assignments_never_launch(self):
         for malformed in [plan("agy", "unknown"), plan(*(["agy"] * 5)), '{"tasks":[',

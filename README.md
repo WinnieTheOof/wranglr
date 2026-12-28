@@ -4,7 +4,7 @@ Run a team of CLI agents from one conversation per project. Choose Codex,
 Claude Code, Agy or a custom CLI to lead. Ask for the outcome in plain language,
 or name the workers and divide the work yourself.
 
-![Wranglr's offline demo with three projects, one conversation and three completed assignments](docs/preview.png)
+![Wranglr with the Atlas project checklist, one conversation and three completed assignments](docs/preview.png)
 
 ## Omarchy and Arch Linux
 
@@ -57,6 +57,42 @@ in a temporary directory through the same adapter the chat uses.
 With no path, Wranglr opens the most recent project, or the current directory
 on first launch. A terminal at least 108 columns wide shows both sidebars.
 
+## Keep track of a project
+
+Press **Ctrl+T** to add a to-do without losing your chat draft. The left
+panel shows the active project's checklist and how many items are done.
+Press **Shift+Tab** from chat to focus it, move with **j/k** or the arrow
+keys, and use **Space** to check an item off or reopen it. Press **e** to
+edit or **d** to delete. You can also click an item to toggle it or click
+its **⋯** to edit it.
+
+Projects appear below the checklist. **Ctrl+O** opens the full project
+picker even when the checklist fills the panel. **F2** hides or reveals
+the panel. Wranglr saves your list by directory and sends the lead up to
+12 open items, up to 160 characters each, as context. You control which
+items are complete. A to-do alone never starts a task or enables a provider.
+
+## Keep working across SSH disconnects
+
+With [Herdr Core](https://herdr.dev/core/) installed on the machine that
+runs Wranglr, launch a persistent terminal from your checkout.
+
+```sh
+./bin/wranglr --herdr ~/Projects/my-app
+```
+
+Detach with **Ctrl+\\**. Reconnect with `./bin/wranglr --herdr` or
+`hc attach wranglr`. A live session always reopens where you left it.
+The directory argument is used on first launch only. Use **Ctrl+O**
+to change projects once connected. **Ctrl+Q** ends Wranglr and stops
+active calls. The demo has its own separate `--herdr --demo` session.
+
+Herdr owns the terminal and keeps work running while its server is alive.
+Wranglr reports idle, working, blocked, done and error states through
+OSC 7501. A pending approval in any project marks the session blocked.
+Use `hc get wranglr` to see its state. Status records contain no prompts
+or file paths. The terminal itself still contains the visible conversation.
+
 ## Give the lead a task
 
 > Have @claude lead the indexing review. Use @agy for coverage and @codex
@@ -100,9 +136,11 @@ question. Click a past task count to reopen that turn.
 | Esc | Close a dialog or return from a sidebar to chat. |
 | ↑ ↓ or k j | Move through the focused sidebar. |
 | ← → or h l | Collapse or expand the selected branch. |
-| Space | Toggle a branch or provider. |
+| Ctrl+T | Add a to-do to the current project. |
+| Space / e / d | Complete or reopen, edit or delete the selected to-do. |
+| Space | Toggle a branch or provider in the swarm panel. |
 | F2 / F3 | Show or hide projects / swarm independently. |
-| F4 | Set quota handoffs or toggle optional XP. Each successful delegated turn earns 10 XP, with 50 XP per level. |
+| F4 | Configure handoffs, isolate workers or toggle XP. Each successful delegated turn earns 10 XP, with 50 XP per level. |
 | F5 | Refresh usage. In the offline demo, simulate low or exhausted quota. |
 | Ctrl+N / Ctrl+O | Open a directory / switch project. Active runs continue in the background. |
 | Ctrl+P / Ctrl+R | Choose orchestrator / adjust provider slots. |
@@ -156,11 +194,30 @@ The swarm records the route. The configured project lead stays unchanged.
 - Custom provider commands have no built-in quota feed. A failed call with
   an explicit quota error can still trigger a handoff.
 
+## Review worker edits in Git worktrees
+
+By default, agents work directly in the project directory. Turn on
+**F4 → Isolate workers** for a project to give each delegated worker a
+separate detached Git worktree. This requires a clean repository with
+at least one commit. The project lead and domain leads still run in the
+original folder and are instructed to delegate edits. This setting
+separates working files and does not sandbox a CLI.
+
+Each worker starts from HEAD and keeps its working directory during a
+provider handoff. Wranglr removes unchanged checkouts. It retains edits,
+commits and untracked or ignored output for review, including after a
+cancellation. Press **Ctrl+G** to see the paths. The worker's report
+includes Git commands for inspection. You can also run `git worktree list`
+from the original project.
+
+Review changes in the worker directory, commit what you want to keep,
+and cherry-pick the reviewed commit into your project. Wranglr leaves
+merging and removal of retained worktrees to you.
+
 ## Execution and storage
 
-- Use trusted directories and CLIs. Providers inherit your shell environment
-  and run in the same project directory. The lead is instructed to split edits
-  across files, but there is no isolation between workers. Stopping a process
+- Use trusted directories and CLIs. Providers inherit your shell environment.
+  Stopping a process
   does not revert edits or guarantee cancellation of remote work.
 - Codex uses ephemeral `exec` with workspace write access. Claude uses print
   mode. Agy runs sandboxed with streaming JSON over stdin and stdout.
@@ -175,7 +232,7 @@ The swarm records the route. The configured project lead stays unchanged.
   supported tool names and selected file or command names. Activity depends
   on what the CLI emits. Only Wranglr-managed agents appear in the tree.
 - The SQLite database at `~/.local/state/wranglr/chat.sqlite3` (or under
-  `$XDG_STATE_HOME`) stores chats, branch questions, worker reports, recent
+  `$XDG_STATE_HOME`) stores chats, to-dos, branch questions, worker reports, recent
   activity and settings as plaintext. Drafts stay in memory while switching
   projects. The main orchestrator gets up to 8,000 characters of recent chat
   and up to 1,600 characters per direct report. Switching the orchestrator

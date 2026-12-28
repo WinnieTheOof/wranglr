@@ -63,8 +63,67 @@ class Column(VerticalScroll):
         event.prevent_default()
 
 
+class TodoRow(Link):
+    def __init__(self, index, item):
+        self.index = index
+        self.item = item
+        super().__init__("", lambda: self.app.change_todo("toggle", index), classes="todo")
+        self.tooltip = Text(item.text + "\nSpace  Toggle    e  Edit    d  Delete")
+
+    def on_resize(self, event: events.Resize):
+        width = max(2, self.content_size.width - 4)
+        first = Text(self.item.text).wrap(self.app.console, width, overflow="fold")[0].plain
+        rest = self.item.text[len(first):].lstrip()
+        color = MUTED if self.item.done else PAPER
+        line = Text("✓ " if self.item.done else "○ ", MINT if self.item.done else DIM)
+        line.append(first, color)
+        line.truncate(width + 2, pad=True)
+        line.append(" ⋯", DIM)
+        if rest:
+            more = Text(rest, color)
+            more.truncate(width + 1, overflow="ellipsis")
+            line.append("\n  ").append_text(more)
+        self.styles.height = 2 if rest else 1
+        self.update(line)
+
+    def on_click(self, event: events.Click):
+        event.prevent_default()
+        event.stop()
+        pos = event.get_content_offset(self)
+        if pos and pos.y == 0 and pos.x >= self.content_size.width - 2:
+            self.app.edit_todo(self.index)
+        else:
+            self.click()
+
+
 class Projects(Column):
+    def rows(self):
+        return [row for row in self.query(Link) if isinstance(row, TodoRow) or row.has_class("project")]
+
+    def initial_row(self):
+        # Keep the checklist in view when the project list falls below the fold.
+        n = len(self.app.current.todos)
+        selected = self.app.projects.index(self.app.current)
+        height = sum(max(1, row.size.height) for row in self.query(TodoRow))
+        if n and height + 5 + selected * 2 >= self.app.size.height - 10:
+            return 0
+        return n + selected
+
+    def on_key(self, event: events.Key):
+        if event.key in ("e", "d") and self.cursor < len(self.app.current.todos):
+            event.stop()
+            event.prevent_default()
+            if event.key == "e":
+                self.app.edit_todo(self.cursor)
+            else:
+                self.app.delete_todo(self.cursor)
+
     def compose(self):
+        for index, item in enumerate(self.app.current.todos):
+            yield TodoRow(index, item)
+        if not self.app.current.todos:
+            yield Link("＋ Add a to-do", self.app.action_todo, classes="add-todo")
+        yield Link("PROJECTS         ^O", self.app.action_projects, classes="project-heading")
         for project in self.app.projects:
             selected = project is self.app.current
             glyph, color = ("◆", PEACH) if selected else ("◇", DIM)

@@ -4,7 +4,6 @@ import asyncio
 import json
 import signal
 import sys
-import time
 from dataclasses import asdict
 from pathlib import Path
 
@@ -26,15 +25,16 @@ class Session:
     def __init__(self, store, providers, path, usage):
         self.store = store
         self.demo = usage is not None
+        self.dirty = asyncio.Event()
         self.engine = Engine(providers, self.changed, self.approve,
-                             simulate if self.demo else run_cli, self.handoff)
+                             simulate if self.demo else run_cli, self.handoff, self.dirty.set)
         self.engine.usage.update(usage or {})
         self.projects = store.projects()
         self.pending = {}
         self.tasks = {}
         self.counter = 0
         self.unread = set()
-        self.dirty = True
+        self.dirty.set()
         self.refresh = asyncio.Event()
         self.select(path or (self.projects[0].path if self.projects else Path.cwd()))
 
@@ -58,15 +58,26 @@ class Session:
         projects = [dict(name=x.name, path=str(x.path), active=x.active, unread=x.path in self.unread)
                     for x in self.projects]
         emit(event="state", demo=self.demo, projects=projects, selected=self.projects.index(p),
+             todos=[asdict(t) for t in p.todos], isolate=p.isolate,
              lead=p.lead, policy=p.handoff, providers=providers, xp=self.store.setting("xp", False),
              turns=[asdict(t) for t in p.turns], asking=("ask", p.path) in self.tasks)
-        self.dirty = False
+
+    async def updates(self):
+        # Wake on provider events or input. Only quota expiry needs an idle timer.
+        while True:
+            self.dirty.clear()
+            self.publish()
+            await asyncio.sleep(.04)  # coalesce bursts of concurrent tool activity
+            try:
+                await asyncio.wait_for(self.dirty.wait(), 30)
+            except TimeoutError:
+                pass
 
     def changed(self, project, turn):
         self.store.save(project, turn)
         if project is not self.current and turn.ended:
             self.unread.add(project.path)
-        self.dirty = True
+        self.dirty.set()
 
     async def confirm(self, project, prompt):
         self.counter += 1
@@ -101,7 +112,7 @@ class Session:
                 self.changed(project, turn)
         finally:
             self.tasks.pop(key, None)
-            self.dirty = True
+            self.dirty.set()
 
     async def usage(self):
         async def poll(key, provider):
@@ -113,7 +124,7 @@ class Session:
                 return
             if data and (key not in self.engine.usage or data.checked >= self.engine.usage[key].checked):
                 self.engine.usage[key] = data
-                self.dirty = True
+                self.dirty.set()
 
         while True:
             self.refresh.clear()
@@ -124,9 +135,10 @@ class Session:
                 pass
 
     def command(self, data):
-        op, arg = data["op"], data.get("arg", "")
+        op, _, action = data["op"].partition(".")
+        arg = data.get("arg", "")
         p = self.current
-        if op in ("send", "ask", "slot", "lead", "cancel", "policy") and (
+        if op in ("send", "ask", "slot", "lead", "cancel", "policy", "isolate", "todo") and (
                 data["selected"] != self.projects.index(p)):
             raise ValueError("Project changed. Check the selected project and try again.")
         if op == "permission":
@@ -140,6 +152,9 @@ class Session:
             if not path.is_dir():
                 raise ValueError("Choose an existing project directory.")
             self.select(path)
+        elif op == "todo":
+            p.update_todo(action, data["id"], arg)
+            self.store.visit(p)
         elif op == "send":
             if p.active or not arg.strip():
                 raise ValueError("A turn is already running or the message is empty.")
@@ -170,10 +185,14 @@ class Session:
                 left = self.engine.usage["codex"].remaining()[0]
                 self.engine.usage["codex"] = Usage(Window({18: 4, 4: 0}.get(left, 18)), Window(62))
             self.refresh.set()
-        elif op in ("slot", "lead", "policy"):
+        elif op in ("slot", "lead", "policy", "isolate"):
             if p.active:
                 raise ValueError("Wait for this turn to finish before changing providers.")
-            if op == "policy":
+            if op == "isolate":
+                if self.demo:
+                    raise ValueError("Worker isolation needs a real project.")
+                p.isolate = not p.isolate
+            elif op == "policy":
                 if arg not in ("ask", "auto", "off") and arg not in {"to:" + k for k in p.slots}:
                     raise ValueError("Choose an enabled provider.")
                 p.handoff = arg
@@ -190,7 +209,7 @@ class Session:
                     slots.pop(arg, None)
                 p.roster = slots
             self.store.visit(p)
-        self.dirty = True
+        self.dirty.set()
 
     async def run(self):
         loop = asyncio.get_running_loop()
@@ -200,16 +219,10 @@ class Session:
             loop.add_signal_handler(sig, reader.feed_eof)
         poll = None if self.demo else asyncio.create_task(self.usage())
         emit(event="skill", text=SKILL)
-        last = 0
+        updates = asyncio.create_task(self.updates())
         try:
             while True:
-                if self.dirty or time.monotonic() - last > (1 if self.current.active else 30):
-                    self.publish()
-                    last = time.monotonic()
-                try:
-                    line = await asyncio.wait_for(reader.readline(), .1)
-                except TimeoutError:
-                    continue
+                line = await reader.readline()
                 if not line:
                     break
                 try:
@@ -221,7 +234,7 @@ class Session:
                     emit(event="notice", text=str(exc))
         finally:
             transport.close()
-            tasks = list(self.tasks.values()) + ([poll] if poll else [])
+            tasks = [updates, *self.tasks.values()] + ([poll] if poll else [])
             for task in tasks:
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)

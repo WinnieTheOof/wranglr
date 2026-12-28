@@ -7,7 +7,7 @@ import time
 from pathlib import Path
 
 from .providers import BUILTINS, Provider
-from .state import Job, Project, Store, Turn
+from .state import Job, Project, Store, Todo, Turn
 from .usage import Usage, Window
 
 
@@ -56,6 +56,7 @@ def demo_data():
     }
     start = time.time() - 150
     project = store.projects()[0]
+    project.todos = [Todo("Test row deletion"), Todo("Index edited rows"), Todo("Trace imports", True)]
     project.turns = [
         Turn("Where does Atlas build its search index?", "codex", start - 60, start - 56,
              "done", "In src/search/index.ts. The rebuild runs after each import."),

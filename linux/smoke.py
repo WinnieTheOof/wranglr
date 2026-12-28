@@ -5,6 +5,8 @@ import pty
 import re
 import select
 import signal
+import sqlite3
+import json
 import subprocess
 import sys
 import tempfile
@@ -156,3 +158,32 @@ print(json.dumps({"event":"result", "result":{
     term.expect("Agy answered successfully")
     term.quit()
     print("OK · switching orchestrator to Agy and reading its final response")
+
+    term = Terminal(str(root), root=root)
+    term.expect("Agy answered successfully")
+    term.send("draft stays\x14")
+    term.expect("Add to-do")
+    term.send("Check keyboard\r")
+    term.expect("Check keyboard")
+    term.send("\x1b[Zk ")  # Shift+Tab focuses the active project, k selects the to-do.
+    term.expect("1/1")
+    term.send("e")
+    term.expect("Edit to-do")
+    term.send("\x15Check arrows\r")
+    term.expect("arrows")
+    term.send("d")
+    term.expect("Delete to-do?")
+    term.send("\x1b\x1b")
+    term.expect("Tab Focus")
+    term.quit()
+    with sqlite3.connect(config / "chat.sqlite3") as db:
+        value, = db.execute("SELECT value FROM settings WHERE key=?", ("todos:" + str(root),)).fetchone()
+        assert json.loads(value) == [{"text": "Check arrows", "done": True}]
+    term = Terminal(str(root), root=root)
+    term.expect("Check arrows")
+    term.send("\x1b[Zkd")
+    term.expect("Delete to-do?")
+    term.send("j\r")
+    term.expect("Add a to-do")
+    term.quit()
+    print("OK · editing, toggling, restoring and deleting a to-do")

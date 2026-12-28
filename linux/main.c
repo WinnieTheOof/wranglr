@@ -123,14 +123,20 @@ static void receive(App *a, Json *obj) {
             g_ptr_array_add(a->drafts, e);
         }
         Json *old = provider(a, a->swarm_row-1-(int)a->branches->len);
-        bool changed = selected != a->selected || count(turns(a)) != count(get(obj,"turns"));
+        bool switched = selected != a->selected;
+        bool changed = switched || count(turns(a)) != count(get(obj,"turns"));
         if (changed) {
             a->chat_scroll = a->tree_scroll = a->swarm_row = 0;
-            a->selected = a->project_row = selected;
+            a->selected = selected;
             g_hash_table_remove_all(a->folds);
         }
         Json *prev = a->state;
         a->state = json_object_get(obj);
+        if (switched) {
+            a->project_row = initial_row(a);
+            a->dialog = NONE;
+        }
+        a->project_row = CLAMP(a->project_row, 0, left_rows(a)-1);
         rebuild(a);
         if (old && !changed)
             for (guint i=0; i<a->providers->len; ++i)
@@ -183,7 +189,7 @@ static bool pump(App *a, int fd, GString *buf) {
 int main(int argc, char **argv) {
     setlocale(LC_ALL, "");
     for (int i=1; i<argc; ++i)
-        if (eq(argv[i],"--doctor") || eq(argv[i],"--claude-status") ||
+        if (eq(argv[i],"--doctor") || eq(argv[i],"--claude-status") || eq(argv[i],"--herdr") ||
             eq(argv[i],"--help") || eq(argv[i],"-h")) start_engine(argv);
     if (!isatty(0) || !isatty(1)) {
         fputs("Wranglr needs an interactive terminal. Use ssh -t for remote commands.\n", stderr);
@@ -230,6 +236,8 @@ int main(int argc, char **argv) {
             timeout(0);
         }
     }
+    // Keep an edit followed immediately by Ctrl+Q in the same input burst.
+    if (!failed && !interrupted) flush_commands(&a);
     close(to[1]);
     fputs("\033[?2004l",stdout); endwin();
     // EOF cancels active calls. Drain final events so the engine can shut down cleanly.

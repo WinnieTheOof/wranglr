@@ -105,6 +105,33 @@ class Picker(Dialog):
         self.dismiss(event.option_index)
 
 
+class EditTodo(Dialog):
+    def __init__(self, value: str = ""):
+        super().__init__()
+        self.value = value
+
+    def compose(self):
+        with Vertical(classes="dialog"):
+            yield Static("Edit to-do" if self.value else "Add to-do", classes="heading")
+            yield Input(self.value, placeholder="What needs doing?", select_on_focus=False)
+            with Horizontal(classes="keys"):
+                yield Link("Enter  Save   ", self.save)
+                yield Link("Esc  Back   ", self.action_close)
+                if self.value:
+                    yield Link(Text("Delete", RED), lambda: self.dismiss(("delete", "")))
+
+    def on_mount(self):
+        self.query_one(Input).action_end()
+
+    @on(Input.Submitted)
+    def save(self):
+        text = self.query_one(Input).value.strip()
+        if text:
+            self.dismiss(("edit" if self.value else "add", text))
+        else:
+            self.notify("Enter a to-do.")
+
+
 class AddProject(Dialog):
     def __init__(self, parent: Path):
         super().__init__()
@@ -247,6 +274,13 @@ class Transcript(VerticalScroll, can_focus=False):
         if turn.jobs:
             done = sum(bool(j.ended) for j in turn.assignments)
             text.append(f"   {done}/{len(turn.assignments)} tasks", MUTED)
+        if turn.status == "working":
+            latest = max((j.activity[-1] for j in turn.assignments if not j.ended and j.activity),
+                         default="")
+        else:
+            latest = turn.activity[-1] if turn.activity else ""
+        if latest:
+            text.append("   " + latest[10:], ICE)
         return text
 
     def welcome(self):
@@ -376,6 +410,12 @@ class Activity(Details):
         name = f"{job.title}  ·  @{job.provider}" if job else f"Swarm  ·  @{turn.lead}"
         self.query_one(".heading").update(Text(name, "bold " + PEACH))
         body = status_line(node)
+        trees = [j for j in ([job, *job.children] if job else turn.assignments) if j.worktree]
+        if trees:
+            body.append("\n\nWorker worktrees", "bold " + PEACH)
+            for worker in trees:
+                body.append("\n" + worker.title + "  ", MUTED).append(worker.worktree, ICE)
+            body.append("\n")
         body.append("\n" + (job.task if job else turn.request), MUTED)
         if node.activity:
             body.append("\n\n" + "\n".join(node.activity), ICE)

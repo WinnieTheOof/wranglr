@@ -19,9 +19,11 @@ static inline Json *at(Json *a, int i) { return i < 0 || i >= count(a) ? NULL : 
 static inline bool eq(const char *a, const char *b) { return !g_strcmp0(a, b); }
 
 typedef enum { PROJECTS, CHAT, SWARM } Column;
-typedef enum { NONE, OPEN, SWITCH, LEAD, SETTINGS, POLICY, DETAILS, HELP, SKILL } Dialog;
+typedef enum { NONE, OPEN, SWITCH, LEAD, SETTINGS, POLICY, DETAILS, HELP, SKILL,
+               ADD_TODO, EDIT_TODO, DELETE_TODO } Dialog;
 enum { TEXT=1, DIM, GOLD, GREEN, BLUE, RED, LILAC, COAL, BAR, SEND };
-enum { PASTE_START=KEY_MAX+5, PASTE_END, HIT_PROJECT, HIT_JOB, HIT_FOLD, HIT_SLOT, HIT_ROW, HIT_CHAT, HIT_TURN };
+enum { PASTE_START=KEY_MAX+5, PASTE_END, HIT_PROJECT, HIT_JOB, HIT_FOLD, HIT_SLOT, HIT_ROW, HIT_CHAT, HIT_TURN,
+       HIT_TODO, HIT_EDIT };
 typedef struct { GString *text; size_t pos; } Editor;
 typedef struct { Json *job; int depth, index; bool expanded; } Branch;
 typedef struct { int y, x, height, width, key, index; } Hit;
@@ -43,6 +45,13 @@ typedef struct {
 } App;
 
 static inline Json *current(App *a) { return at(get(a->state, "projects"), a->selected); }
+static inline Json *todos(App *a) { return get(a->state, "todos"); }
+static inline int left_rows(App *a) { return count(todos(a)) + count(get(a->state,"projects")); }
+static inline int initial_row(App *a) {
+    int n = count(todos(a));
+    if (n && 2*n+3+a->selected >= LINES-10) return 0;
+    return n+a->selected;
+}
 static inline Json *turns(App *a) { return get(a->state, "turns"); }
 static inline Json *latest(App *a) { return at(turns(a), count(turns(a))-1); }
 static inline Json *provider(App *a, int i) {

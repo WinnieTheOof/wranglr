@@ -99,15 +99,15 @@ static char *status(Json *o) {
     return g_strdup_printf("%s %s  %ds",eq(s,"done") ? "✓" : num(o,"ended") ? "×" : "●",text,seconds);
 }
 
-typedef struct { char *s; int fg, indent, turn; } Line;
+typedef struct { char *s; int fg, indent, index; } Line;
 static void release_line(gpointer ptr) { g_free(((Line *)ptr)->s); }
 static GArray *lines_new(void) {
     GArray *lines = g_array_new(FALSE,FALSE,sizeof(Line));
     g_array_set_clear_func(lines,release_line);
     return lines;
 }
-static void append(GArray *lines, int fg, int indent, int turn, char *s) {
-    Line line = {s,fg,indent,turn};
+static void append(GArray *lines, int fg, int indent, int index, char *s) {
+    Line line = {s,fg,indent,index};
     g_array_append_val(lines,line);
 }
 
@@ -137,7 +137,7 @@ static void display_lines(App *a, GArray *lines, int y, int x, int h, int w, int
     for (int i=0; i<h && i+first<(int)lines->len; ++i) {
         Line l = g_array_index(lines,Line,first+i);
         put(y+i,x+l.indent,w-l.indent,l.fg,bg,l.s);
-        if (l.turn>=0) hit(a,y+i,x,1,w,HIT_TURN,l.turn);
+        if (l.index>=0) hit(a,y+i,x,1,w,HIT_TURN,l.index);
     }
 }
 
@@ -173,26 +173,73 @@ static void projects(App *a, int w) {
     fill(0,0,LINES-1,w,SIDE);
     put(1,2,2,GOLD,SIDE,"◥◣");
     put(1,5,w-6,TEXT|A_BOLD,SIDE,"Wranglr");
+    hit(a,0,0,3,w,KEY_F(2),0);
     rule(3,0,w,focus?GOLD:DIM,SIDE);
-    put(5,2,w-4,focus?GOLD:DIM,SIDE,"PROJECTS");
-    put(5,w-5,3,DIM,SIDE,"^N");
-    Json *list=get(a->state,"projects");
-    int cursor=focus?a->project_row:a->selected;
-    int step=count(list)*2<=LINES-10?2:1, size=MAX(1,(LINES-10)/step);
-    int start=CLAMP(cursor-size+1,0,MAX(0,count(list)-size));
-    for (int i=start; i<count(list) && i<start+size; ++i) {
+    Json *list=get(a->state,"projects"), *items=todos(a);
+    int n=count(items), done=0, cursor=focus?a->project_row:-1;
+    int top=7, height=LINES-top-4, row=0, bottom=0;
+    // Give each item up to two lines. Keep projects below the checklist.
+    g_autoptr(GArray) lines=lines_new();
+    for (int i=0; i<n; ++i) {
+        Json *item=at(items,i);
+        int start=lines->len;
+        done+=num(item,"done");
+        wrap(lines,w-7,num(item,"done")?DIM:TEXT,0,str(item,"text"));
+        if ((int)lines->len>start+2) g_array_set_size(lines,start+2);
+        for (int j=start; j<(int)lines->len; ++j)
+            g_array_index(lines,Line,j).index=i;
+        if (i==cursor) bottom=lines->len;
+    }
+    int heading=MAX(1,(int)lines->len)+1;
+    int step=heading+2+count(list)*2<=height ? 2:1;
+    if (cursor>=n) bottom=heading+3+(cursor-n)*step;
+    int scroll=MAX(0,bottom-height);
+    put(5,2,6,focus?GOLD:DIM,SIDE,"TO-DO");
+    if (n) label(5,9,w-16,done==n?GREEN:DIM,SIDE,"%d/%d",done,n);
+    put(5,w-7,5,DIM,SIDE,"+  ^T");
+    hit(a,5,0,1,w,20,0);
+    if (!n && !scroll) {
+        put(top,2,w-4,DIM,SIDE,"+ Add a to-do");
+        hit(a,top,0,1,w,20,0);
+    }
+    for (row=scroll; row<(int)lines->len && row<scroll+height; ++row) {
+        Line l=g_array_index(lines,Line,row);
+        int y=top+row-scroll, i=l.index, bg=i==cursor?SELECTED:SIDE;
+        fill(y,1,1,w-2,bg);
+        if (!row || g_array_index(lines,Line,row-1).index!=i) {
+            bool complete=num(at(items,i),"done");
+            put(y,2,1,complete?GREEN:DIM,bg,complete?"✓":"○");
+            put(y,w-2,1,DIM,bg,"⋯");
+        }
+        put(y,4,w-7,l.fg,bg,l.s);
+        hit(a,y,0,1,w,HIT_TODO,i);
+        hit(a,y,w-3,1,3,HIT_EDIT,i);
+    }
+    int title_y=top+heading-scroll;
+    if (title_y>=top && title_y<top+height) {
+        put(title_y,2,w-4,DIM,SIDE,"PROJECTS");
+        put(title_y,w-5,3,DIM,SIDE,"^O");
+        hit(a,title_y,0,1,w,15,0);
+    }
+    for (int i=0; i<count(list); ++i) {
+        int y=title_y+2+i*step;
+        if (y<top || y>=top+height) continue;
         Json *p=at(list,i);
-        int y=7+(i-start)*step, bg=i==cursor?SELECTED:SIDE;
+        int bg=(focus ? n+i==cursor : i==a->selected)?SELECTED:SIDE;
         fill(y,1,1,w-2,bg);
         put(y,2,1,num(p,"active")?GREEN:i==a->selected?GOLD:DIM,bg,
             num(p,"active")?"●":i==a->selected?"◆":"◇");
-        put(y,4,w-7,i==cursor?TEXT|A_BOLD:DIM,bg,str(p,"name"));
+        put(y,4,w-7,i==a->selected?TEXT|A_BOLD:DIM,bg,str(p,"name"));
         if (num(p,"unread")) put(y,w-3,1,BLUE,bg,"●");
         hit(a,y,0,1,w,HIT_PROJECT,i);
     }
-    put(LINES-3,2,w-3,DIM,SIDE,"+ Open project");
-    hit(a,LINES-3,0,1,w,14,0);
-    hit(a,5,0,1,w,14,0);
+    if (title_y+2+(count(list)-1)*step>=top+height || title_y<top) {
+        put(LINES-3,2,w-4,DIM,SIDE,"All projects     ^O");
+        hit(a,LINES-3,0,1,w,15,0);
+    } else {
+        put(LINES-3,2,w-4,DIM,SIDE,"+ Open project   ^N");
+        hit(a,LINES-3,0,1,w,14,0);
+    }
 }
 
 static int task_count(Json *turn) {
@@ -200,6 +247,21 @@ static int task_count(Json *turn) {
     int n=count(jobs);
     for (int i=0; i<count(jobs); ++i) n+=count(get(at(jobs,i),"children"));
     return n;
+}
+
+static const char *recent_activity(App *a, Json *turn) {
+    if (eq(str(turn,"status"),"working")) {
+        const char *recent=NULL;
+        for (guint i=0; i<a->jobs->len; ++i) {
+            Json *job=g_ptr_array_index(a->jobs,i), *events=get(job,"activity");
+            if (num(job,"ended") || !count(events)) continue;
+            const char *last=json_object_get_string(at(events,count(events)-1));
+            if (!recent || strcmp(last,recent)>0) recent=last;
+        }
+        return recent;
+    }
+    Json *events=get(turn,"activity");
+    return count(events)?json_object_get_string(at(events,count(events)-1)):NULL;
 }
 
 static void conversation(App *a, int x, int w) {
@@ -240,10 +302,12 @@ static void conversation(App *a, int x, int w) {
             wrap(lines,width,TEXT,2,str(turn,"request"));
             append(lines,DIM,0,-1,g_strdup(""));
             append(lines,GOLD|A_BOLD,0,-1,g_strdup_printf("◆ %s   ·  Orchestrator",name(a,str(turn,"lead"))));
-            if (*str(turn,"reply")) wrap(lines,width,TEXT,2,str(turn,"reply"));
-            Json *activity=get(turn,"activity");
-            if (!num(turn,"ended") && count(activity))
-                wrap(lines,width,DIM,2,json_object_get_string(at(activity,count(activity)-1)));
+            if (*str(turn,"reply"))
+                wrap(lines,width,eq(str(turn,"status"),"failed")?RED:TEXT,2,str(turn,"reply"));
+            if (!num(turn,"ended")) {
+                const char *activity=recent_activity(a,turn);
+                if (activity) wrap(lines,width,DIM,2,activity);
+            }
             int jobs=task_count(turn);
             if (jobs && eq(str(turn,"status"),"done")) xp+=10;
             if (jobs || !num(turn,"ended") || *str(turn,"handoff_from")) {
@@ -364,6 +428,8 @@ static const char *help =
     "Esc                Return to chat or dismiss\n"
     "Enter / Ctrl+J     Send or insert a line\n"
     "Ctrl+N / Ctrl+O    Open or switch project\n"
+    "Ctrl+T             Add a project to-do\n"
+    "Space / e / d      Toggle, edit or delete a to-do\n"
     "Ctrl+P / Ctrl+R    Pick lead or workers\n"
     "Ctrl+G             Inspect the latest swarm\n"
     "j k / ↑ ↓          Move in sidebars\n"
@@ -377,6 +443,7 @@ static const char *help =
 
 static char *option(App *a, int i) {
     Json *p=provider(a,i);
+    if (a->dialog==DELETE_TODO) return g_strdup(i?"Delete":"Keep");
     if (a->dialog==SWITCH) {
         Json *project=at(get(a->state,"projects"),i);
         if (!project) return g_strdup("+ Open project");
@@ -388,6 +455,8 @@ static char *option(App *a, int i) {
     if (a->dialog==SETTINGS) {
         if (!i) return g_strdup_printf("Quota handoffs       %s  ›",str(a->state,"policy"));
         if (i==1) return g_strdup_printf("Show XP              %s",num(a->state,"xp")?"on":"off");
+        if (i==4) return g_strdup_printf("Isolate workers      %s",num(a->state,"demo")?"real projects only":
+                                          num(a->state,"isolate")?"on · Git worktrees":"off");
         return g_strdup(i==2?"Brief replies        Read preset  ›":"Refresh usage        F5");
     }
     const char *modes[]={"Ask before switching","Off","Automatic · best available"};
@@ -399,12 +468,26 @@ static char *option(App *a, int i) {
                            num(p,"slots")?"":"   enable in roster first");
 }
 
+static void worktree_paths(Json *node, GArray *lines, int width) {
+    if (*str(node,"worktree")) {
+        append(lines,BLUE,0,-1,g_strdup_printf("Worktree · %s",str(node,"title")));
+        wrap(lines,width,TEXT,0,str(node,"worktree"));
+    }
+    Json *children=get(node,"children");
+    for (int i=0; i<count(children); ++i) worktree_paths(at(children,i),lines,width);
+}
+
 static void details(App *a, GArray *lines, int width) {
     Json *job=detail_job(a), *turn=at(turns(a),a->turn), *o=job?job:turn;
     const char *key=str(o,job?"provider":"lead");
     g_autofree char *summary=status(o);
     append(lines,tint(key)|A_BOLD,0,-1,g_strdup_printf("@%s  ·  %s",key,job?str(job,"title"):"Orchestrator"));
     append(lines,status_color(o),0,-1,g_strdup(summary));
+    if (job) worktree_paths(job,lines,width);
+    else {
+        Json *jobs=get(turn,"jobs");
+        for (int i=0; i<count(jobs); ++i) worktree_paths(at(jobs,i),lines,width);
+    }
     if (*str(o,"handoff_from"))
         append(lines,GOLD,0,-1,g_strdup_printf("Handoff from @%s",str(o,"handoff_from")));
     wrap(lines,width,TEXT,0,str(o,job?"task":"request"));
@@ -423,12 +506,14 @@ static void details(App *a, GArray *lines, int width) {
 
 static void draw_dialog(App *a, Json *request) {
     const char *titles[]={"","Open project","Switch project","Choose orchestrator","Settings",
-                          "Quota handoffs","Swarm activity","Keyboard shortcuts","Brief replies"};
+                          "Quota handoffs","Swarm activity","Keyboard shortcuts","Brief replies",
+                          "Add to-do","Edit to-do","Delete to-do?"};
     int w=MIN(COLS-4,request || a->dialog==DETAILS || a->dialog==SKILL?78:60);
     int n=request?0:options(a);
     bool ask=a->dialog==DETAILS && eq(str(detail_job(a),"role"),"lead");
-    bool field=!request && (a->dialog==OPEN || ask);
-    int h=MIN(LINES-2,n?n+6:a->dialog==OPEN?9:23);
+    bool todo=a->dialog==ADD_TODO || a->dialog==EDIT_TODO;
+    bool field=!request && (a->dialog==OPEN || ask || todo);
+    int h=MIN(LINES-2,n?n+6:!request && (a->dialog==OPEN || todo)?9:23);
     int x=(COLS-w)/2, y=(LINES-h)/2, left=x+3, width=w-6;
     g_array_set_size(a->hits,0);
     cursor_y=-1;
@@ -439,6 +524,8 @@ static void draw_dialog(App *a, Json *request) {
     const char *hint="PgUp / PgDn  Scroll     Esc  Close";
     int area=h-5-(field?3:0);
     if (n) {
+        if (a->dialog==DELETE_TODO)
+            put(y+2,left,width,TEXT,SIDE,str(at(todos(a),a->project_row),"text"));
         int first=MAX(0,a->choice-area+1);
         for (int i=first; i<n && i-first<area; ++i) {
             g_autofree char *s=option(a,i);
@@ -448,6 +535,8 @@ static void draw_dialog(App *a, Json *request) {
             hit(a,row,left-1,1,width+2,HIT_ROW,i);
         }
         hint="↑ ↓  Move     Enter  Choose     Esc  Back";
+        if (a->dialog==SETTINGS && a->choice==4)
+            hint="Clean Git worktrees · edits stay there for review";
     } else {
         g_autoptr(GArray) lines=lines_new();
         if (request) {
@@ -457,6 +546,9 @@ static void draw_dialog(App *a, Json *request) {
         } else if (a->dialog==DETAILS) {
             details(a,lines,width);
             hint="Tab  Next agent    PgUp / PgDn  Scroll    Esc  Close";
+        } else if (todo) {
+            put(y+3,left,width,DIM,SIDE,str(current(a),"name"));
+            hint="Enter  Save     Esc  Cancel";
         } else if (a->dialog==OPEN) {
             wrap(lines,width,DIM,0,"Directory path");
             hint="Enter  Open     Esc  Back";
@@ -467,7 +559,7 @@ static void draw_dialog(App *a, Json *request) {
         fill(y+h-5,left-1,2,width+2,FIELD);
         bool waiting=ask && num(a->state,"asking");
         editor(&a->field,y+h-5,left,2,width,!waiting,
-               waiting?"Waiting for lead…":ask?"Ask this lead…":"~/Projects/my-app");
+               waiting?"Waiting for lead…":ask?"Ask this lead…":todo?"What needs doing?":"~/Projects/my-app");
     }
     put(y+h-2,left,width,request?GOLD:DIM,SIDE,hint);
 }
@@ -480,7 +572,9 @@ static void footer(App *a) {
     int x=demo?9:12;
     const char *hint=COLS>100?"Tab Focus   F2 Projects   F3 Swarm   ^P Lead   ^R Workers   F4 Settings   F1 Help":
                          COLS>=72?"Tab Focus  ^P Lead  ^R Workers  F4 Settings  F1 Help":"Tab Focus  F1 Help";
-    if (a->focus==PROJECTS) hint="↑ ↓ Move    Enter Open    ^N New    Esc Chat";
+    if (a->focus==PROJECTS) hint=a->project_row<count(todos(a)) ?
+        "Space Toggle   e Edit   d Delete   ^T Add   ^O Projects   Esc Chat":
+        "↑ ↓ Move   Enter Open   ^T To-do   ^O Projects   Esc Chat";
     if (a->focus==SWARM) hint=a->swarm_row>(int)a->branches->len ?
         "Space Toggle    + − Slots    F5 Refresh    Esc Chat":"↑ ↓ Move    Space Expand    Enter Inspect    Esc Chat";
     bool message=g_get_monotonic_time()<a->until;
