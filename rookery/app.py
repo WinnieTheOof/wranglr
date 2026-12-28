@@ -1,62 +1,24 @@
 """Project navigation, composer and live swarm monitor."""
 
 import asyncio
-from functools import partial
 from pathlib import Path
 
 from rich.text import Text
 from textual import events, on
 from textual.app import App, ComposeResult
 from textual.binding import Binding
-from textual.containers import Horizontal, Vertical, VerticalGroup, VerticalScroll
+from textual.containers import Horizontal, Vertical, VerticalGroup
 from textual.widgets import Static, TextArea
 from textual.widgets.option_list import Option
 
-from .engine import Engine, SKILL, Runner
+from .engine import Engine, MAX_BATCH, SKILL, Runner
 from .providers import Provider, run_cli
 from .state import Job, Project, Store, Turn
+from .swarm import Projects, ProviderRow, Swarm
 from .widgets import (
     COLORS, DIM, ICE, MINT, MUTED, PAPER, PEACH, RED, AddProject, Approval, Composer,
-    Details, JobView, Link, Picker, Transcript, details, shorten, status_line,
+    Activity, Details, JobView, Link, Picker, Transcript, shorten, status_line,
 )
-
-
-class Projects(VerticalScroll):
-    def compose(self):
-        for project in self.app.projects:
-            selected = project is self.app.current
-            glyph, color = ("◆", PEACH) if selected else ("◇", DIM)
-            if project.active:
-                glyph, color = "●", MINT
-            elif project.path in self.app.unread:
-                glyph, color = "●", ICE
-            name = project.name
-            if len(name) > 18:
-                name = name[:17] + "…"
-            line = Text.assemble((glyph + " ", color), (name, "bold " + PAPER if selected else MUTED))
-            if project.draft and not selected:
-                line.append(" *", PEACH)
-            link = Link(line, partial(self.app.select, project), classes="project")
-            link.set_class(selected, "current")
-            link.tooltip = shorten(project.path)
-            yield link
-
-
-class Swarm(VerticalScroll):
-    def compose(self):
-        project = self.app.current
-        yield Link(Text.assemble(("◆ ", PEACH), (self.app.label(project.lead), "bold " + PAPER)),
-                   self.app.action_provider, id="root-agent")
-        yield Static("  Orchestrator", id="root-role")
-        turn = project.turns[-1] if project.turns else None
-        if not turn or not turn.jobs:
-            message = "Waiting for assignments" if project.active else "No delegated tasks"
-            yield Static(Text.assemble(("╰─ ", DIM), (message, MUTED)), id="idle")
-            return
-        if turn.lead != project.lead:
-            yield Static(Text(f"Last run · {self.app.label(turn.lead)}", MUTED))
-        for index, job in enumerate(turn.jobs):
-            yield JobView(turn, job, index == len(turn.jobs) - 1)
 
 
 class Rookery(App):
@@ -70,6 +32,12 @@ class Rookery(App):
         ("ctrl+g", "swarm", "Swarm"),
         ("ctrl+b", "panels", "Panels"),
         ("f1", "guide", "Guide"),
+        ("f2", "toggle('left')", "Projects pane"),
+        ("f3", "toggle('right')", "Swarm pane"),
+        ("f4", "settings", "Settings"),
+        ("ctrl+r", "roster", "Worker roster"),
+        Binding("tab", "cycle(1)", "Next column", priority=True),
+        Binding("shift+tab", "cycle(-1)", "Previous column", priority=True),
         Binding("ctrl+x", "stop", "Stop", priority=True),
         Binding("pageup", "scroll(-1)", "Earlier", priority=True),
         Binding("pagedown", "scroll(1)", "Later", priority=True),
@@ -88,7 +56,9 @@ class Rookery(App):
         self.running: dict[Path, asyncio.Task] = {}
         self.unread: set[Path] = set()
         self.approvals = asyncio.Lock()
-        self.hide_panels = False
+        self.hidden = set()
+        self.reveal = None
+        self.gamify = self.store.setting("xp", False)
         self.closing = False
 
     def project(self, path: Path) -> Project:
@@ -107,7 +77,7 @@ class Rookery(App):
             with Vertical(id="left"):
                 yield Static(Text.assemble(("◥◣ ", PEACH), ("Rookery", "bold " + PAPER)), id="logo")
                 with Horizontal(classes="section"):
-                    yield Static("PROJECTS")
+                    yield Link("PROJECTS  ‹", lambda: self.action_toggle("left"))
                     yield Link("+  ^N", self.action_add, id="add")
                 self.project_list = Projects(id="projects")
                 yield self.project_list
@@ -135,21 +105,20 @@ class Rookery(App):
                 yield self.swarm_header
                 self.team = Swarm(id="swarm")
                 yield self.team
+                yield Static("", id="xp")
                 with VerticalGroup(id="roster"):
-                    yield Static("PROVIDERS", classes="section")
-                    for key, provider in self.providers.items():
-                        mark = "● " if provider.command else "○ "
-                        color = COLORS.get(key, ICE) if provider.command else DIM
-                        row = Text.assemble((mark, color), (provider.label + "  ", PAPER),
-                                            ("@" + key if provider.command else "missing", MUTED))
-                        yield Link(row, partial(self.mention, key), classes="provider-row")
+                    yield Link("PROVIDERS   ^R", self.action_roster, classes="section")
+                    for key in self.providers:
+                        yield ProviderRow(key)
         with Horizontal(id="bar"):
             if self.demo:
                 yield Static(" DEMO ", id="demo")
             for key, label, action in [
-                ("^O", "Projects", self.action_projects), ("^N", "Open", self.action_add),
-                ("^P", "Lead", self.action_provider), ("^G", "Swarm", self.action_swarm),
-                ("^J", "New line", self.new_line), ("F1", "Help", self.action_guide),
+                ("Tab", "Focus", lambda: self.action_cycle(1)),
+                ("F2", "Projects", lambda: self.action_toggle("left")),
+                ("F3", "Swarm", lambda: self.action_toggle("right")),
+                ("^P", "Lead", self.action_provider), ("^R", "Workers", self.action_roster),
+                ("F4", "Settings", self.action_settings), ("F1", "Help", self.action_guide),
             ]:
                 yield Link(Text.assemble((key, PAPER), (" " + label, MUTED)), action,
                            id="key-" + label.lower().split()[0])
@@ -173,16 +142,69 @@ class Rookery(App):
 
     def resize_panels(self, size=None):
         width, height = size or self.size
-        self.set_class(width < 81 or self.hide_panels, "no-left")
-        self.set_class(width < 108 or self.hide_panels, "no-right")
-        self.set_class(width < 89, "compact")
+        left = width >= 81 and "left" not in self.hidden
+        right = width >= 108 and "right" not in self.hidden
+        if self.reveal == "left":
+            left, right = True, right and width >= 108
+        elif self.reveal == "right":
+            right, left = True, left and width >= 108
+        self.set_class(not left, "no-left")
+        self.set_class(not right, "no-right")
+        self.set_class(width < 66 and bool(self.reveal), "single")
+        self.set_class(width < 101, "compact")
         self.set_class(width < 62, "tiny")
         self.set_class(height < 29, "short")
         self.set_class(height < 20, "flat")
 
-    def action_panels(self):
-        self.hide_panels = not self.hide_panels
+    def focus_chat(self):
+        self.reveal = None
         self.resize_panels()
+        self.editor.focus()
+
+    def focus_column(self, side: str):
+        self.reveal = side
+        self.resize_panels()
+        column = self.project_list if side == "left" else self.team
+        if side == "left":
+            column.cursor = self.projects.index(self.current)
+        column.focus()
+        self.call_after_refresh(column.highlight)
+
+    def action_cycle(self, step: int):
+        columns = [self.project_list, self.editor, self.team]
+        index = columns.index(self.focused) if self.focused in columns else 1
+        target = columns[(index + step) % 3]
+        if target is self.editor:
+            self.focus_chat()
+        else:
+            self.focus_column("left" if target is self.project_list else "right")
+
+    def action_toggle(self, side: str):
+        if self.query_one("#" + side).display:
+            self.hidden.add(side)
+            self.focus_chat()
+        else:
+            self.hidden.discard(side)
+            self.focus_column(side)
+
+    def action_panels(self):
+        self.hidden = set() if self.hidden else {"left", "right"}
+        self.focus_chat()
+
+    def action_roster(self):
+        self.team.cursor = len(self.team.query(Link))
+        self.focus_column("right")
+
+    def action_settings(self):
+        def choose(index):
+            if index == 0:
+                self.gamify = not self.gamify
+                self.store.configure("xp", self.gamify)
+                self.update_header()
+        state = "On" if self.gamify else "Off"
+        self.push_screen(Picker("Settings", [Option(f"Swarm XP     {state}")], note=(
+            "Earn 10 XP for each successful delegated turn. A level takes 50 XP. "
+            "Scores stay local and never affect routing.")), choose)
 
     def action_scroll(self, direction: int):
         if direction == -1:
@@ -198,8 +220,9 @@ class Rookery(App):
             self.store.visit(project)
             self.editor.load_text(project.draft)
             self.editor.move_cursor(self.editor.document.end)
+            self.team.cursor = 0
             self.redraw()
-        self.editor.focus()
+        self.focus_chat()
 
     def redraw(self):
         self.project_list.refresh(recompose=True)
@@ -231,7 +254,17 @@ class Rookery(App):
             self.badge.update(Text("● Ready", MINT))
         else:
             self.badge.update(Text("○ Missing CLI", RED))
-        count = len(turn.jobs) if turn else 0
+        for row in self.query(ProviderRow):
+            row.sync()
+        xp = self.query_one("#xp")
+        xp.display = self.gamify
+        if self.gamify:
+            score = 10 * sum(t.status == "done" and bool(t.jobs) for t in project.turns)
+            bars = (score % 50) // 10
+            xp.update(Text.assemble((f"Lv {1 + score // 50}  ", PEACH),
+                                    ("▰" * bars + "▱" * (5 - bars), MINT),
+                                    (f"  {score} XP", MUTED)))
+        count = len(turn.assignments) if turn else 0
         self.swarm_header.update(Text.assemble(("Swarm", "bold " + PAPER),
                                                 (f"  {count}", MUTED), ("   ^G", DIM)))
 
@@ -295,7 +328,7 @@ class Rookery(App):
                 self.current.lead = keys[index]
                 self.store.visit(self.current)
                 self.redraw()
-                self.editor.focus()
+                self.focus_chat()
         start = keys.index(self.current.lead) if self.current.lead in keys else 0
         self.push_screen(Picker("Choose orchestrator", options, start,
                                 "The selected provider receives recent chat history on the next turn."),
@@ -307,46 +340,57 @@ class Rookery(App):
         else:
             self.notify("Delegated tasks appear here once they start.")
 
-    def inspect_turn(self, turn):
-        if turn.jobs:
-            self.push_screen(details(turn, turn.jobs))
-        else:
-            self.notify(f"{self.label(turn.lead)} · {turn.status} · no delegated tasks")
+    def inspect_turn(self, turn, job=None):
+        self.push_screen(Activity(turn, job))
 
     def show_skill(self):
         self.push_screen(Details("Brief replies  ·  active", Text(SKILL)))
 
     def action_guide(self):
-        guide = Text("One thread per directory. Choose a lead with Ctrl+P.\n\n")
-        guide.append("Describe the goal in normal language. ", "bold " + PEACH)
-        guide.append("An @mention allows that worker provider for this turn. You'll be asked "
-                     "before routing to any other provider. Workers share the project directory. "
-                     "Use trusted projects only.\n\n")
+        guide = Text("One thread per directory. Agents share files. Open trusted projects only.\n\n")
+        guide.append("Choose workers in the right column. ", "bold " + PEACH)
+        guide.append("Click or Space toggles a provider. −/+ set parallel slots. "
+                     "An @mention enables that provider for one turn. For instant dispatch, "
+                     "write one @provider: task per line.\n\n")
         for keys, label in [
+            ("Tab / Shift+Tab", "Cycle columns"), ("Esc", "Return to chat"),
+            ("↑↓ / k j", "Move through a sidebar"), ("Enter", "Open selected item or send"),
+            ("← → / h l", "Fold or expand a branch"), ("Space", "Toggle branch or worker"),
+            ("F2 / F3", "Projects / swarm sidebar"), ("F4", "Settings"),
             ("Ctrl+O / N", "Switch / open project"), ("Ctrl+P", "Choose orchestrator"),
-            ("Ctrl+G", "Inspect this swarm"), ("Ctrl+B", "Toggle sidebars"),
-            ("PgUp / Dn", "Scroll chat"), ("Ctrl+J", "New line"), ("Enter", "Send"),
-            ("Ctrl+X", "Stop this run"), ("Ctrl+Q", "Stop all runs and quit"),
+            ("Ctrl+R", "Worker roster"), ("Ctrl+G", "Activity. Tab through agents to ask a lead."),
+            ("Ctrl+B", "Toggle both sidebars"), ("PgUp / Dn", "Scroll chat"),
+            ("Ctrl+J", "New line"), ("Ctrl+X", "Stop this run"), ("Ctrl+Q", "Stop all runs and quit"),
         ]:
-            guide.append(keys.ljust(14), MINT).append(label + "\n")
+            guide.append(keys.ljust(18), MINT).append(label + "\n")
         self.push_screen(Details("Rookery  ·  Shortcuts", guide))
 
     def example(self, request: str):
         if not self.editor.text.strip():
             self.editor.load_text(request)
             self.editor.move_cursor(self.editor.document.end)
-        self.editor.focus()
+        self.focus_chat()
 
-    def mention(self, key: str):
+    def adjust(self, key: str, delta: int | None = None):
         if key not in self.engine.available:
             self.notify("Provider CLI unavailable.", severity="warning")
             return
-        prefix = self.editor.document.get_text_range((0, 0), self.editor.cursor_location)
-        space = " " if prefix and not prefix[-1].isspace() else ""
-        self.editor.paste_text(f"{space}@{key} ")
-
-    def new_line(self):
-        self.editor.paste_text("\n")
+        if self.current.active:
+            self.notify("Wait for this turn to finish before changing workers.")
+            return
+        slots = self.current.slots.copy()
+        value = slots.get(key, 0)
+        if delta is None:
+            value = 0 if value else 1
+        else:
+            value = min(MAX_BATCH, max(0, value + delta))
+        if value:
+            slots[key] = value
+        else:
+            slots.pop(key, None)
+        self.current.roster = slots
+        self.store.visit(self.current)
+        self.update_header()
 
     @on(TextArea.Changed)
     def grow(self):
@@ -385,7 +429,7 @@ class Rookery(App):
         project.turns.append(turn)
         project.draft = ""
         self.editor.load_text("")
-        self.editor.focus()
+        self.focus_chat()
         self.store.save(project, turn)
         self.redraw()
         self.running[project.path] = asyncio.create_task(self.run_turn(project, turn))

@@ -17,13 +17,27 @@ async def simulate(provider: Provider, prompt: str, cwd: Path) -> str:
         return f"{provider.label} finished the simulated assignment. No files were accessed."
     await asyncio.sleep(0.9)
     data = json.loads(prompt.splitlines()[-1])
+    if "question" in data:
+        return ("The demo index rebuild touches every row. The next check is a deletion test."
+                if "index" in data["scope"].lower() else
+                "I coordinated the checks in this simulated branch. No files were accessed.")
+    if "scope" in data:
+        if "workers" in data:
+            return "The simulated worker checks finished. No files were accessed."
+        return json.dumps({"tasks": [[provider.label.lower(), "Check coverage", "Review coverage."]]})
     if data["workers"]:
         return "Demo complete. The workers reported back. No providers ran and no files changed."
     keys = re.findall(r"@(codex|claude|agy)\b", data["request"].lower())
+    slots = re.search(r"Available worker IDs and concurrency: (\{.*?\})", prompt)
+    if not slots:
+        return "Demo complete. The orchestrator worked alone."
+    if re.search(r"\b(lead|coordinate|backend|frontend|team)\b", data["request"], re.I):
+        key = (keys or list(json.loads(slots[1])))[0]
+        return json.dumps({"tasks": [[key, "Review lead", "Coordinate the simulated review.", "lead"]]})
     titles = ["Review changes", "Check tests", "Inspect docs", "Verify build"]
     return json.dumps({"tasks": [
         {"provider": key, "title": title, "task": f"{title} for this simulated request."}
-        for key, title in zip(keys or [provider.label.lower()] * 2, titles)
+        for key, title in zip(keys or list(json.loads(slots[1])), titles)
     ]})
 
 
@@ -39,18 +53,24 @@ def demo_app() -> Rookery:
     project.turns = [
         Turn("Where does Atlas build its search index?", "codex", start - 60, start - 56,
              "done", "In src/search/index.ts. The rebuild runs after each import."),
-        Turn("Have @claude review indexing, @agy check the tests, and @codex look for slow queries.",
+        Turn("Have @claude lead the indexing review. Use @agy for coverage and @codex for queries.",
              "codex", start, start + 38, "done",
              "Imports rebuild the entire index. Updating only changed rows should fix the slowdown. "
              "The tests cover inserts but miss deletions.", [
-                 Job("claude", "Review indexing", "Inspect the index rebuild path.", "done",
-                     "Each import rebuilds every row in src/search/index.ts.", start + 3, start + 29),
-                 Job("agy", "Check test coverage", "Check the import tests.", "done",
-                     "Insert coverage exists. Add a deletion case.", start + 3, start + 17),
-                 Job("codex", "Find slow queries", "Inspect the query plan.", "done",
-                     "The index rebuild reads all rows, even after small imports.", start + 3, start + 35),
+                 Job("claude", "Indexing", "Coordinate a read-only review of the index rebuild.",
+                     "done", "Each import rebuilds every row. Add deletion coverage before optimizing.",
+                     start + 1, start + 36, role="lead", children=[
+                         Job("agy", "Test coverage", "Check the import tests.", "done",
+                             "Insert coverage exists. Add a deletion case.", start + 3, start + 17,
+                             activity=[time.strftime("%H:%M:%S", time.localtime(start+4)) + "  › Read · import.test.ts"]),
+                         Job("codex", "Slow queries", "Inspect the query plan.", "done",
+                             "The rebuild reads all rows, even after small imports.", start + 3,
+                             start + 35, activity=[time.strftime("%H:%M:%S", time.localtime(start+5)) + "  › Read · index.ts"]),
+                     ]),
              ]),
     ]
+    project.roster = {"codex": 1, "claude": 1, "agy": 1}
+    store.visit(project)
     for turn in project.turns:
         store.save(project, turn)
     return app

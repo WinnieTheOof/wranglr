@@ -7,14 +7,17 @@ import shutil
 import signal
 import subprocess
 import tomllib
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
+from .activity import Stream
+
 BUILTINS = {
-    "codex": ("Codex", "exec", "--ephemeral", "--color", "never",
+    "codex": ("Codex", "exec", "--json", "--ephemeral", "--color", "never",
               "--skip-git-repo-check", "--sandbox", "workspace-write", "-"),
-    "claude": ("Claude", "--print", "--output-format", "text"),
-    "agy": ("Agy", "--sandbox", "--disable-slash-commands", "--print", "{prompt}"),
+    "claude": ("Claude", "--print", "--verbose", "--output-format", "stream-json"),
+    "agy": ("Agy", "--sandbox", "--disable-slash-commands", "--output-format", "stream-json", "--print", "{prompt}"),
 }
 TIMEOUT = 15 * 60
 MAX_OUTPUT = 2 * 1024 * 1024
@@ -28,6 +31,7 @@ class ProviderError(Exception):
 class Provider:
     label: str
     command: tuple[str, ...] = ()
+    streaming: bool = False
 
 
 def executable(name: str) -> str | None:
@@ -52,7 +56,7 @@ def discover(config: Path) -> dict[str, Provider]:
     providers = {}
     for key, (label, *flags) in BUILTINS.items():
         binary = executable(key)
-        providers[key] = Provider(label, (binary, *flags) if binary else ())
+        providers[key] = Provider(label, (binary, *flags) if binary else (), streaming=True)
 
     if config.exists():
         entries = tomllib.loads(config.read_text()).get("providers", {})
@@ -94,7 +98,8 @@ async def _stop(proc: asyncio.subprocess.Process) -> None:
     await asyncio.gather(proc.stdout.read(), proc.stderr.read(), proc.wait())
 
 
-async def run_cli(provider: Provider, prompt: str, cwd: Path) -> str:
+async def run_cli(provider: Provider, prompt: str, cwd: Path, *,
+                  activity: Callable[[str], None] = lambda _: None) -> str:
     if not provider.command:
         raise ProviderError(f"{provider.label} is unavailable. Check your PATH or switch with Ctrl+P.")
     argv = [prompt if arg == "{prompt}" else arg for arg in provider.command]
@@ -112,14 +117,22 @@ async def run_cli(provider: Provider, prompt: str, cwd: Path) -> str:
 
     try:
         proc = await asyncio.create_subprocess_exec(
-            *argv, cwd=cwd, start_new_session=True,
+            *argv, cwd=cwd, start_new_session=True, limit=MAX_OUTPUT,
             stdin=asyncio.subprocess.PIPE if use_stdin else asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
         )
     except OSError as exc:
         raise ProviderError(f"Could not start {provider.label}: {exc}") from exc
+    async def output() -> str:
+        if not provider.streaming:
+            return await _read(proc.stdout)
+        try:
+            return await Stream(activity).read(proc.stdout)
+        except (ValueError, TypeError, AttributeError) as exc:
+            raise ProviderError(f"{provider.label} stream error: {exc}") from exc
+
     tasks = [asyncio.create_task(op) for op in (
-        _read(proc.stdout), _read(proc.stderr), write_prompt(), proc.wait()
+        output(), _read(proc.stderr), write_prompt(), proc.wait()
     )]
     try:
         async with asyncio.timeout(TIMEOUT):

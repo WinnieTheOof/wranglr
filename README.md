@@ -17,8 +17,9 @@ python3 -m venv .venv
 ./bin/rookery --demo
 ```
 
-The demo uses scripted responses and in-memory projects. Try sending a message,
-opening the swarm with **Ctrl+G**, and switching projects while workers finish.
+The demo uses scripted responses and in-memory projects. Press **Tab**, **↓**,
+then **Enter** to inspect the indexing lead. Ask a question there, or press
+**Esc** twice to get back to the main chat.
 
 For real work, install and sign in to at least one provider CLI separately.
 The doctor command lists the executables Rookery found. It does not check login
@@ -34,34 +35,57 @@ on first launch. A terminal at least 108 columns wide shows both sidebars.
 
 ## Give the lead a task
 
-> Have @claude review indexing, @agy check the tests, and @codex look for
-> slow queries. Don't edit files. Tell me the most useful fix.
+> Have @claude lead the indexing review. Use @agy for coverage and @codex
+> for queries. Keep this read-only and tell me the most useful fix.
 
-The lead can answer directly or return assignments. Rookery runs independent
-assignments together and sends reports back to the same lead. The bundled
-[Brief replies skill](rookery/skills/brief-replies/SKILL.md) asks for one
-concise answer that preserves blockers and uncertainty. Click a worker or a
-past task count to inspect its instructions and output.
+The [preset skill](rookery/skills/brief-replies/SKILL.md) asks the orchestrator
+to answer simple requests directly. For larger tasks it can appoint domain
+leads to coordinate their own workers. Each domain lead summarizes its branch
+for the main orchestrator. Only the final answer goes into the project chat.
 
-**An @mention allows that provider for the entire turn**, including when
-pasted into the composer. The lead can also delegate to its own provider.
-If it proposes another provider, inspect the assignments and press **Ctrl+Y**
-to allow it for this turn or **Esc** to decline the batch. Switching the
-lead shares recent conversation history with the newly selected provider
-on your next message.
+**Choose available providers** in the lower right with a click or **Ctrl+R**.
+Use Space to toggle a provider, then + or − to adjust how many of its workers
+can run at once. Slots are limits, so enabling a provider never starts a call.
+Selections persist per project. The lead is selected separately with **Ctrl+P**.
+
+By default the lead has two slots for its own provider and asks before using
+another. **An @mention enables a provider for the entire turn**, including in
+pasted text. Once you customize the roster, only enabled or mentioned providers
+can receive delegated work. Set every count to zero to use the lead alone.
+
+**Skip the planning call** by giving one to four explicit assignments, one
+per line. Each worker receives just its line. The lead combines their reports.
+For sequential tasks or shared instructions, use normal chat.
+
+```text
+@claude: Review the index rebuild without making edits.
+@agy: Check coverage for row deletions. Report gaps only.
+```
+
+**Inspect a branch** by clicking its arrow or using the sidebar keys. Enter
+opens activity with status, instructions, tool events and reports. Press Tab
+in activity to step through the agents. A domain lead has its own question
+field. Each question starts a fresh call to that provider with the branch
+snapshot and recent follow-ups. The answer stays in that branch. These calls
+do not modify an in-flight prompt. Esc closes the view and cancels any pending
+question. Click a past task count to reopen that turn.
 
 | Shortcut | Action |
 | --- | --- |
-| Ctrl+N | Open a trusted project directory. Tab completes paths. |
-| Ctrl+O | Switch project. Active runs continue in the background. |
-| Ctrl+P | Choose this project's orchestrator. |
-| Ctrl+G | Inspect the latest swarm. |
-| Ctrl+B | Hide or restore the sidebars. |
-| Enter / Ctrl+J | Send / insert a new line. |
-| PgUp / PgDn | Scroll conversation history. |
-| Ctrl+X | Stop the active run in this project. |
-| F1 / Esc | Show help / dismiss a dialog. |
-| Ctrl+Q | Stop all local runs and quit. |
+| Tab / Shift+Tab | Cycle columns, revealing hidden panels temporarily. |
+| Esc | Close a dialog or return from a sidebar to chat. |
+| ↑ ↓ or k j | Move through the focused sidebar. |
+| ← → or h l | Collapse or expand the selected branch. |
+| Space | Toggle a branch or provider. |
+| F2 / F3 | Show or hide projects / swarm independently. |
+| F4 | Toggle optional project XP. Each successful delegated turn earns 10 XP, with 50 XP per level. |
+| Ctrl+N / Ctrl+O | Open a directory / switch project. Active runs continue in the background. |
+| Ctrl+P / Ctrl+R | Choose orchestrator / adjust provider slots. |
+| Ctrl+G / Ctrl+B | Inspect the latest swarm / toggle both sidebars. |
+| Enter / Ctrl+J | Select or send / insert a new line. |
+| PgUp / PgDn | Scroll conversation history or activity. |
+| Ctrl+X / Ctrl+Q | Stop this project run / stop all and quit. |
+| F1 | Show keyboard help. |
 
 ## Execution and storage
 
@@ -73,14 +97,19 @@ on your next message.
   mode. Agy uses sandboxed print mode with a prompt argument, which may be
   visible in local process listings. Each CLI's own permissions and billing
   apply. Interactive permission prompts are not relayed.
-- Rookery can launch up to four workers at once and six total over three
-  batches per turn. Each CLI invocation has a 15-minute timeout and a 2 MiB
-  limit per output stream. The swarm tracks Rookery assignments only.
-- History, worker reports and project choices live in a local plaintext SQLite
-  database at `~/.local/state/rookery/chat.sqlite3` (or under `$XDG_STATE_HOME`).
-  Drafts stay in memory while switching projects. Each lead call receives up
-  to 16,000 characters of recent turns and up to 6,000 characters per current
-  worker report. Providers may keep their own logs.
+- A turn can run six assignments total across three top-level batches, with
+  up to four concurrent delegated calls. Each domain lead may launch one
+  batch of workers. A lead releases its slot while its workers run.
+- A CLI call times out after 15 minutes. Rookery limits plain output, stderr
+  and individual streamed events to 2 MiB each. Built-in adapters extract
+  supported tool names and selected file or command names. Activity depends
+  on what the CLI emits. Only Rookery-managed agents appear in the tree.
+- The SQLite database at `~/.local/state/rookery/chat.sqlite3` (or under
+  `$XDG_STATE_HOME`) stores chats, branch questions, worker reports, recent
+  activity and settings as plaintext. Drafts stay in memory while switching
+  projects. The main orchestrator gets up to 8,000 characters of recent chat
+  and up to 1,600 characters per direct report. Switching the orchestrator
+  shares this context with the next provider. Providers may keep their own logs.
 
 ## Add a CLI
 
@@ -97,14 +126,16 @@ command = ["my-agent", "--print"]
 Commands run directly without a shell. The CLI should read a prompt from
 stdin, print its final answer to stdout, and return a nonzero exit code on
 failure. For CLIs that need a positional prompt, add `"{prompt}"` as a
-separate argument. Click the provider to insert `@local` or choose it as lead.
+separate argument. Enable the provider in the roster or choose it as lead.
 
 An orchestrator must follow the supplied prompt and return either plain text
 or a JSON object like this when delegating. Rookery validates the whole
-batch against the installed provider IDs before starting it.
+batch before starting it. Append `"lead"` as a fourth value to give a
+domain lead permission to coordinate workers. Object-form assignments
+with `provider`, `title`, `task` and optional `role` are also accepted.
 
 ```json
-{"tasks":[{"provider":"local","title":"Review tests","task":"Check deletion coverage without editing files."}]}
+{"tasks":[["local","Review tests","Check deletion coverage without editing files."]]}
 ```
 
 ## Test

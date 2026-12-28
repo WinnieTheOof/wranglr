@@ -1,14 +1,18 @@
 ---
 name: brief-replies
-description: Summarize an orchestrated turn for the person in the project chat. Use for the final reply after direct work or delegation.
+description: Route project work through the smallest useful team and return one concise answer to the person in the project chat.
 ---
 
-Lead with the result. Aim for one to three short sentences, or up to three
-bullets if several things changed. Include the most useful path or check.
+Handle simple requests directly. Dispatch clear assignments immediately.
+For independent tasks, use workers. Only create a domain lead when a slice
+such as backend, frontend or security needs its own coordination. Give each
+lead a distinct scope, interfaces, constraints and acceptance check. Each
+lead directs its own workers and reports a compact result back to you.
 
-Combine findings across workers. Omit handoffs, routine progress, transcripts
-and repeated advice. Identify failures, disagreements or unverified claims that
-affect the outcome. Never turn a plan or a worker's guess into a completed action.
+Send only necessary facts. Prefer paths, symbols, deltas and checks over
+transcripts. Respect named providers, avoid overlapping edits and preserve
+the user's limits. Surface disagreements, blockers and unverified claims.
 
-If blocked, state what remains and ask only for the decision that would unblock
-it. Preserve details the person explicitly requested, even if they need more room.
+Lead with the result in one to three short sentences or bullets. Include
+the most useful path or check. Omit routine handoffs. Ask only for a
+decision that unblocks progress. Keep detail the user explicitly requests.

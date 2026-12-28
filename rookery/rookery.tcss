@@ -83,7 +83,7 @@ Link:hover { background: $rk-line; color: $rk-text; }
 #bar #key-quit { dock: right; margin-right: 0; }
 #demo { width: auto; color: $rk-ink; background: $rk-mint; margin-right: 2; text-style: bold; }
 .no-left #left, .no-right #right { display: none; }
-.compact #key-new, .compact #key-open { display: none; }
+
 .tiny #skill, .tiny #key-quit, .tiny #badge { display: none; }
 .tiny #bar { padding: 0 1; }
 .tiny #bar Link { margin-right: 1; }
@@ -91,8 +91,8 @@ Link:hover { background: $rk-line; color: $rk-text; }
 .tiny #top { padding: 1 1 0 1; }
 .tiny #chat { padding: 1 1 0 1; }
 .short #bird { display: none; }
-.short #top, .short #logo, .short #swarm-heading { height: 3; padding-top: 0; }
-.flat .example, .flat #subtitle, .flat #roster { display: none; }
+.short #top, .short #logo, .short #swarm-heading { height: 3; padding: 0 2; }
+.flat .example, .flat #subtitle, .flat #xp { display: none; }
 .flat #compose { margin-bottom: 0; }
 Dialog { align: center middle; background: #080b11 70%; }
 .dialog {
@@ -119,3 +119,16 @@ Dialog { align: center middle; background: #080b11 70%; }
 .dialog OptionList:focus > .option-list--option-highlighted {
     background: #353d51; color: $rk-text; text-style: bold;
 }
+
+Column:focus { background: #1b202b; }
+Link.cursor, Link.cursor:hover { background: #353d51; color: $rk-text; }
+#xp { color: $rk-muted; height: 1; margin: 0 2 1 2; }
+#roster .section { margin: 1 2; }
+#roster { max-height: 48%; }
+#activity { height: 85%; }
+#activity #reports { height: 1fr; max-height: 100%; }
+#activity #ask { margin-top: 1; }
+.compact #key-workers, .compact #key-swarm { display: none; }
+.tiny #key-settings, .tiny #key-lead { display: none; }
+.single #center { display: none; }
+.single #left, .single #right { width: 1fr; }

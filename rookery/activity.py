@@ -1,0 +1,76 @@
+"""Extract tool activity and the final reply from provider JSON lines."""
+
+import asyncio
+import json
+import re
+from collections.abc import Callable
+from pathlib import Path
+
+
+def tool_label(name: str, inputs: dict) -> str:
+    """Never include raw tool input, arguments, tool results or reasoning in the log."""
+    label = name.split("__")[-1].replace("_", " ").capitalize()
+    target = inputs.get("file_path") or inputs.get("path")
+    if isinstance(target, str):
+        return f"{label} · {Path(target).name[:80]}"
+    cmd = inputs.get("command")
+    if isinstance(cmd, str) and cmd.strip():
+        executable = Path(cmd.split()[0]).name
+        if re.fullmatch(r"[a-zA-Z0-9._-]{1,32}", executable):
+            return f"{label} · {executable}"
+    return label
+
+
+class Stream:
+    def __init__(self, activity: Callable[[str], None]):
+        self.emit = activity
+        self.text = ""
+        self.error = ""
+
+    def process(self, event: dict) -> None:
+        kind = event.get("type")
+        if kind in ("item.started", "item.completed"):
+            item = event.get("item") or {}
+            action = item.get("type")
+            if action == "agent_message" and kind == "item.completed":
+                self.text = item.get("text", "")
+            elif action in ("command_execution", "mcp_tool_call", "file_change",
+                            "web_search", "collab_tool_call"):
+                name = item.get("tool") or ("run" if action == "command_execution" else action)
+                mark = "› " if kind == "item.started" else "✓ "
+                if item.get("status") == "failed" or item.get("exit_code"):
+                    mark = "× "
+                self.emit(mark + tool_label(name, item))
+        elif kind == "assistant":
+            blocks = (event.get("message") or {}).get("content", [])
+            if isinstance(blocks, str):
+                self.text = blocks
+                return
+            texts = []
+            for block in blocks:
+                if block.get("type") == "tool_use":
+                    self.emit("› " + tool_label(block.get("name", "tool"), block.get("input") or {}))
+                elif block.get("type") == "text":
+                    texts.append(block.get("text", ""))
+            if texts:
+                self.text = "\n".join(texts)
+        elif kind == "result":
+            result = event.get("result")
+            if event.get("is_error"):
+                self.error = str(result or "Provider reported failure")
+            elif isinstance(result, str) and result:
+                self.text = result
+        elif kind == "turn.failed":
+            error = event.get("error", {})
+            self.error = str(error.get("message") if isinstance(error, dict) else error)
+
+    async def read(self, stream: asyncio.StreamReader) -> str:
+        while line := await stream.readline():
+            if not line.strip():
+                continue
+            event = json.loads(line)
+            if isinstance(event, dict):
+                self.process(event)
+        if self.error:
+            raise ValueError(self.error[:600])
+        return self.text.strip()

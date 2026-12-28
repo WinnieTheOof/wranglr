@@ -14,6 +14,7 @@ from textual.screen import ModalScreen
 from textual.widgets import Input, OptionList, Static, TextArea
 from textual.widgets.option_list import Option
 
+from .providers import ProviderError
 from .state import Job, Turn
 
 PEACH = "#ffb186"
@@ -187,36 +188,7 @@ class Approval(Dialog):
         self.dismiss(True)
 
 
-def details(turn: Turn, jobs: list[Job]) -> Details:
-    content = Text.assemble((turn.request, MUTED))
-    for job in jobs:
-        content.append(f"\n\n{job.title}  ", "bold " + PAPER)
-        content.append(f"@{job.provider}    ", COLORS.get(job.provider, ICE))
-        content.append_text(status_line(job))
-        content.append("\n" + job.task, MUTED)
-        if job.result:
-            content.append("\n\n" + job.result)
-    return Details("Swarm activity", content)
-
-
-class JobView(Link):
-    def __init__(self, turn: Turn, job: Job, last: bool):
-        self.job, self.last = job, last
-        super().__init__(self.label(), lambda: self.app.push_screen(details(turn, [job])))
-
-    def label(self) -> Text:
-        branch, stem = ("╰─ ", "   ") if self.last else ("├─ ", "│  ")
-        key = self.job.provider
-        return Text.assemble((branch, DIM), ("@" + key, "bold " + COLORS.get(key, ICE)),
-                             ("\n" + stem, DIM), (self.job.title, PAPER),
-                             ("\n" + stem, DIM), status_line(self.job))
-
-    def tick(self):
-        if not self.job.ended:
-            self.update(self.label())
-
-
-class Transcript(VerticalScroll):
+class Transcript(VerticalScroll, can_focus=False):
     def compose(self) -> ComposeResult:
         project = self.app.current
         self.set_class(not project.turns, "empty")
@@ -236,8 +208,8 @@ class Transcript(VerticalScroll):
                     color = RED if turn.status == "failed" else PAPER
                     yield Static(Text(turn.reply, color), classes="prose")
                     if turn.jobs:
-                        count = len(turn.jobs)
-                        failed = sum(j.status == "failed" for j in turn.jobs)
+                        count = len(turn.assignments)
+                        failed = sum(j.status == "failed" for j in turn.assignments)
                         info = f"  {count} task{'s' if count != 1 else ''}"
                         if failed:
                             info += f"  ·  {failed} failed"
@@ -249,8 +221,8 @@ class Transcript(VerticalScroll):
     def progress(self, turn: Turn) -> Text:
         text = status_line(turn)
         if turn.jobs:
-            done = sum(bool(j.ended) for j in turn.jobs)
-            text.append(f"   {done}/{len(turn.jobs)} tasks", MUTED)
+            done = sum(bool(j.ended) for j in turn.assignments)
+            text.append(f"   {done}/{len(turn.assignments)} tasks", MUTED)
         return text
 
     def welcome(self):
@@ -274,3 +246,157 @@ class Transcript(VerticalScroll):
             for example in examples:
                 yield Link(Text.assemble(("↗  ", PEACH), (example, MUTED)),
                            partial(self.app.example, example), classes="example")
+
+
+class JobView(Link):
+    def __init__(self, turn: Turn, job: Job, last: bool, expanded: bool, prefix: str = ""):
+        self.job, self.last, self.expanded, self.prefix = job, last, expanded, prefix
+        super().__init__(self.label(), lambda: self.app.inspect_turn(turn, job))
+        self.tooltip = "Click the arrow to expand. Enter opens activity."
+
+    def on_click(self, event: events.Click):
+        event.prevent_default()
+        event.stop()
+        offset = event.get_content_offset(self)
+        if offset and offset.y == 0 and offset.x == len(self.prefix) + 2:
+            self.app.team.toggle(self.job)
+        else:
+            self.click()
+
+    def label(self) -> Text:
+        branch, stem = ("╰─", "   ") if self.last else ("├─", "│  ")
+        indent = "\n" + self.prefix + stem
+        key = self.job.provider
+        lead = self.job.role == "lead"
+        line = Text.assemble((self.prefix + branch, DIM), ("▾ " if self.expanded else "▸ ", MUTED),
+                             ("@" + key, "bold " + COLORS.get(key, ICE)))
+        if lead:
+            line.append(f"  Lead ({len(self.job.children)})", PEACH)
+        line.append(indent, DIM).append(self.job.title, PAPER)
+        line.append(indent, DIM).append_text(status_line(self.job))
+        if self.expanded:
+            if not lead or not self.job.children:
+                summary = " ".join((self.job.result or self.job.task).split())
+                line.append(indent, DIM).append(summary[:80] + ("…" if len(summary) > 80 else ""), MUTED)
+            if self.job.activity:
+                line.append(indent, DIM).append(self.job.activity[-1][10:], ICE)
+        return line
+
+    def tick(self):
+        if not self.job.ended:
+            self.update(self.label())
+
+
+class Activity(Details):
+    """Live snapshot of one turn, with optional direct Q&A for a particular lead."""
+
+    BINDINGS = [("tab", "step(1)", "Next"), ("shift+tab", "step(-1)", "Previous")]
+
+    def __init__(self, turn: Turn, job: Job | None):
+        super().__init__("Swarm activity", Text())
+        self.turn, self.job = turn, job
+        self.pending = False
+        self.drafts = {}
+
+    def compose(self):
+        with Vertical(classes="dialog wide", id="activity"):
+            yield Static("Swarm activity", classes="heading")
+            with VerticalScroll(id="reports"):
+                yield Static("", id="activity-text")
+            yield Input(placeholder="Ask this lead directly…", id="ask")
+            with Horizontal(classes="keys"):
+                yield Link("←  Previous  ", partial(self.action_step, -1))
+                yield Link("Tab  Next  ", partial(self.action_step, 1))
+                yield Link("Esc  Close", self.action_close)
+
+    def on_mount(self):
+        self.show_node()
+        self.set_interval(0.5, self.update_activity)
+
+    def action_step(self, delta: int):
+        if self.pending:
+            return
+        self.drafts[id(self.job)] = self.query_one(Input).value
+        nodes = [None, *self.turn.assignments]
+        current = next(i for i, node in enumerate(nodes) if node is self.job)
+        self.job = nodes[(current + delta) % len(nodes)]
+        self.show_node()
+
+    def show_node(self):
+        field = self.query_one(Input)
+        field.display = self.job is not None and self.job.role == "lead"
+        field.value = self.drafts.get(id(self.job), "")
+        if field.display:
+            field.focus()
+        else:
+            self.query_one("#reports").focus()
+        self.update_activity()
+        reports = self.query_one("#reports")
+        reports.anchor(False)
+        reports.scroll_home(animate=False)
+
+    def on_key(self, event: events.Key):
+        if event.key in ("pageup", "pagedown"):
+            reports = self.query_one("#reports")
+            if event.key == "pageup":
+                reports.scroll_page_up(animate=False)
+            else:
+                reports.scroll_page_down(animate=False)
+            event.stop()
+
+    def update_activity(self):
+        turn, job = self.turn, self.job
+        node = job or turn
+        name = f"{job.title}  ·  @{job.provider}" if job else f"Swarm  ·  @{turn.lead}"
+        self.query_one(".heading").update(Text(name, "bold " + PEACH))
+        body = status_line(node)
+        body.append("\n" + (job.task if job else turn.request), MUTED)
+        if node.activity:
+            body.append("\n\n" + "\n".join(node.activity), ICE)
+        for sub in job.children if job else turn.jobs:
+            self.append_report(body, sub, "↳ ")
+            for child in sub.children:
+                self.append_report(body, child, "  ↳ ")
+        result = job.result if job else turn.reply
+        if result:
+            body.append("\n\n" + result, PAPER)
+        if job and job.role == "lead":
+            body.append("\n\nDirect questions · Each uses a fresh call with this branch's context.", DIM)
+            for msg in job.messages:
+                body.append("\n\nYou   ", ICE).append(msg["question"])
+                body.append("\nLead  ", PEACH).append(msg["answer"])
+            if self.pending:
+                body.append("\n\nWaiting for the lead…", PEACH)
+        self.query_one("#activity-text").update(body)
+
+    @staticmethod
+    def append_report(body: Text, job: Job, prefix: str):
+        body.append(f"\n\n{prefix}{job.title}  ", "bold " + PAPER)
+        body.append(f"@{job.provider}   ", COLORS.get(job.provider, ICE))
+        body.append_text(status_line(job))
+        body.append("\n" + job.task, MUTED)
+        if job.activity:
+            body.append("\n" + job.activity[-1], ICE)
+        if job.result:
+            body.append("\n" + job.result)
+
+    @on(Input.Submitted)
+    def ask_lead(self, event: Input.Submitted):
+        question = event.value.strip()
+        if self.pending or not question or not self.job or self.job.role != "lead":
+            return
+        self.pending = True
+        self.update_activity()
+        self.query_one("#reports").anchor()
+        self.run_worker(self.send_question(question))
+
+    async def send_question(self, question):
+        try:
+            await self.app.engine.ask(self.app.current, self.turn, self.job, question)
+            self.query_one(Input).value = ""
+        except ProviderError as exc:
+            self.notify(str(exc), severity="error")
+        finally:
+            self.pending = False
+        self.update_activity()
+        self.query_one("#reports").anchor()
