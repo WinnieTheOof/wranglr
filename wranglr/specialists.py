@@ -235,13 +235,24 @@ def fire(project: Any, name: str) -> None:
 
 def describe(project: Any) -> str:
     """Return a human-readable report of the project's hired specialists."""
-    team = _validate_team(_get_project_team(project))
-    if not team:
+    local_team = _validate_team(_get_project_team(project))
+    repo_team: dict[str, dict[str, str]] = {}
+    project_path = getattr(project, "path", None)
+    if project_path is not None:
+        from . import repo_config
+
+        repo_team = repo_config.load(project_path).team
+    merged = {name: dict(entry) for name, entry in repo_team.items()}
+    for name, entry in local_team.items():
+        if name in merged or len(merged) < MAX_SPECIALISTS:
+            merged[name] = dict(entry)
+    if not merged:
         return f"No specialists hired (0/{MAX_SPECIALISTS})."
-    lines = [f"Specialists ({len(team)}/{MAX_SPECIALISTS}):"]
-    for name in sorted(team):
-        entry = team[name]
-        lines.append(f"  {name} [{entry['provider']}]: {entry['role']}")
+    lines = [f"Specialists ({len(merged)}/{MAX_SPECIALISTS}):"]
+    for name in sorted(merged):
+        entry = merged[name]
+        source = " (repo)" if name in repo_team and name not in local_team else ""
+        lines.append(f"  {name} [{entry['provider']}]{source}: {entry['role']}")
     return "\n".join(lines)
 
 

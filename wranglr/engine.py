@@ -12,7 +12,7 @@ from .providers import Provider, ProviderError, QuotaExceeded, run_cli
 from .sessions import AgentSessions
 from .usage import LOW, Usage, claude_event, percent, read_usage
 from .state import Job, Project, Turn
-from . import diffview, economics, journal, specialists, worktrees
+from . import diffview, economics, journal, repo_config, specialists, worktrees
 from .herdr import Status
 
 SKILL = (Path(__file__).parent / "skills/brief-replies/SKILL.md").read_text().split("---", 2)[2].strip()
@@ -123,8 +123,9 @@ def lead_prompt(project: Project, turn: Turn, route: str, *,
         ctx = journal.context(project, turn)
         if ctx:
             data.update(ctx)
-        if project.team:
-            data["team"] = project.team
+        team = repo_config.effective_team(project)
+        if team:
+            data["team"] = team
         if turn.recovery:
             data["recovery"] = turn.recovery
         if turn.steering:
@@ -754,8 +755,9 @@ class Engine:
                         limit = 0
                     reusable = tuple(k for k in pool.slots if not turn.handoff_from
                                      and self.providers[k].reusable(project.session_mode))
+                    active_team = repo_config.effective_team(project)
                     route = routing(pool.slots, limit, isolate=project.isolate,
-                                    reusable=reusable, team=project.team or None)
+                                    reusable=reusable, team=active_team or None)
                     prompt = lead_prompt(project, turn, route)
                     pre_steering = len(turn.steering)
                     pre_clarifications = len(turn.clarifications)
@@ -773,11 +775,13 @@ class Engine:
                     seen_clarifications = pre_clarifications
                     allowed = pool.slots if project.roster is not None else self.available
                     jobs, updated_team = _parse_plan(
-                        answer, allowed, limit, team=project.team, slots=pool.slots,
+                        answer, allowed, limit, team=active_team, slots=pool.slots,
                         providers=self.providers, usage=self.usage, project=project,
                     )
-                    if updated_team != project.team:
-                        project.team = updated_team
+                    if updated_team != active_team:
+                        for name, entry in updated_team.items():
+                            if active_team.get(name) != entry:
+                                project.team[name] = entry
                         if self.project_changed:
                             self.project_changed(project)
                     if not jobs:

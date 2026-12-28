@@ -123,6 +123,43 @@ def executable(name: str) -> str | None:
     return None
 
 
+def _with_model(args: tuple[str, ...], model: str, *, before: tuple[str, ...] = ("resume", "--resume", "-")) -> tuple[str, ...]:
+    if not args or not model:
+        return args
+    cleaned: list[str] = []
+    skip_next = False
+    for arg in args:
+        if skip_next:
+            skip_next = False
+            continue
+        if arg in ("-m", "--model"):
+            skip_next = True
+            continue
+        if arg.startswith("--model="):
+            continue
+        cleaned.append(arg)
+    idx = next((i for i, a in enumerate(cleaned) if a in before), len(cleaned))
+    cleaned[idx:idx] = ["--model", model]
+    return tuple(cleaned)
+
+
+def _parse_prices(entry: dict, key: str, defaults: tuple[float | None, float | None] = (None, None)) -> tuple[float | None, float | None]:
+    result = []
+    for rate_key, default in zip(("input_price", "output_price"), defaults):
+        if rate_key not in entry:
+            result.append(default)
+            continue
+        raw_rate = entry.get(rate_key)
+        if raw_rate is None:
+            result.append(None)
+        elif (isinstance(raw_rate, bool) or not isinstance(raw_rate, (int, float))
+              or not math.isfinite(raw_rate) or raw_rate < 0):
+            raise ValueError(f"Expected non-negative number for {rate_key} in {key}")
+        else:
+            result.append(float(raw_rate))
+    return result[0], result[1]
+
+
 def discover(config: Path) -> dict[str, Provider]:
     settings = tomllib.loads(config.read_text()) if config.exists() else {}
     builtins = settings.get("builtins", True)
@@ -141,6 +178,53 @@ def discover(config: Path) -> dict[str, Provider]:
         for key, entry in entries.items():
             if not re.fullmatch(r"[a-z][a-z0-9_-]{0,23}", key) or not isinstance(entry, dict):
                 raise ValueError(f"Invalid provider section {key!r}")
+            if "command" not in entry and key in providers:
+                base = providers[key]
+                label = entry.get("label", base.label)
+                if not isinstance(label, str) or not label.strip():
+                    raise ValueError(f"Expected a non-empty label for {key}")
+                model = entry.get("model", base.model)
+                if not isinstance(model, str):
+                    raise ValueError(f"Expected a string model for {key}")
+                model = model.strip()
+                protocol = entry.get("protocol", base.protocol)
+                if protocol not in ("plain", "jsonl", "acp"):
+                    raise ValueError(f"Expected protocol plain, jsonl or acp for {key}")
+                if "resume_args" in entry:
+                    resume = entry.get("resume_args", [])
+                    if (not isinstance(resume, list) or not all(isinstance(s, str) for s in resume)
+                            or resume and (protocol != "jsonl" or resume.count("{session}") != 1)):
+                        raise ValueError(f"Expected jsonl resume_args with one {{session}} argument for {key}")
+                    resume_args = tuple(resume)
+                else:
+                    resume_args = base.resume_args
+                if "usage_command" in entry:
+                    usage = entry.get("usage_command", [])
+                    if not isinstance(usage, list) or not all(isinstance(s, str) and s for s in usage):
+                        raise ValueError(f"Expected a usage_command array for {key}")
+                    if usage:
+                        probe = shutil.which(os.path.expanduser(usage[0]))
+                        usage_cmd = (os.path.abspath(probe), *usage[1:]) if probe else ()
+                    else:
+                        usage_cmd = ()
+                else:
+                    usage_cmd = base.usage_command
+                in_price, out_price = _parse_prices(entry, key, (base.input_price, base.output_price))
+                command = base.command
+                disk_args = base.disk_args
+                if model and model != base.model and key in ("codex", "claude"):
+                    if command:
+                        command = (command[0], *_with_model(command[1:], model))
+                    if disk_args:
+                        disk_args = _with_model(disk_args, model)
+                    if resume_args:
+                        resume_args = _with_model(resume_args, model)
+                providers[key] = replace(
+                    base, label=label.strip(), command=command, protocol=protocol,
+                    model=model, usage_command=usage_cmd, resume_args=resume_args,
+                    disk_args=disk_args, input_price=in_price, output_price=out_price,
+                )
+                continue
             argv = entry.get("command")
             label = entry.get("label", key.capitalize())
             if (not isinstance(label, str) or not label.strip() or not isinstance(argv, list)
@@ -166,20 +250,11 @@ def discover(config: Path) -> dict[str, Provider]:
             if usage:
                 probe = shutil.which(os.path.expanduser(usage[0]))
                 usage = [os.path.abspath(probe), *usage[1:]] if probe else []
-            prices = {}
-            for rate_key in ("input_price", "output_price"):
-                raw_rate = entry.get(rate_key)
-                if raw_rate is None:
-                    prices[rate_key] = None
-                elif (isinstance(raw_rate, bool) or not isinstance(raw_rate, (int, float))
-                      or not math.isfinite(raw_rate) or raw_rate < 0):
-                    raise ValueError(f"Expected non-negative number for {rate_key} in {key}")
-                else:
-                    prices[rate_key] = float(raw_rate)
+            in_price, out_price = _parse_prices(entry, key)
             binary = shutil.which(os.path.expanduser(argv[0]))
             providers[key] = Provider(label, (os.path.abspath(binary), *argv[1:]) if binary else (),
                                       protocol, model, usage_command=tuple(usage), resume_args=tuple(resume),
-                                      input_price=prices["input_price"], output_price=prices["output_price"])
+                                      input_price=in_price, output_price=out_price)
     if not providers:
         raise ValueError("Define at least one provider when builtins = false")
     return providers

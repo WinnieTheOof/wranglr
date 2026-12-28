@@ -5,7 +5,7 @@ import re
 import time
 from pathlib import Path
 
-from . import diffview, economics, journal, specialists
+from . import diffview, economics, journal, repo_config, specialists
 from .state import Project, Turn
 
 MAX_ACTIVE = 4
@@ -34,6 +34,7 @@ PROJECT
 /hire name provider role
 /fire name           Remove a specialist
 /stats               Inspect measured usage, time and costs
+/config              Show active .wranglr.toml and provider config
 /review task         Run with an independent review
 /review on|off       Set the default for this project
 /auto N              Work through the first N open project to-dos (max 6)
@@ -110,7 +111,7 @@ class Controller:
         if not project.active:
             self.paused.discard(project.path)
         turn = Turn(require(text.strip(), "Enter a task"), project.lead, parallel=parallel,
-                    review=review or project.review, auto_item=item,
+                    review=review or repo_config.effective_review(project), auto_item=item,
                     recovery=journal.recovery(previous) if previous else {})
         self.store.save(project, turn)
         project.turns.append(turn)
@@ -298,7 +299,8 @@ class Controller:
             elif arg:
                 self.start(project, arg, review=True)
             else:
-                self.notify(f"Review {'on' if project.review else 'off'} · /review on|off or /review task")
+                state = "on" if repo_config.effective_review(project) else "off"
+                self.notify(f"Review {state} · /review on|off or /review task")
         elif cmd == "/remember":
             require(arg, "/remember fact or decision")
             if len(arg) > 500 or len(project.memory) >= 24:
@@ -344,10 +346,11 @@ class Controller:
                 self.panel(f"Diff · {path.name}", view)
         elif cmd == "/help":
             self.panel("Wranglr commands", HELP)
-        elif cmd in ("/runs", "/memory", "/devlog", "/team", "/stats"):
+        elif cmd in ("/runs", "/memory", "/devlog", "/team", "/stats", "/config"):
             title, render = {"/runs": ("Runs", runs), "/memory": ("Project memory", journal.memory),
                              "/devlog": ("Devlog", journal.devlog), "/team": ("Specialists", specialists.describe),
-                             "/stats": ("Agent usage", lambda p: economics.stats(p, self.engine.providers))}[cmd]
+                             "/stats": ("Agent usage", lambda p: economics.stats(p, self.engine.providers)),
+                             "/config": ("Configuration", lambda p: repo_config.describe(p, self.engine.providers))}[cmd]
             self.panel(title, render(project))
         else:
             raise ValueError("Unknown command. See /help or use // for a literal slash.")

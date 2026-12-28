@@ -3,6 +3,7 @@
 from datetime import datetime
 from heapq import nlargest
 
+from . import repo_config
 from .state import Project, Turn
 
 MAX_LOG = 32000
@@ -21,8 +22,9 @@ def _line(text: str, limit: int) -> str:
 def context(project: Project, turn: Turn | None = None) -> dict:
     """Pinned facts and the latest milestones survive a chat-context restart."""
     data = {}
-    if project.memory:
-        data["memory"] = [_short(note, 256) for note in project.memory[-MAX_PINS:]]
+    notes = repo_config.effective_memory(project)
+    if notes:
+        data["memory"] = [_short(note, 256) for note in notes[-MAX_PINS:]]
     # Concurrent requests can finish out of order.
     finished = (t for t in reversed(project.turns)
                 if t.ended and t.status in ("done", "partial") and t is not turn
@@ -35,11 +37,21 @@ def context(project: Project, turn: Turn | None = None) -> dict:
 
 
 def memory(project: Project) -> str:
-    lines = ["Pinned notes"]
+    cfg = repo_config.load(project.path)
+    lines: list[str] = []
+    if cfg.memory:
+        lines.append("Repository notes (.wranglr.toml)")
+        lines.extend(f"  • {_line(note, 512)}" for note in cfg.memory)
+        lines.append("")
+    elif cfg.error:
+        lines.append(cfg.error)
+        lines.append("")
+    lines.append("Pinned notes")
     lines.extend(f"{i}. {_line(note, 512)}" for i, note in enumerate(project.memory, 1))
     if not project.memory:
         lines.append("Use /remember to pin a decision or preference.")
-    if len(project.memory) > MAX_PINS:
+    total_notes = len(repo_config.effective_memory(project))
+    if total_notes > MAX_PINS:
         lines.append(f"The latest {MAX_PINS} notes go to the lead.")
     lines.extend(["", "Recent milestones"])
     milestones = context(project).get("milestones", [])
