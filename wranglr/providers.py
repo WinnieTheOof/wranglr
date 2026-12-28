@@ -1,6 +1,7 @@
 """Headless CLI adapters. Only local configuration chooses executables and flags."""
 
 import asyncio
+import math
 import os
 import re
 import shutil
@@ -37,6 +38,8 @@ class Provider:
     resume_args: tuple[str, ...] = ()
     # Alternate initial args for providers that need extra disk persistence.
     disk_args: tuple[str, ...] = ()
+    input_price: float | None = None
+    output_price: float | None = None
 
     def reusable(self, mode: str) -> bool:
         if mode == "off" or (self.disk_args and mode != "disk"):
@@ -163,9 +166,20 @@ def discover(config: Path) -> dict[str, Provider]:
             if usage:
                 probe = shutil.which(os.path.expanduser(usage[0]))
                 usage = [os.path.abspath(probe), *usage[1:]] if probe else []
+            prices = {}
+            for rate_key in ("input_price", "output_price"):
+                raw_rate = entry.get(rate_key)
+                if raw_rate is None:
+                    prices[rate_key] = None
+                elif (isinstance(raw_rate, bool) or not isinstance(raw_rate, (int, float))
+                      or not math.isfinite(raw_rate) or raw_rate < 0):
+                    raise ValueError(f"Expected non-negative number for {rate_key} in {key}")
+                else:
+                    prices[rate_key] = float(raw_rate)
             binary = shutil.which(os.path.expanduser(argv[0]))
             providers[key] = Provider(label, (os.path.abspath(binary), *argv[1:]) if binary else (),
-                                      protocol, model, usage_command=tuple(usage), resume_args=tuple(resume))
+                                      protocol, model, usage_command=tuple(usage), resume_args=tuple(resume),
+                                      input_price=prices["input_price"], output_price=prices["output_price"])
     if not providers:
         raise ValueError("Define at least one provider when builtins = false")
     return providers
@@ -207,6 +221,7 @@ async def run_cli(provider: Provider, prompt: str, cwd: Path, *,
                   activity: Callable[[str], None] = lambda _: None,
                   usage: Callable[[dict], None] = lambda _: None,
                   model: Callable[[str], None] = lambda _: None,
+                  metrics: Callable[[dict], None] | None = None,
                   permit: PermissionHandler | None = None,
                   isolated: bool = False, session: Session | None = None) -> str:
     if not provider.command:
@@ -244,7 +259,7 @@ async def run_cli(provider: Provider, prompt: str, cwd: Path, *,
                 reply = await connection.prompt(
                     prompt, cwd, label=provider.label, max_output=MAX_OUTPUT,
                     failure=failure, quota_exc=QuotaExceeded,
-                    activity=activity, model=model, permit=permit,
+                    activity=activity, model=model, permit=permit, metrics=metrics,
                 )
             completed = True
             return reply
@@ -280,7 +295,7 @@ async def run_cli(provider: Provider, prompt: str, cwd: Path, *,
             session.connection = connection
         return await exchange(connection)
 
-    stream = Stream(activity, usage, model)
+    stream = Stream(activity, usage, model, metrics=metrics)
 
     async def output() -> str:
         if provider.protocol == "plain":

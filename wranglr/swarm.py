@@ -167,7 +167,9 @@ class Projects(Column):
         for project in self.app.projects:
             selected = project is self.app.current
             glyph, color = ("◆", PEACH) if selected else ("◇", DIM)
-            if project.active:
+            if any(t.question for t in project.active_turns):
+                glyph, color = "?", PEACH
+            elif project.active:
                 glyph, color = "●", MINT
             elif project.path in self.app.unread:
                 glyph, color = "●", ICE
@@ -279,7 +281,7 @@ class Swarm(Column):
 
     def compose(self):
         project = self.app.current
-        turn = project.turns[-1] if project.turns else None
+        turn = project.current_turn
         lead = turn.lead if project.active and turn else project.lead
         explicit = turn.model if (turn and turn.lead == lead) else ""
         model = self.app.model_for(lead, explicit)
@@ -289,6 +291,14 @@ class Swarm(Column):
         if model:
             role.append(" · " + model, DIM)
         yield Static(role, id="root-role")
+        if len(project.active_turns) > 1:
+            for run in project.active_turns:
+                marker, color = ("?", PEACH) if run.question else ("●", MINT) if run is turn else ("○", DIM)
+                text = Text.assemble((f"{marker} #{run.id}  ", color),
+                                     (" ".join(run.request.split()), PAPER if run is turn else MUTED))
+                row = Link(text, partial(self.app.focus_turn, run), classes="run-choice")
+                row.tooltip = Text(f"Focus #{run.id} · {run.request[:160]}")
+                yield row
         if not turn or not turn.jobs:
             message = "Waiting for assignments" if project.active else "No delegated tasks"
             yield Static(Text.assemble(("╰─ ", DIM), (message, MUTED)), id="idle")

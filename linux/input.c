@@ -158,6 +158,7 @@ void open_project(App *a) {
 
 static void show(App *a, Dialog dialog) {
     a->ctrl_t_chord = false;
+    if (a->dialog == PANEL) g_clear_pointer(&a->panel,json_object_put);
     if (a->dialog == OPEN) {
         g_clear_pointer(&a->matches,json_object_put);
         g_clear_pointer(&a->picker_error,g_free);
@@ -412,7 +413,7 @@ static void mouse(App *a) {
         case HIT_TOGGLE_PROJECT_TODOS: toggle_project_todos(a); break;
         case HIT_QUEUE: show(a,QUEUE); break;
         case HIT_PROJECT: select_project(a,i); break;
-        case HIT_JOB: inspect(a,count(turns(a))-1,i); break;
+        case HIT_JOB: inspect(a,focused_index(a),i); break;
         case HIT_FOLD: a->focus=SWARM; a->swarm_row=i+1; fold(a,i,0); break;
         case HIT_SLOT:
             a->focus=SWARM;
@@ -516,7 +517,9 @@ void input(App *a, wint_t key, bool special) {
         } else if (a->dialog == QUEUE && n && k == 'c') {
             command(a,"queue.clear",NULL,0);
             a->choice = 0;
-        } else if (n && k == KEY_HOME) a->choice = 0;
+        } else if (a->dialog == PANEL && k == KEY_HOME) a->detail_scroll = 0;
+        else if (a->dialog == PANEL && k == KEY_END) a->detail_scroll = G_MAXINT/2;
+        else if (n && k == KEY_HOME) a->choice = 0;
         else if (n && k == KEY_END) a->choice = n-1;
         else if (n && (down || up || k=='\t' || k==KEY_BTAB)) {
             a->choice=(a->choice+(up || k==KEY_BTAB ? n-1:1))%n;
@@ -549,7 +552,7 @@ void input(App *a, wint_t key, bool special) {
     case KEY_F(5): command(a,"refresh",NULL,0); notice(a,"Refreshing usage"); return;
     case KEY_F(6): toggle_project_todos(a); return;
     case 2: a->hide_left=a->hide_right=!(a->hide_left || a->hide_right); a->focus=CHAT; return;
-    case 7: inspect(a,count(turns(a))-1,-1); return;
+    case 7: inspect(a,focused_index(a),-1); return;
     case 14: show(a,OPEN); return;
     case 15: show(a,SWITCH); return;
     case 16: show(a,LEAD); return;
@@ -590,7 +593,7 @@ void input(App *a, wint_t key, bool special) {
         else if (row > jobs) {
             if (k=='+' || k=='=' || k=='-' || k==' ' || k=='\r')
                 slot(a,row-jobs-1,k=='-' ? -1 : k=='+' || k=='=' ? 1 : 0);
-        } else if (k=='\r') inspect(a,count(turns(a))-1,row ? branch(a,row-1).index : -1);
+        } else if (k=='\r') inspect(a,focused_index(a),row ? branch(a,row-1).index : -1);
         else if (row && k==' ') fold(a,row-1,0);
         else if (row && (k=='h' || k==KEY_LEFT)) fold(a,row-1,-1);
         else if (row && (k=='l' || k==KEY_RIGHT)) fold(a,row-1,1);

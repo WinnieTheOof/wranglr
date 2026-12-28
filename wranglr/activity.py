@@ -1,10 +1,12 @@
-"""Extract tool activity and the final reply from provider JSON lines."""
+"""Extract tool activity, metrics and the final reply from provider JSON lines."""
 
 import asyncio
 import json
 import re
 from collections.abc import Callable
 from pathlib import Path
+
+from .economics import CallMetrics
 
 
 def tool_label(name: str, inputs: dict) -> str:
@@ -49,15 +51,25 @@ def _nested_model(event: dict, *keys: str) -> str:
 
 class Stream:
     def __init__(self, activity: Callable[[str], None], usage: Callable = lambda _: None,
-                 model: Callable[[str], None] = lambda _: None):
+                 model: Callable[[str], None] = lambda _: None,
+                 metrics: Callable[[dict], None] | None = None):
         self.emit = activity
         self.usage = usage
         self.on_model = model
+        self.on_metrics = metrics
+        self._metrics = CallMetrics()
         self.model = ""
         self.session_id = ""
         self.limited = False
         self.text = ""
         self.error = ""
+
+    @property
+    def metrics(self) -> dict:
+        return self._metrics.summary()
+
+    def emit_metrics(self) -> dict:
+        return self._metrics.emit(self.on_metrics)
 
     def _report_model(self, name) -> None:
         cleaned = _first_str(name)
@@ -68,6 +80,7 @@ class Stream:
     def agy(self, event: dict) -> None:
         # Agy sends deltas, tool records and a separate, authoritative result.
         # Never pass an unfinished response to the delegation parser.
+        self._metrics.add_event(event)
         kind = event.get("event")
         payload = event.get(kind) if isinstance(kind, str) and isinstance(event.get(kind), dict) else {}
         self._report_model(_first_str(payload.get("model"), payload.get("model_name"), event.get("model")))
@@ -97,6 +110,7 @@ class Stream:
         if "event" in event and "type" not in event:
             self.agy(event)
             return
+        self._metrics.add_event(event)
         kind = event.get("type")
         # Only trust top-level session metadata. Tool output and assistant
         # messages must never select the session to resume.
@@ -160,12 +174,15 @@ class Stream:
             self.limited |= quota_error(str(error))
 
     async def read(self, stream: asyncio.StreamReader) -> str:
-        while line := await stream.readline():
-            if not line.strip():
-                continue
-            event = json.loads(line)
-            if isinstance(event, dict):
-                self.process(event)
+        try:
+            while line := await stream.readline():
+                if not line.strip():
+                    continue
+                event = json.loads(line)
+                if isinstance(event, dict):
+                    self.process(event)
+        finally:
+            self.emit_metrics()
         if self.limited or quota_error(self.error):
             raise ValueError("Usage limit reached")
         if self.error:

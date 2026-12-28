@@ -456,8 +456,24 @@ else:
     term.send("\x14qc")  # Open QUEUE dialog and clear all items.
     term.expect("No queued messages.")
     term.send("\x1b")
+
+    # Slash commands: /help panel, /remember + /memory, /stats, clarification question + /also parallel run.
+    term.send("/help\r")
+    term.expect("Wranglr commands")
+    term.expect("/also task")
+    term.send("\x1b")
+    term.send("/remember Keep native terminal fast.\r")
+    term.expect("Pinned to project memory.")
+    term.send("/memory\r")
+    term.expect("Project memory")
+    term.expect("Keep native terminal fast.")
+    term.send("\x1b")
+    term.send("/stats\r")
+    term.expect("Agent usage")
+    term.expect("qbot:")
+    term.send("\x1b")
     term.quit()
-    print("OK · growing prompt, Up/Down movement, message queueing, QUEUE dialog and auto-dequeue")
+    print("OK · growing prompt, Up/Down movement, message queueing, QUEUE dialog, auto-dequeue and slash commands")
 
     workspace = root / "picker"
     first = workspace / "first"

@@ -35,7 +35,8 @@ void command(App *a, const char *op, const char *arg, int id) {
     json_object_object_add(obj, "op", json_object_new_string(op));
     json_object_object_add(obj, "arg", json_object_new_string(arg ? arg : ""));
     json_object_object_add(obj, "id", json_object_new_int(id));
-    json_object_object_add(obj, "turn", json_object_new_int(num(at(turns(a), a->turn), "id")));
+    Json *turn = a->dialog == DETAILS ? at(turns(a), a->turn) : focused_turn(a);
+    json_object_object_add(obj, "turn", json_object_new_int(num(turn, "id")));
     json_object_object_add(obj, "selected", json_object_new_int(a->selected));
     g_string_append(a->outbox, json_object_to_json_string_ext(obj, JSON_C_TO_STRING_PLAIN));
     g_string_append_c(a->outbox, '\n');
@@ -65,14 +66,25 @@ static void editor_free(gpointer pointer) {
     g_free(editor);
 }
 
-static bool running(App *a, const char *key) {
-    if (!num(current(a), "active")) return false;
-    Json *turn = latest(a);
-    if (!eq(str(turn, "status"), "working") && eq(key, str(turn, "lead"))) return true;
-    for (guint i=0; i<a->jobs->len; ++i) {
-        Json *job = g_ptr_array_index(a->jobs, i);
+static bool workers_running(Json *jobs, const char *key) {
+    for (int i=0; i<count(jobs); ++i) {
+        Json *job = at(jobs,i);
         if (eq(key, str(job,"provider")) && !num(job,"ended") && num(job,"started")
             && !eq(str(job,"status"),"working")) return true;
+        if (workers_running(get(job,"children"),key)) return true;
+    }
+    return false;
+}
+
+static bool running(App *a, const char *key) {
+    if (!num(current(a), "active")) return false;
+    Json *items=turns(a);
+    for (int i=count(items)-1; i>=0; --i) {
+        Json *turn=at(items,i);
+        if (num(turn,"ended")) continue;
+        const char *status=str(turn,"status");
+        if ((eq(status,"planning") || eq(status,"synthesizing") || eq(status,"reviewing")) && eq(key,str(turn,"lead"))) return true;
+        if (workers_running(get(turn,"jobs"),key)) return true;
     }
     return false;
 }
@@ -94,20 +106,18 @@ void rebuild(App *a) {
     g_ptr_array_set_size(a->jobs, 0);
     g_ptr_array_set_size(a->providers, 0);
     g_array_set_size(a->branches, 0);
-    Json *jobs = get(latest(a), "jobs");
+    Json *jobs = get(focused_turn(a), "jobs");
     for (int i=0; i<count(jobs); ++i) add_job(a, at(jobs,i), 0, true);
     Json *providers = get(a->state, "providers");
     for (int group=0; group<5; ++group) {
         for (int i=0; i<count(providers); ++i) {
             Json *p = at(providers,i);
             const char *key = str(p,"key");
-            bool busy = running(a, key);
+            if (!group) json_object_object_add(p, "busy", json_object_new_boolean(running(a,key)));
+            bool busy = num(p,"busy");
             int rank = busy ? 0 : eq(key, str(a->state,"lead")) ? 1 :
                        num(p,"slots") ? 2 : num(p,"installed") ? 3 : 4;
-            if (rank == group) {
-                json_object_object_add(p, "busy", json_object_new_boolean(busy));
-                g_ptr_array_add(a->providers, p);
-            }
+            if (rank == group) g_ptr_array_add(a->providers, p);
         }
     }
     a->swarm_row = CLAMP(a->swarm_row, 0, nrows(a)-1);
@@ -129,6 +139,65 @@ static void sync_drafts(App *a, Json *projects) {
     }
 }
 
+static void restore_terminal(App *a) {
+    if (a->diff_file) {
+        unlink(a->diff_file);
+        g_clear_pointer(&a->diff_file,g_free);
+    }
+    signal(SIGINT,handle_stop);
+    reset_prog_mode();
+    fputs("\033[?2004h",stdout);
+    fflush(stdout);
+    clearok(stdscr,TRUE);
+}
+
+/* The editor owns the tty while the main loop keeps draining bridge events. */
+static bool open_diff(App *a, const char *text) {
+    g_autofree char *nvim = g_find_program_in_path("nvim");
+    if (!nvim || a->viewer || !g_queue_is_empty(a->permissions)) return false;
+    int fd = g_file_open_tmp("wranglr-diff-XXXXXX", &a->diff_file, NULL);
+    if (fd < 0) return false;
+    size_t left = strlen(text);
+    while (left) {
+        ssize_t n=write(fd,text,left);
+        if (n<0 && errno==EINTR) continue;
+        if (n<=0) break;
+        left-=n;
+        text+=n;
+    }
+    if (close(fd) || left) {
+        unlink(a->diff_file);
+        g_clear_pointer(&a->diff_file,g_free);
+        return false;
+    }
+    char *args[]={nvim,"-u","NONE","-i","NONE","--noplugin","-n","-R","-M",
+                  "--cmd","set nomodeline","-c","setlocal filetype=diff","--",a->diff_file,NULL};
+    def_prog_mode();
+    fputs("\033[?2004l",stdout);
+    endwin();
+    if (!g_spawn_async(NULL,args,NULL,G_SPAWN_DO_NOT_REAP_CHILD | G_SPAWN_CHILD_INHERITS_STDIN,
+                       NULL,NULL,&a->viewer,NULL)) {
+        restore_terminal(a);
+        return false;
+    }
+    signal(SIGINT,SIG_IGN);
+    return true;
+}
+
+static bool viewer_active(App *a, bool closing) {
+    if (!a->viewer) return false;
+    if (closing) kill(a->viewer,SIGKILL);
+    int status=0;
+    pid_t pid;
+    do { pid=waitpid(a->viewer,&status,closing ? 0 : WNOHANG); } while (pid<0 && errno==EINTR);
+    if (!pid) return true;
+    g_spawn_close_pid(a->viewer);
+    a->viewer=0;
+    restore_terminal(a);
+    if (pid<0 || !WIFEXITED(status) || WEXITSTATUS(status)) notice(a,"Neovim failed · try /diff");
+    return false;
+}
+
 static void receive(App *a, Json *obj) {
     const char *event = str(obj, "event");
     if (eq(event, "state")) {
@@ -137,7 +206,8 @@ static void receive(App *a, Json *obj) {
         sync_drafts(a, projects);
         Json *old = provider(a, a->swarm_row-1-(int)a->branches->len);
         bool switched = !eq(str(current(a),"path"), str(at(projects,selected),"path"));
-        bool changed = switched || count(turns(a)) != count(get(obj,"turns"));
+        bool changed = switched || count(turns(a)) != count(get(obj,"turns")) ||
+                       num(obj,"focus") != num(a->state,"focus");
         a->selected = selected;
         if (changed) {
             a->chat_scroll = a->tree_scroll = a->swarm_row = 0;
@@ -146,6 +216,7 @@ static void receive(App *a, Json *obj) {
         Json *prev = a->state;
         a->state = json_object_get(obj);
         if (switched) {
+            g_clear_pointer(&a->panel,json_object_put);
             a->project_row = initial_row(a);
             a->project_todo_row = 0;
             a->ctrl_t_chord = false;
@@ -182,6 +253,16 @@ static void receive(App *a, Json *obj) {
         int idx = num(obj, "selected");
         if (idx >= 0 && idx < (int)a->drafts->len)
             field_set(g_ptr_array_index(a->drafts, idx), "");
+    } else if (eq(event,"panel") || eq(event,"nvim")) {
+        if (eq(event,"nvim")) {
+            if (open_diff(a,str(obj,"text"))) return;
+            notice(a,"Neovim unavailable · showing diff here");
+        }
+        json_object_put(a->panel);
+        a->panel=json_object_get(obj);
+        a->dialog=PANEL;
+        a->detail_scroll=0;
+        a->ctrl_t_chord=false;
     } else if (eq(event, "skill")) {
         g_free(a->skill);
         a->skill = g_strdup(str(obj, "text"));
@@ -265,6 +346,10 @@ int main(int argc, char **argv) {
         flush_commands(&a);
         dirty |= pump(&a,from[0],buf);
         if (a.quit) { failed=true; break; }
+        if (a.viewer) {
+            if (viewer_active(&a,false)) { g_usleep(50000); continue; }
+            dirty=true;
+        }
         if (dirty || tick != time(NULL)) { draw(&a); tick=time(NULL); dirty=false; }
         timeout(50);
         wint_t key;
@@ -272,12 +357,14 @@ int main(int argc, char **argv) {
         while (!a.quit && (code=get_wch(&key)) != ERR) {
             dirty |= pump(&a,from[0],buf);
             if (a.quit) { failed=true; break; }
+            if (a.viewer) break;
             input(&a,key,code==KEY_CODE_YES);
             dirty=true;
             timeout(0);
         }
     }
     // Keep an edit followed immediately by Ctrl+Q in the same input burst.
+    viewer_active(&a,true);
     if (!failed && !interrupted) flush_commands(&a);
     close(to[1]);
     fputs("\033[?2004l",stdout); endwin();
@@ -294,6 +381,7 @@ int main(int argc, char **argv) {
     if (failed) fputs("Wranglr engine exited. Check Python 3.11+ and your project path.\n",stderr);
     json_object_put(a.state);
     json_object_put(a.matches);
+    json_object_put(a.panel);
     g_queue_free_full(a.permissions,drop_json);
     g_ptr_array_unref(a.drafts); g_ptr_array_unref(a.providers); g_ptr_array_unref(a.jobs);
     g_array_free(a.branches, TRUE); g_array_free(a.hits, TRUE); g_hash_table_unref(a.folds);

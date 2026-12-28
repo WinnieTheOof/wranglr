@@ -10,6 +10,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from wranglr.__main__ import main
+from wranglr.control import Controller
 from wranglr.demo import simulate
 from wranglr.engine import Engine, MAX_BATCH, SKILL
 from wranglr.projects import discover_projects, resolve_directory, search_projects, shorten_path
@@ -31,6 +32,13 @@ class Session:
                              simulate if self.demo else run_cli, self.handoff, self.dirty.set,
                              project_changed=self.project_changed, permit=self.permit_tool)
         self.engine.usage.update(usage or {})
+        self.controller = Controller(
+            self.engine, store, demo=self.demo,
+            refresh=lambda _: self.dirty.set(),
+            notify=lambda text: emit(event="notice", text=str(text)),
+            panel=lambda title, text: emit(event="panel", title=title, text=text),
+            nvim=lambda text: emit(event="nvim", title="Project diff", text=text),
+        )
         self.projects = store.projects()
         self.pending = {}
         self.tasks = {}
@@ -109,6 +117,7 @@ class Session:
                          active=x.active, unread=x.path in self.unread)
                     for x in self.projects]
         emit(event="state", demo=self.demo, projects=projects, selected=self.projects.index(p),
+             focus=p.focus or 0,
              todos=[asdict(t) for t in p.todos],
              global_todos=[asdict(t) for t in self.store.global_todos()],
              queue=list(p.queue), isolate=p.isolate, sessions=p.session_mode,
@@ -128,31 +137,13 @@ class Session:
 
     def changed(self, project, turn):
         self.store.save(project, turn)
-        if project is not self.current and turn.ended:
+        if project is not self.current and (turn.ended or turn.question):
             self.unread.add(project.path)
         self.dirty.set()
 
     def project_changed(self, project):
         self.store.visit(project)
         self.dirty.set()
-
-    def _can_start(self, project):
-        if project.lead not in self.engine.available:
-            return "Choose an installed lead with Ctrl+P."
-        if not self.demo and not project.path.is_dir():
-            return "Project directory missing."
-        return None
-
-    def _start_turn(self, project, text):
-        error = self._can_start(project)
-        if error:
-            raise ValueError(error)
-        turn = Turn(text.strip(), project.lead)
-        self.store.save(project, turn)
-        project.turns.append(turn)
-        key = ("turn", project.path)
-        self.tasks[key] = asyncio.create_task(self.work(key, project, turn))
-        return turn
 
     async def confirm(self, project, prompt):
         self.counter += 1
@@ -184,26 +175,14 @@ class Session:
             parts.append(request.detail)
         return await self.confirm(project, "\n\n".join(parts))
 
-    async def work(self, key, project, turn, job=None, question=None):
+    async def work(self, key, project, turn, job, question):
         try:
-            if job:
-                await self.engine.ask(project, turn, job, question)
-            else:
-                await self.engine.execute(project, turn)
+            await self.engine.ask(project, turn, job, question)
         except Exception as exc:
-            if job:
-                emit(event="notice", text=str(exc))
-            else:
-                turn.stop(f"Run failed: {exc}", "failed")
-                self.changed(project, turn)
+            emit(event="notice", text=str(exc))
         finally:
             if self.tasks.get(key) is asyncio.current_task():
                 self.tasks.pop(key, None)
-            if (not job and not self.closing and turn.ended and turn.status != "stopped"
-                    and project.queue and project in self.projects and not self._can_start(project)):
-                next_msg = project.dequeue()
-                if next_msg is not None:
-                    self._start_turn(project, next_msg)
             self.dirty.set()
 
     async def usage(self):
@@ -263,7 +242,7 @@ class Session:
             if not 0 <= index < len(self.projects):
                 raise ValueError("Select a project first.")
             target = self.projects[index]
-            if target.active or ("ask", target.path) in self.tasks:
+            if target.active or self.controller.busy(target) or ("ask", target.path) in self.tasks:
                 raise ValueError("Wait for this project to finish before removing it.")
             self.engine.sessions.reset(target.path)
             self.store.remove_project(target.path)
@@ -280,41 +259,36 @@ class Session:
         elif op == "queue":
             if action == "add":
                 p.enqueue(arg)
+                self.store.visit(p)
             elif action == "delete":
                 p.remove_queued(data["id"])
+                self.store.visit(p)
             elif action == "clear":
                 p.clear_queue()
+                self.store.visit(p)
             elif action == "run":
                 if p.active:
                     raise ValueError("A turn is already running.")
-                if not p.queue:
-                    raise ValueError("Queue is empty.")
-                error = self._can_start(p)
-                if error:
-                    raise ValueError(error)
-                next_msg = p.dequeue()
-                if next_msg is not None:
-                    self._start_turn(p, next_msg)
+                self.controller.run_queued(p)
             else:
                 raise ValueError("Unknown queue action.")
         elif op == "send":
             if not arg.strip():
                 raise ValueError("Enter a message.")
-            if p.active:
-                p.enqueue(arg)
-                emit(event="sent", selected=self.projects.index(p))
-                emit(event="notice", text=f"Queued ({len(p.queue)}) · ^T q to manage")
-            else:
-                self._start_turn(p, arg)
-                emit(event="sent", selected=self.projects.index(p))
+            self.controller.submit(p, arg)
+            emit(event="sent", selected=self.projects.index(p))
         elif op == "ask":
             turn = next(t for t in p.turns if t.id == data["turn"])
             job = turn.assignments[data["id"]]
             key = ("ask", p.path)
             if key not in self.tasks and arg.strip() and job.role == "lead":
                 self.tasks[key] = asyncio.create_task(self.work(key, p, turn, job, arg))
-        elif op in ("cancel", "cancel_ask"):
-            task = self.tasks.get(("turn" if op == "cancel" else "ask", p.path))
+        elif op == "cancel":
+            turn_id = data.get("turn")
+            turn = next((t for t in p.active_turns if t.id == turn_id), None)
+            self.controller.stop(p, turn)
+        elif op == "cancel_ask":
+            task = self.tasks.get(("ask", p.path))
             if task and not task.cancelling():
                 task.cancel()
         elif op == "xp":
@@ -325,7 +299,7 @@ class Session:
                 self.engine.usage["codex"] = Usage(Window({18: 4, 4: 0}.get(left, 18)), Window(62))
             self.refresh.set()
         elif op in ("slot", "lead", "policy", "isolate", "sessions"):
-            if p.active:
+            if p.active or self.controller.busy(p):
                 raise ValueError("Wait for this turn to finish before changing providers.")
             if op in ("isolate", "sessions"):
                 if self.demo:
@@ -386,7 +360,7 @@ class Session:
             for task in tasks:
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
-            await self.engine.sessions.close()
+            await self.controller.close()
 
 
 def serve(store, providers, path, usage):

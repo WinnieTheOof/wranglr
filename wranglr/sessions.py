@@ -23,6 +23,8 @@ class Entry:
 
 
 def _scope(path: Path, branch: Job | None) -> tuple[Path, int | str]:
+    if branch and branch.specialist:
+        return path, f"specialist/{branch.provider}/{branch.specialist}"
     if branch and branch.worker_name:
         return path, f"{branch.provider}/{branch.worker_name}"
     # Entry keeps the domain job alive so id() cannot be recycled.

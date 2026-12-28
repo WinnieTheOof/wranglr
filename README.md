@@ -212,11 +212,23 @@ depend on the model, matching context and cache lifetime.
 | F4 | Configure sessions and handoffs, isolate workers or toggle XP (10 XP per delegated turn, 50 XP per level). |
 | F5 | Refresh usage (in `--demo`, cycle simulated low/exhausted quota). |
 | Ctrl+P / Ctrl+R | Choose orchestrator / adjust provider slots. |
-| Ctrl+G | Inspect the latest swarm. |
+| Ctrl+G | Inspect the focused swarm. |
 | PgUp / PgDn | Scroll conversation history or activity. |
 | Ctrl+Y / Esc | Allow or decline a permission/handoff request. |
-| Ctrl+X / Ctrl+Q | Stop this project run / stop all and quit. |
+| Ctrl+X / Ctrl+Q | Stop the focused project run / stop all and quit. |
 | F1 | Show keyboard help. |
+
+## Live steering, memory, specialists and autonomy
+
+Type `/help` in chat on either macOS or Linux for the full command list (use `//` to send a literal leading slash).
+
+- **Concurrent runs and live steering**: Start independent work alongside an active run with `/also task` (up to four active runs per project), switch the focused swarm with `/focus #id`, and check active runs or stall idle times with `/runs`. Send `/steer [#id] note` to redirect at the next lead checkpoint, or `/steer! [#id] note` to cancel active calls and replan immediately from saved progress.
+- **Clarification questions**: The orchestrator can emit `{"question":"..."}` when it needs user input while other runs keep working. Plain chat answers the focused question, or target a specific run with `/answer #id text`.
+- **Project memory, devlog and restart**: Pin architectural facts or decisions with `/remember note`, view them with `/memory`, remove pins with `/forget N`, and read the bounded project timeline with `/devlog`. Use `/restart` when idle to reset orchestrator chat context while retaining pinned memory, recent milestones, team hires and devlog.
+- **Persistent specialists**: Hire project domain orchestrators with `/hire name provider role` (or let the lead hire them via top-level `"hire"` entries), list them with `/team`, and remove them with `/fire name`. Specialists retain their own reusable sessions across turns when session reuse is enabled.
+- **Agent economics and cost-aware routing**: Wranglr records per-call duration, failures, tokens and reported or estimated USD costs per provider (view with `/stats`). Optional `input_price` and `output_price` fields (USD per million tokens) in `providers.toml` estimate costs when a CLI does not report one. Delegating with `"provider":"auto"` or performing automatic quota handoffs chooses the most economical healthy provider.
+- **Peer review, recovery and diff viewer**: Enable independent cross-provider review with `/review on|off` or run one turn with `/review task`. Reloading after a crash marks unfinished turns as interrupted without auto-replaying; resume from saved progress with `/recover [#id]`. Inspect staged, unstaged and untracked project changes (or a retained worker worktree with `#id N`) using `/diff` or a read-only `/nvim` popup.
+- **Background autonomy**: Approve the first N open project to-dos (up to 6) with `/auto N` to work through them sequentially, or `/auto off` to stop after the current item. Autonomy pauses automatically if an item fails, isn't marked done, or leaves a worktree for review.
 
 ## Remaining usage and handoffs
 
@@ -341,6 +353,8 @@ usage_command = ["my-quota-helper", "--json"]
 protocol = "jsonl"
 command = ["my-agent", "--json"]
 resume_args = ["--json", "--resume", "{session}"]
+input_price = 3.0
+output_price = 15.0
 ```
 
 The JSON Lines adapter accepts a final event like

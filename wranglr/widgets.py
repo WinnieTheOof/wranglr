@@ -32,7 +32,8 @@ DIM = "#707d93"
 RED = "#ff8796"
 COLORS = {"codex": MINT, "claude": PEACH, "agy": LILAC}
 STATES = {"done": ("✓", MINT), "failed": ("×", RED), "stopped": ("■", MUTED),
-          "queued": ("○", DIM), "partial": ("!", PEACH), "approval": ("?", PEACH)}
+          "queued": ("○", DIM), "partial": ("!", PEACH), "approval": ("?", PEACH),
+          "question": ("?", PEACH)}
 
 
 def shorten(path: Path) -> str:
@@ -196,7 +197,7 @@ class QueueDialog(Dialog):
         clear_link.display = True
         run_link.display = not self.project.active
         note.update(
-            "Auto-runs when the current turn finishes."
+            "Runs automatically when the project is idle."
             if self.project.active
             else "Idle · Enter sends the next queued message."
         )
@@ -215,6 +216,7 @@ class QueueDialog(Dialog):
         if index is None or not 0 <= index < len(self.project.queue):
             index = 0
         self.project.remove_queued(index)
+        self.app.store.visit(self.project)
         self.app.update_queue_bar(refresh_dialog=False)
         self.refresh_queue(min(index, max(0, len(self.project.queue) - 1)))
 
@@ -222,6 +224,7 @@ class QueueDialog(Dialog):
         if not self.project.queue:
             return
         self.project.clear_queue()
+        self.app.store.visit(self.project)
         self.app.update_queue_bar(refresh_dialog=False)
         self.refresh_queue(0)
 
@@ -231,18 +234,8 @@ class QueueDialog(Dialog):
         if self.project.active:
             self.notify("Waiting for the current turn to finish.")
             return
-        error = self.app.can_start_turn(self.project)
-        if error == "unavailable":
+        if self.app.start_next(self.project):
             self.dismiss(None)
-            self.app.action_provider()
-            return
-        if error:
-            self.notify(error, severity="error")
-            return
-        next_request = self.project.dequeue()
-        self.dismiss(None)
-        if next_request is not None:
-            self.app.start_turn(self.project, next_request)
 
     @on(OptionList.OptionSelected)
     def selected_option(self, event: OptionList.OptionSelected) -> None:
@@ -287,7 +280,9 @@ class ProjectSwitcher(Dialog):
         if project is None:
             return Option(Text("+ Open project", PEACH))
         glyph, color = ("◆ ", PEACH) if project is self.current else ("◇ ", DIM)
-        if project.active:
+        if any(t.question for t in project.active_turns):
+            glyph, color = "? ", PEACH
+        elif project.active:
             glyph, color = "● ", MINT
         return Option(Text.assemble(
             (glyph, color),
@@ -651,6 +646,45 @@ class ToolPermission(Dialog):
         self.dismiss(True)
 
 
+def run_notes(turn: Turn, *, compact: bool) -> Text:
+    """Keep live updates visible without repeating the full branch history in chat."""
+    notes = Text()
+    steering = turn.steering
+    clarifications = turn.clarifications
+    if compact:
+        steering = steering[-2:]
+        clarifications = clarifications[-2:]
+
+    def line(label, value, color):
+        if notes:
+            notes.append("\n")
+        if compact:
+            value = " ".join(value.split())
+            if len(value) > 160:
+                value = value[:159] + "…"
+        notes.append(label + "  ", color).append(value, MUTED)
+
+    for instruction in steering:
+        line("↳ Steer", instruction, ICE)
+    for message in clarifications:
+        line("?", message["question"], PEACH)
+        line("You", message["answer"], ICE)
+    if turn.question and not turn.ended:
+        if notes:
+            notes.append("\n")
+        notes.append("?  ", PEACH).append(turn.question, PAPER)
+        notes.append(f"\n   /answer #{turn.id} ", "bold " + PEACH).append("your reply", DIM)
+    if turn.review_report:
+        line("Review", turn.review_report, MINT)
+    return notes
+
+
+class RunProgress(Link):
+    def __init__(self, turn: Turn, line: Text):
+        self.turn = turn
+        super().__init__(line, lambda: self.app.inspect_turn(turn), classes="progress")
+
+
 class Transcript(VerticalScroll, can_focus=False):
     def compose(self) -> ComposeResult:
         project = self.app.current
@@ -661,7 +695,8 @@ class Transcript(VerticalScroll, can_focus=False):
         for turn in project.turns:
             when = time.strftime("%H:%M", time.localtime(turn.started))
             with VerticalGroup(classes="message"):
-                yield Static(Text.assemble(("You", "bold " + ICE), ("   " + when, DIM)))
+                number = f"  #{turn.id}" if turn.id is not None else ""
+                yield Static(Text.assemble(("You", "bold " + ICE), (number, MUTED), ("   " + when, DIM)))
                 yield Static(Text(turn.request), classes="prose")
             with VerticalGroup(classes="message answer"):
                 label = self.app.label(turn.lead)
@@ -669,18 +704,20 @@ class Transcript(VerticalScroll, can_focus=False):
                 yield Static(Text.assemble(("◆ ", PEACH), (label, "bold " + PAPER),
                                            ("   Orchestrator", DIM), (route, MUTED)))
                 if turn.ended:
+                    if notes := run_notes(turn, compact=True):
+                        yield Static(notes, classes="prose")
                     color = RED if turn.status == "failed" else PAPER
                     yield Static(Text(turn.reply, color), classes="prose")
-                    if turn.jobs:
+                    if turn.jobs or turn.steering or turn.clarifications or turn.review_report:
                         count = len(turn.assignments)
                         failed = sum(j.status == "failed" for j in turn.assignments)
-                        info = f"  {count} task{'s' if count != 1 else ''}"
+                        info = f"  {count} task{'s' if count != 1 else ''}" if count else "   Activity"
                         if failed:
                             info += f"  ·  {failed} failed"
                         line = status_line(turn).append(info + "  ›", RED if failed else MUTED)
                         yield Link(line, partial(self.app.inspect_turn, turn), classes="receipt")
                 else:
-                    yield Link(self.progress(turn), self.app.action_swarm, id="progress")
+                    yield RunProgress(turn, self.progress(turn))
 
     def progress(self, turn: Turn) -> Text:
         text = status_line(turn)
@@ -694,6 +731,8 @@ class Transcript(VerticalScroll, can_focus=False):
             latest = turn.activity[-1] if turn.activity else ""
         if latest:
             text.append("   " + latest[10:], ICE)
+        if notes := run_notes(turn, compact=True):
+            text.append("\n").append_text(notes)
         return text
 
     def welcome(self):
@@ -706,7 +745,7 @@ class Transcript(VerticalScroll, can_focus=False):
                 "   [#ec886b]◢◤[/] [#ffab80]◥██████◤[/][#ffce99]▀[/]   \n"
                 "       [#d67c6d]◥██◤[/]        "), id="bird")
             yield Static("What should we tackle?", id="greeting")
-            yield Static("Describe the goal or @mention a worker.", id="subtitle")
+            yield Static("Describe the goal or @mention a worker. Type /help for commands.", id="subtitle")
             available = list(self.app.engine.available)
             if not available:
                 yield Static("No CLI found. Press Ctrl+P to check providers.", classes="example")
@@ -835,7 +874,7 @@ class Activity(Details):
         key = job.provider if job else turn.lead
         model = self.app.model_for(key, node.model)
         tag = f"@{key} · {model}" if model else f"@{key}"
-        name = f"{job.title}  ·  {tag}" if job else f"Swarm  ·  {tag}"
+        name = f"{job.title}  ·  {tag}" if job else f"Swarm #{turn.id}  ·  {tag}"
         self.query_one(".heading").update(Text(name, "bold " + PEACH))
         body = status_line(node)
         trees = [j for j in ([job, *job.children] if job else turn.assignments) if j.worktree]
@@ -845,6 +884,8 @@ class Activity(Details):
                 body.append("\n" + worker.title + "  ", MUTED).append(worker.worktree, ICE)
             body.append("\n")
         body.append("\n" + (job.task if job else turn.request), MUTED)
+        if not job and (notes := run_notes(turn, compact=False)):
+            body.append("\n\n").append_text(notes)
         if node.activity:
             body.append("\n\n" + "\n".join(node.activity), ICE)
         for sub in job.children if job else turn.jobs:
@@ -855,7 +896,7 @@ class Activity(Details):
         if result:
             body.append("\n\n" + result, PAPER)
         if job and job.role == "lead":
-            body.append("\n\nDirect questions · Each uses a fresh call with this branch's context.", DIM)
+            body.append("\n\nDirect questions stay in this branch.", DIM)
             for msg in job.messages:
                 body.append("\n\nYou   ", ICE).append(msg["question"])
                 body.append("\nLead  ", PEACH).append(msg["answer"])

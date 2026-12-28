@@ -22,7 +22,7 @@ typedef enum { PROJECTS, CHAT, PROJECT_TODOS, SWARM } Column;
 typedef enum { NONE, OPEN, SWITCH, LEAD, SETTINGS, POLICY, DETAILS, HELP, SKILL,
                ADD_GLOBAL_TODO, EDIT_GLOBAL_TODO, DELETE_GLOBAL_TODO,
                ADD_PROJECT_TODO, EDIT_PROJECT_TODO, DELETE_PROJECT_TODO,
-               REMOVE_PROJECT, QUEUE } Dialog;
+               REMOVE_PROJECT, QUEUE, PANEL } Dialog;
 enum { TEXT=1, DIM, GOLD, GREEN, BLUE, RED, LILAC, COAL, BAR, SEND };
 enum { PASTE_START=KEY_MAX+5, PASTE_END, HIT_PROJECT, HIT_JOB, HIT_FOLD, HIT_SLOT, HIT_ROW, HIT_CHAT, HIT_TURN,
        HIT_GLOBAL_TODO, HIT_GLOBAL_EDIT, HIT_ADD_GLOBAL_TODO,
@@ -31,14 +31,15 @@ typedef struct { GString *text; size_t pos; } Editor;
 typedef struct { Json *job; int depth, index; bool expanded; } Branch;
 typedef struct { int y, x, height, width, key, index; } Hit;
 typedef struct {
-    Json *state, *matches;
+    Json *state, *matches, *panel;
     GQueue *permissions;
     GString *outbox;
     GPtrArray *drafts, *providers, *jobs;
     GArray *branches, *hits, *switch_rows;
     GHashTable *folds;
     Editor field;
-    char *skill, *notice, *picker_error;
+    char *skill, *notice, *picker_error, *diff_file;
+    GPid viewer;
     gint64 until;
     int fd, selected, project_row, project_todo_row, swarm_row, chat_scroll, tree_scroll;
     int choice, turn, node, detail_scroll, permission_scroll, search_seq, composer_width;
@@ -59,7 +60,14 @@ static inline int initial_row(App *a) {
     return n+a->selected;
 }
 static inline Json *turns(App *a) { return get(a->state, "turns"); }
-static inline Json *latest(App *a) { return at(turns(a), count(turns(a))-1); }
+static inline int focused_index(App *a) {
+    Json *items=turns(a);
+    int id=num(a->state, "focus");
+    if (id) for (int i=count(items)-1; i>=0; --i)
+        if (num(at(items,i),"id")==id) return i;
+    return count(items)-1;
+}
+static inline Json *focused_turn(App *a) { return at(turns(a), focused_index(a)); }
 static inline Json *provider(App *a, int i) {
     return i < 0 || i >= (int)a->providers->len ? NULL : g_ptr_array_index(a->providers, i);
 }
@@ -67,7 +75,8 @@ static inline int nrows(App *a) { return 1 + a->branches->len + a->providers->le
 static inline Branch branch(App *a, int idx) { return g_array_index(a->branches, Branch, idx); }
 static inline Editor *draft(App *a) { return g_ptr_array_index(a->drafts, a->selected); }
 static inline const char *lead(App *a) {
-    return num(current(a), "active") ? str(latest(a), "lead") : str(a->state, "lead");
+    Json *turn=focused_turn(a);
+    return turn && !num(turn,"ended") ? str(turn,"lead") : str(a->state, "lead");
 }
 
 static inline bool showing(App *a, Column panel) {

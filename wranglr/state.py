@@ -7,6 +7,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 SESSION_MODES = ("auto", "off", "disk")
+PROJECT_SETTINGS = ("handoff", "roster", "isolate", "queue", "memory", "team", "review", "history_start")
 
 
 @dataclass
@@ -27,6 +28,8 @@ class Job:
     worktree: str = ""
     model: str = ""
     worker_name: str = ""
+    specialist: str = ""
+    calls: list[dict] = field(default_factory=list)
 
     @classmethod
     def load(cls, data: dict) -> "Job":
@@ -49,26 +52,44 @@ class Turn:
     handoff_from: str = ""
     activity: list[str] = field(default_factory=list)
     model: str = ""
+    calls: list[dict] = field(default_factory=list)
+    question: str = ""
+    steering: list[str] = field(default_factory=list)
+    clarifications: list[dict[str, str]] = field(default_factory=list)
+    parallel: bool = False
+    recovery: dict = field(default_factory=dict)
+    review: bool = False
+    auto_item: str = ""
+    review_report: str = ""
+    last_event: float = 0
+    interrupted: bool = False
+
+    def __post_init__(self):
+        self.last_event = self.last_event or self.ended or self.started
 
     @property
     def assignments(self) -> list[Job]:
         return [item for job in self.jobs for item in (job, *job.children)]
 
-    def stop(self, message: str, status: str = "stopped") -> None:
-        self.status, self.reply, self.ended = status, message, time.time()
+    def stop(self, message: str, status: str = "stopped", *, at: float | None = None) -> None:
+        self.status, self.reply, self.ended = status, message, at or time.time()
         for job in self.assignments:
-            if not job.ended:
+            if not job.ended and job.status not in ("done", "partial", "failed"):
                 job.status, job.ended = "stopped", self.ended
 
     @classmethod
     def load(cls, data: str, row_id: int) -> "Turn":
         values = json.loads(data)
-        values["jobs"] = [Job.load(j) for j in values["jobs"]]
+        values["jobs"] = [Job.load(j) for j in values.get("jobs", [])]
         values["id"] = row_id
         values["model"] = values.get("model") or ""
         turn = cls(**values)
         if not turn.ended:
-            turn.stop("Interrupted before a final reply. Check the project for partial changes.")
+            # Keep the last checkpoint stable across restarts. A loaded snapshot
+            # must never launch a provider or replay parts that already finished.
+            turn.interrupted = True
+            notice = "Interrupted before a final reply. Check the project for partial changes."
+            turn.stop((turn.reply + "\n" + notice).strip(), at=turn.last_event)
         return turn
 
 
@@ -113,6 +134,11 @@ class Project:
     isolate: bool = False
     queue: list[str] = field(default_factory=list)
     session_mode: str = "auto"
+    focus: int | None = None
+    memory: list[str] = field(default_factory=list)
+    team: dict[str, dict[str, str]] = field(default_factory=dict)
+    review: bool = False
+    history_start: int = 0
 
     def cycle_sessions(self) -> None:
         self.session_mode = SESSION_MODES[(SESSION_MODES.index(self.session_mode) + 1) % len(SESSION_MODES)]
@@ -149,7 +175,20 @@ class Project:
 
     @property
     def active(self) -> bool:
-        return bool(self.turns and not self.turns[-1].ended)
+        return any(not t.ended for t in reversed(self.turns))
+
+    @property
+    def active_turns(self) -> list[Turn]:
+        return [t for t in self.turns if not t.ended]
+
+    @property
+    def current_turn(self) -> Turn | None:
+        candidates = self.active_turns or self.turns
+        if self.focus is not None:
+            for turn in reversed(candidates):
+                if turn.id == self.focus:
+                    return turn
+        return candidates[-1] if candidates else None
 
 
 class Store:
@@ -197,8 +236,8 @@ class Store:
 
     def visit(self, project: Project) -> None:
         with self.db:
-            preferences = {"handoff": project.handoff, "roster": project.roster, "sessions": project.session_mode,
-                           "isolate": project.isolate, "todos": [asdict(t) for t in project.todos]}
+            preferences = {key: getattr(project, key) for key in PROJECT_SETTINGS}
+            preferences.update(sessions=project.session_mode, todos=[asdict(t) for t in project.todos])
             self.db.executemany("INSERT OR REPLACE INTO settings VALUES (?,?)",
                                 [(f"{key}:{project.path}", json.dumps(value))
                                  for key, value in preferences.items()])
@@ -212,18 +251,23 @@ class Store:
             row = self.db.execute("DELETE FROM projects WHERE path=?", (str(path),))
             self.db.execute("DELETE FROM turns WHERE project=?", (str(path),))
             self.db.executemany("DELETE FROM settings WHERE key=?",
-                                [(f"{key}:{path}",) for key in ("handoff", "roster", "isolate", "todos", "sessions")])
+                                [(f"{key}:{path}",) for key in (*PROJECT_SETTINGS, "todos", "sessions")])
             return row.rowcount > 0
 
     def save(self, project: Project, turn: Turn) -> None:
+        data = json.dumps(asdict(turn), ensure_ascii=False)
+        path = str(project.path)
         with self.db:
-            data = json.dumps(asdict(turn), ensure_ascii=False)
             if turn.id is None:
-                row = self.db.execute("INSERT INTO turns(project,data) VALUES (?,?)",
-                                      (str(project.path), data))
-                turn.id = row.lastrowid
+                # Dequeue and record its launch together. Subsequent progress
+                # callbacks must not overwrite a newer queue snapshot.
+                self.db.execute("INSERT OR REPLACE INTO settings VALUES (?,?)",
+                                ("queue:" + path, json.dumps(project.queue)))
+                row = self.db.execute("INSERT INTO turns(project,data) VALUES (?,?)", (path, data))
             else:
-                self.db.execute("UPDATE turns SET data=? WHERE id=?", (data, turn.id))
+                self.db.execute("UPDATE turns SET data=? WHERE project=? AND id=?", (data, path, turn.id))
+                return
+        turn.id = row.lastrowid
 
     def projects(self) -> list[Project]:
         projects = []
@@ -234,7 +278,12 @@ class Store:
                                     handoff=self.setting("handoff:" + path, "ask"),
                                     todos=[Todo(**t) for t in self.setting("todos:" + path, [])],
                                     isolate=self.setting("isolate:" + path, False),
-                                    session_mode=self.setting("sessions:" + path, "auto")))
+                                    session_mode=self.setting("sessions:" + path, "auto"),
+                                    queue=self.setting("queue:" + path, []),
+                                    memory=self.setting("memory:" + path, []),
+                                    team=self.setting("team:" + path, {}),
+                                    review=self.setting("review:" + path, False),
+                                    history_start=self.setting("history_start:" + path, 0)))
         return projects
 
     def close(self) -> None:

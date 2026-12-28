@@ -1,0 +1,363 @@
+"""One set of chat commands and run lifecycle rules for both terminal clients."""
+
+import asyncio
+import re
+import time
+from pathlib import Path
+
+from . import diffview, economics, journal, specialists
+from .state import Project, Turn
+
+MAX_ACTIVE = 4
+MAX_AUTO = 6
+HELP = """Enter sends a prompt. During work it queues the next message.
+When the lead asks a question, plain chat answers it.
+
+RUNS
+/also task           Start independent work now, in the same project
+/queue task          Enqueue even when a question is pending
+/runs                Show active runs, questions and recovery points
+/focus #id           Select an active swarm
+/steer [#id] note    Redirect at the next lead checkpoint
+/steer! [#id] note   Stop current calls and replan from saved progress
+/answer [#id] text   Answer a clarification
+/stop [#id]          Cancel and pause queue draining
+/recover [#id]       Continue a stopped, partial or failed run
+/restart             Reset lead context, keeping memory and history
+
+PROJECT
+/memory              Show project memory
+/remember note       Pin a fact or decision
+/forget N            Remove a numbered pin
+/devlog              Inspect the project timeline
+/team                List persistent specialists
+/hire name provider role
+/fire name           Remove a specialist
+/stats               Inspect measured usage, time and costs
+/review task         Run with an independent review
+/review on|off       Set the default for this project
+/auto N              Work through the first N open project to-dos (max 6)
+/auto off            Stop after the current item
+/diff or /nvim       View project changes, or add #id N for a worker tree
+
+Use // to send a literal leading slash. IDs are optional unless noted.
+A stopped CLI may leave edits behind. Review the diff before resuming."""
+
+
+def target(project, arg, *, active=True, pending=False):
+    """Only treat an explicit #number at the start as an address."""
+    match = re.match(r"^#(\d+)(?:\s+|$)", arg)
+    turns = project.active_turns if active else project.turns
+    if match:
+        turn = next((t for t in turns if t.id == int(match[1])), None)
+        arg = arg[match.end():].strip()
+    else:
+        turn = project.current_turn
+        if pending and not (turn and turn.question):
+            turn = next((t for t in turns if t.question), None)
+    if not turn or (active and turn.ended):
+        raise ValueError("No matching active run. See /runs." if active else "Unknown run. See /runs.")
+    if pending and not turn.question:
+        raise ValueError("That run isn't waiting for an answer.")
+    return turn, arg
+
+
+def require(text, example):
+    if not text:
+        raise ValueError(f"Usage: {example}")
+    return text
+
+
+def runs(project):
+    rows = []
+    for t in [*project.active_turns, *(t for t in reversed(project.turns) if t.ended)][:30]:
+        status = "interrupted" if t.interrupted else t.status
+        rows.append(f"#{t.id}  {status}  @{t.lead}  {' '.join(t.request.split())[:100]}")
+        if t.question:
+            rows.append(f"    {t.question}")
+        if not t.ended and not t.question:
+            idle = int(time.time() - (t.last_event or t.started))
+            rows.append(f"    Last activity {idle}s ago" + (" · check for a stall" if idle >= 300 else ""))
+    return "\n".join(rows) or "No runs yet."
+
+
+class Controller:
+    def __init__(self, engine, store, *, demo=False, refresh=lambda _: None, notify=lambda _: None,
+                 panel=lambda *_: None, nvim=lambda _: None):
+        self.engine, self.store, self.demo = engine, store, demo
+        self.refresh, self.notify, self.panel, self.nvim = refresh, notify, panel, nvim
+        self.tasks = {}
+        self.auto = {}
+        self.paused = set()
+        self.redirects = {}
+        self.closing = False
+
+    def busy(self, project):
+        return project.active or any(path == project.path for path, _ in self.tasks)
+
+    def check(self, project):
+        if project.lead not in self.engine.available:
+            raise ValueError("Choose an installed lead with Ctrl+P.")
+        if not self.demo and not project.path.is_dir():
+            raise ValueError("Project directory missing. Open another with Ctrl+N.")
+
+    def start(self, project, text, *, parallel=False, previous=None, review=False, item=""):
+        self.check(project)
+        if self.closing or (project.active and not parallel):
+            raise ValueError("Use /also for independent work or /steer for the current run.")
+        if len(project.active_turns) >= MAX_ACTIVE:
+            raise ValueError("Four active runs. Use /queue or wait for a slot.")
+        if not project.active:
+            self.paused.discard(project.path)
+        turn = Turn(require(text.strip(), "Enter a task"), project.lead, parallel=parallel,
+                    review=review or project.review, auto_item=item,
+                    recovery=journal.recovery(previous) if previous else {})
+        self.store.save(project, turn)
+        project.turns.append(turn)
+        project.focus = turn.id
+        key = (project.path, turn.id)
+        task = asyncio.create_task(self._run(project, turn))
+        self.tasks[key] = task
+        # A task can be cancelled before its coroutine gets a first timeslice.
+        task.add_done_callback(lambda _: self._finished(project, turn))
+        self.refresh(project)
+        return turn
+
+    async def _run(self, project, turn):
+        try:
+            await self.engine.execute(project, turn)
+        except Exception as exc:
+            turn.stop(f"Run failed: {exc}", "failed")
+            self.engine.changed(project, turn)
+
+    def _finished(self, project, turn):
+        key = (project.path, turn.id)
+        self.tasks.pop(key, None)
+        if not turn.ended:
+            turn.stop("Stopped. Check the project for partial changes.")
+            self.engine.changed(project, turn)
+        redirect = self.redirects.pop(key, "")
+        if self.closing:
+            return
+        try:
+            if redirect:
+                self.start(project, turn.request, previous=turn, parallel=bool(project.active), review=turn.review)
+                return
+            if turn.auto_item:
+                done = any(t.text == turn.auto_item and t.done for t in project.todos)
+                if turn.status != "done" or not done or any(j.worktree for j in turn.assignments):
+                    self.auto.pop(project.path, None)
+                    self.paused.add(project.path)
+                    self.notify(f"{project.name} · Autonomy paused. Check #{turn.id}.")
+            if turn.status in ("failed", "stopped"):
+                self.paused.add(project.path)
+                self.auto.pop(project.path, None)
+            if not project.active and project.path not in self.paused:
+                if project.queue:
+                    self.run_queued(project)
+                elif project.path in self.auto:
+                    self._next_item(project)
+        except ValueError as exc:
+            self.auto.pop(project.path, None)
+            self.notify(str(exc))
+        self.refresh(project)
+
+    def run_queued(self, project):
+        if not project.queue:
+            raise ValueError("Queue is empty.")
+        text = project.dequeue()
+        try:
+            return self.start(project, text)
+        except Exception:
+            project.queue.insert(0, text)
+            raise
+
+    def _next_item(self, project):
+        items = self.auto[project.path]
+        while items:
+            text = items.pop(0)
+            matches = [t for t in project.todos if t.text == text]
+            if len(matches) != 1:
+                self.auto.pop(project.path)
+                raise ValueError("Autonomy paused. An approved item changed or is ambiguous.")
+            if not matches[0].done:
+                self.start(project, text, item=text)
+                return
+        self.auto.pop(project.path)
+        self.notify(f"{project.name} · Approved checklist finished.")
+
+    def stop(self, project, turn=None):
+        turn = turn or project.current_turn
+        if turn and (task := self.tasks.get((project.path, turn.id))):
+            self.auto.pop(project.path, None)
+            self.paused.add(project.path)
+            self.redirects.pop((project.path, turn.id), None)
+            if not task.cancelling():
+                task.cancel()
+            return True
+        return False
+
+    def _answer(self, project, arg):
+        turn, answer = target(project, arg, pending=True)
+        self.engine.answer(turn, require(answer, "/answer [#id] text"))
+
+    def submit(self, project: Project, text: str):
+        text = text.strip()
+        cmd, _, arg = text.partition(" ")
+        cmd, arg = cmd.lower(), arg.strip()
+        if not text.startswith("/") or text.startswith("//"):
+            if text.startswith("//"):
+                text = text[1:]
+            if any(t.question for t in project.active_turns):
+                turn, _ = target(project, "", pending=True)
+                self.engine.answer(turn, require(text, "Enter an answer"))
+                return
+            if not project.active:
+                self.start(project, text)
+                return
+            cmd, arg = "/queue", text
+        if cmd == "/queue":
+            project.enqueue(arg)
+            self.store.visit(project)
+            self.notify(f"Queued ({len(project.queue)}) · Ctrl+T q to manage")
+        elif cmd == "/also":
+            self.start(project, require(arg, "/also task"), parallel=project.active)
+        elif cmd == "/answer":
+            self._answer(project, arg)
+        elif cmd in ("/steer", "/steer!", "/stop", "/focus"):
+            turn, note = target(project, arg)
+            if cmd == "/focus":
+                if not arg.startswith("#") or note:
+                    raise ValueError("Usage: /focus #id")
+                project.focus = turn.id
+            elif cmd == "/stop":
+                if note or not self.stop(project, turn):
+                    raise ValueError("Usage: /stop [#id]")
+            else:
+                require(note, f"{cmd} [#id] note")
+                if cmd == "/steer" and turn.question:
+                    raise ValueError(f"Answer the pending question with /answer #{turn.id} text.")
+                task = self.tasks.get((project.path, turn.id))
+                if not task or task.cancelling():
+                    raise ValueError("That run is already stopping.")
+                turn.steering.append(note)
+                self.engine.changed(project, turn)
+                if cmd == "/steer!":
+                    self.auto.pop(project.path, None)
+                    self.redirects[project.path, turn.id] = note
+                    task.cancel()
+                    self.notify(f"#{turn.id} · Stopping calls and replanning from progress.")
+                else:
+                    self.notify(f"#{turn.id} · Guidance saved for the next checkpoint.")
+        elif cmd == "/recover":
+            if project.active:
+                raise ValueError("Wait for active work to finish before recovery.")
+            if arg:
+                previous, rest = target(project, arg, active=False)
+            else:
+                previous = next((t for t in reversed(project.turns)
+                                 if t.status in ("failed", "partial", "stopped")), None)
+                rest = ""
+            if rest or not previous or previous.status not in ("failed", "partial", "stopped"):
+                raise ValueError("Choose a stopped, partial or failed run from /runs.")
+            self.engine.sessions.reset(project.path)
+            self.start(project, previous.request, previous=previous, review=previous.review)
+        elif cmd == "/restart":
+            if self.busy(project):
+                raise ValueError("Stop active runs before restarting, or use /steer! to replan.")
+            self.engine.sessions.reset(project.path)
+            project.history_start = max((t.id or 0 for t in project.turns), default=0)
+            self.store.visit(project)
+            self.notify("Fresh orchestrator. Project memory, team and devlog retained.")
+        elif cmd == "/auto":
+            if arg == "off":
+                self.auto.pop(project.path, None)
+                self.notify("Autonomy off. Current work can finish.")
+            elif not arg:
+                selected = self.auto.get(project.path, [])
+                self.panel("Autonomy", ("Remaining approved items\n" + "\n".join(selected)
+                           if project.path in self.auto else "Off") +
+                           "\n\n/auto N approves the first N open items (1–6). /auto off stops after this item.\n\n"
+                           + "\n".join(t.text for t in project.todos if not t.done))
+            else:
+                if self.busy(project) or project.queue:
+                    raise ValueError("Finish or clear current work and queue before starting autonomy.")
+                self.check(project)
+                if not re.fullmatch(r"[1-6]", arg):
+                    raise ValueError(f"Use /auto 1 through /auto {MAX_AUTO} or /auto off.")
+                items = [t.text for t in project.todos if not t.done][:int(arg)]
+                if not items:
+                    raise ValueError("No open project to-dos.")
+                self.auto[project.path] = items
+                self._next_item(project)
+        elif cmd == "/review":
+            if arg in ("on", "off"):
+                project.review = arg == "on"
+                self.store.visit(project)
+                self.notify("Independent review " + arg)
+            elif arg:
+                self.start(project, arg, review=True)
+            else:
+                self.notify(f"Review {'on' if project.review else 'off'} · /review on|off or /review task")
+        elif cmd == "/remember":
+            require(arg, "/remember fact or decision")
+            if len(arg) > 500 or len(project.memory) >= 24:
+                raise ValueError("Use up to 24 notes of 500 characters each. See /memory.")
+            if arg not in project.memory:
+                project.memory.append(arg)
+                self.store.visit(project)
+            self.notify("Pinned to project memory.")
+        elif cmd == "/forget":
+            if not arg.isdigit() or not 1 <= int(arg) <= len(project.memory):
+                raise ValueError("Use /forget N with a pin number from /memory.")
+            project.memory.pop(int(arg) - 1)
+            self.engine.sessions.reset(project.path)
+            self.store.visit(project)
+            self.notify("Pin removed from future project context.")
+        elif cmd in ("/hire", "/fire"):
+            if self.busy(project):
+                raise ValueError("Finish active work before editing the team.")
+            if cmd == "/hire":
+                parts = arg.split(maxsplit=2)
+                if len(parts) != 3:
+                    raise ValueError("Usage: /hire name provider role")
+                specialists.hire(project, parts[0], parts[1].lstrip("@"), parts[2], self.engine.available)
+            else:
+                specialists.fire(project, arg)
+            self.engine.sessions.reset(project.path)
+            self.store.visit(project)
+            self.panel("Specialists", specialists.describe(project))
+        elif cmd in ("/diff", "/nvim"):
+            path = project.path
+            if arg:
+                turn, index = target(project, arg, active=False)
+                if not index.isdigit() or not 1 <= int(index) <= len(turn.assignments):
+                    raise ValueError("Use /diff #run N with a 1-based assignment number.")
+                worker = turn.assignments[int(index) - 1]
+                if not worker.worktree:
+                    raise ValueError("No retained worktree for that assignment.")
+                path = Path(worker.worktree)
+            view = diffview.snapshot(path)
+            if cmd == "/nvim":
+                self.nvim(view)
+            else:
+                self.panel(f"Diff · {path.name}", view)
+        elif cmd == "/help":
+            self.panel("Wranglr commands", HELP)
+        elif cmd in ("/runs", "/memory", "/devlog", "/team", "/stats"):
+            title, render = {"/runs": ("Runs", runs), "/memory": ("Project memory", journal.memory),
+                             "/devlog": ("Devlog", journal.devlog), "/team": ("Specialists", specialists.describe),
+                             "/stats": ("Agent usage", lambda p: economics.stats(p, self.engine.providers))}[cmd]
+            self.panel(title, render(project))
+        else:
+            raise ValueError("Unknown command. See /help or use // for a literal slash.")
+        self.refresh(project)
+
+    async def close(self):
+        self.closing = True
+        tasks = list(self.tasks.values())
+        for task in tasks:
+            if not task.cancelling():
+                task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        await self.engine.sessions.close()

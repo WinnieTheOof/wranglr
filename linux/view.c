@@ -301,19 +301,41 @@ static int task_count(Json *turn) {
     return n;
 }
 
-static const char *recent_activity(App *a, Json *turn) {
-    if (eq(str(turn,"status"),"working")) {
-        const char *recent=NULL;
-        for (guint i=0; i<a->jobs->len; ++i) {
-            Json *job=g_ptr_array_index(a->jobs,i), *events=get(job,"activity");
-            if (num(job,"ended") || !count(events)) continue;
-            const char *last=json_object_get_string(at(events,count(events)-1));
-            if (!recent || strcmp(last,recent)>0) recent=last;
-        }
-        return recent;
+static const char *recent_activity(Json *node) {
+    Json *events=get(node,"activity");
+    const char *recent=count(events)?json_object_get_string(at(events,count(events)-1)):NULL;
+    Json *jobs=get(node,"jobs");
+    if (!jobs) jobs=get(node,"children");
+    for (int i=0; i<count(jobs); ++i) {
+        Json *job=at(jobs,i);
+        if (num(job,"ended")) continue;
+        const char *last=recent_activity(job);
+        if (last && (!recent || strcmp(last,recent)>0)) recent=last;
     }
-    Json *events=get(turn,"activity");
-    return count(events)?json_object_get_string(at(events,count(events)-1)):NULL;
+    return recent;
+}
+
+static void exchanges(Json *turn, GArray *lines, int width) {
+    Json *instructions=get(turn,"steering"), *answers=get(turn,"clarifications");
+    for (int i=0; i<count(instructions); ++i) {
+        g_autofree char *line=g_strdup_printf("↳ Steer · %s",json_object_get_string(at(instructions,i)));
+        wrap(lines,width,BLUE,2,line);
+    }
+    for (int i=0; i<count(answers); ++i) {
+        Json *item=at(answers,i);
+        g_autofree char *q=g_strdup_printf("◆ %s",str(item,"question"));
+        g_autofree char *reply=g_strdup_printf("↳ %s",str(item,"answer"));
+        wrap(lines,width,GOLD,2,q);
+        wrap(lines,width,BLUE,2,reply);
+    }
+    if (*str(turn,"question") && !num(turn,"ended")) {
+        wrap(lines,width,GOLD|A_BOLD,2,str(turn,"question"));
+        append(lines,BLUE,2,-1,g_strdup_printf("/answer #%d text",num(turn,"id")));
+    }
+    if (*str(turn,"review_report")) {
+        g_autofree char *rev=g_strdup_printf("✓ Review · %s",str(turn,"review_report"));
+        wrap(lines,width,GREEN,2,rev);
+    }
 }
 
 static void project_todo_drawer(App *a, int y, int x, int h, int w, int pad) {
@@ -372,7 +394,14 @@ static void queue_strip(App *a, int y, int x, int w, int pad) {
 }
 
 static void conversation(App *a, int x, int w) {
-    Json *t=latest(a);
+    Json *t=focused_turn(a), *pending=NULL;
+    int active=0;
+    for (int i=0; i<count(turns(a)); ++i) {
+        Json *item=at(turns(a),i);
+        if (num(item,"ended")) continue;
+        ++active;
+        if (*str(item,"question") && (!pending || item==t)) pending=item;
+    }
     int pad=w>=56?3:2, width=w-2*pad, left=x+pad;
     a->composer_width = width;
     int top=4;
@@ -403,7 +432,9 @@ static void conversation(App *a, int x, int w) {
     int drawer_y = drawer_h ? qy - drawer_h : qy;
     int h = MAX(1, drawer_y - top - 1);
     label(1,left,width-(t?16:0),TEXT|A_BOLD,BASE,"%s  ▾",str(current(a),"name"));
-    if (t) {
+    if (t && active>1) {
+        label(1,x+w-pad-15,15,GOLD,BASE,"● %d active",active);
+    } else if (t) {
         g_autofree char *summary=status(t);
         put(1,x+w-pad-15,15,status_color(t),BASE,summary);
     } else {
@@ -422,7 +453,7 @@ static void conversation(App *a, int x, int w) {
         int y=top+MAX(0,(h-4)/2);
         put(y,left,width,GOLD|A_BOLD,BASE,"◥◣  Wranglr");
         put(y+1,left,width,TEXT,BASE,"What should the team tackle?");
-        if (h>3) put(y+3,left,width,DIM,BASE,"^P  Pick a lead     ^R  Choose workers");
+        if (h>3) put(y+3,left,width,DIM,BASE,"^P Lead    ^R Workers    /help Commands");
     } else {
         g_autoptr(GArray) lines=lines_new();
         int xp=0;
@@ -432,14 +463,15 @@ static void conversation(App *a, int x, int w) {
             char when[16];
             strftime(when,sizeof when,"%H:%M",localtime(&stamp));
             if (i) append(lines,DIM,0,-1,g_strdup(""));
-            append(lines,BLUE|A_BOLD,0,-1,g_strdup_printf("You   %s",when));
+            append(lines,BLUE|A_BOLD,0,i,g_strdup_printf("You   %s   ·  #%d",when,num(turn,"id")));
             wrap(lines,width,TEXT,2,str(turn,"request"));
+            exchanges(turn,lines,width);
             append(lines,DIM,0,-1,g_strdup(""));
             append(lines,GOLD|A_BOLD,0,-1,g_strdup_printf("◆ %s   ·  Orchestrator",name(a,str(turn,"lead"))));
             if (*str(turn,"reply"))
                 wrap(lines,width,eq(str(turn,"status"),"failed")?RED:TEXT,2,str(turn,"reply"));
             if (!num(turn,"ended")) {
-                const char *activity=recent_activity(a,turn);
+                const char *activity=recent_activity(turn);
                 if (activity) wrap(lines,width,DIM,2,activity);
             }
             int jobs=task_count(turn);
@@ -457,14 +489,21 @@ static void conversation(App *a, int x, int w) {
     }
     if (drawer_h) project_todo_drawer(a,drawer_y,x,drawer_h,w,pad);
     if (qrows) queue_strip(a,qy,x,w,pad);
-    bool focus=a->focus==CHAT, busy=num(current(a),"active");
-    bool can_send=has_nonspace(draft(a)->text->str);
+    bool focus=a->focus==CHAT, busy=active>0;
+    const char *text=draft(a)->text->str;
+    bool can_send=has_nonspace(text);
+    while (*text && g_unichar_isspace(g_utf8_get_char(text))) text=g_utf8_next_char(text);
     fill(box,x+1,eh+3,w-2,FIELD);
     rule(box,x+1,w-2,focus?GOLD:DIM,FIELD);
     rule(box+eh+2,x+1,w-2,focus?GOLD:DIM,FIELD);
-    editor(draft(a),box+1,left,eh,width,focus,"Message the orchestrator…");
-    label(box+eh+1,left,width-10,tint(lead(a)),FIELD,"◆ %s ▾%s",name(a,lead(a)),width>38?"   ·  Brief replies":"");
-    const char *btn = busy ? (can_send ? " Queue ↵ " : " Stop ^X ") : " Send ↵  ";
+    bool answering=pending && pending==t;
+    editor(draft(a),box+1,left,eh,width,focus,answering?"Answer the orchestrator…":"Message the orchestrator…");
+    if (pending)
+        label(box+eh+1,left,width-10,GOLD,FIELD,"? /answer #%d  ·  %s",num(pending,"id"),str(pending,"question"));
+    else
+        label(box+eh+1,left,width-10,tint(lead(a)),FIELD,"◆ %s ▾%s",name(a,lead(a)),width>38?"   ·  Brief replies":"");
+    const char *btn = !busy ? " Send ↵  " : !can_send ? " Stop ^X " :
+                      *text=='/' ? " Run ↵   " : answering ? " Reply ↵ " : " Queue ↵ ";
     int btn_style = (busy && !can_send ? BAR : SEND) | A_BOLD;
     put(box+eh+1,x+w-pad-9,9,btn_style,FIELD,btn);
     hit(a,box+eh+1,left,1,width-10,16,0);
@@ -516,7 +555,11 @@ static int node_height(App *a, int row, int step) {
 static void swarm(App *a, int x, int w) {
     bool focus=a->focus==SWARM;
     fill(0,x,LINES-1,w,SIDE);
-    label(1,x+2,w-4,(focus?GOLD:TEXT)|A_BOLD,SIDE,"Swarm  %u   ^G",a->jobs->len);
+    Json *turn=focused_turn(a);
+    if (turn)
+        label(1,x+2,w-4,(focus?GOLD:TEXT)|A_BOLD,SIDE,"Swarm #%d  ·  %u   ^G",num(turn,"id"),a->jobs->len);
+    else
+        put(1,x+2,w-4,(focus?GOLD:TEXT)|A_BOLD,SIDE,"Swarm   ^G");
     hit(a,0,x,3,w,7,0);
     rule(3,x,w,focus?GOLD:DIM,SIDE);
     int end=roster(a,x,w), y=5, step=end-y>=15?4:end-y>=11?3:2;
@@ -535,9 +578,8 @@ static void swarm(App *a, int x, int w) {
         int h=node_height(a,i,step), bg=focus && i==cursor?SELECTED:SIDE;
         fill(y,x+1,MIN(h,end-y),w-2,bg);
         if (!i) {
-            Json *turn=latest(a);
-            bool running=num(current(a),"active");
-            const char *lkey=lead(a);
+            bool running=turn && !num(turn,"ended");
+            const char *lkey=running || (turn && num(current(a),"active")) ? str(turn,"lead") : lead(a);
             Json *mnode=(turn && eq(str(turn,"lead"),lkey))?turn:NULL;
             const char *m=node_model(a,mnode,lkey);
             put(y,x+2,1,GOLD,bg,"◆");
@@ -553,9 +595,10 @@ static void swarm(App *a, int x, int w) {
                 put(y+1,x+4,w-5,DIM,bg,"Orchestrator");
             }
             if (running) {
-                const char *activity=recent_activity(a,turn);
+                const char *activity=recent_activity(turn);
                 if (h>2 && y+2<end) {
-                    if (activity) put(y+2,x+4,w-5,DIM,bg,activity);
+                    if (*str(turn,"question")) label(y+2,x+4,w-5,GOLD,bg,"/answer #%d text",num(turn,"id"));
+                    else if (activity) put(y+2,x+4,w-5,DIM,bg,activity);
                     else if (!last) put(y+2,x+4,w-5,DIM,bg,"Waiting for tasks");
                 }
             } else if (!last && y+2<end) {
@@ -601,6 +644,12 @@ static const char *help =
     "Tab / Shift+Tab    Cycle panels\n"
     "Esc                Return to chat or dismiss\n"
     "Enter / Ctrl+J     Send/queue or insert a line\n"
+    "/help              All chat commands\n"
+    "/also task         Start independent work now\n"
+    "/focus #id         Select a run for swarm controls\n"
+    "/steer #id text    Redirect an active run\n"
+    "/answer #id text   Answer a clarification\n"
+    "/diff or /nvim     Inspect project changes\n"
     "↑ ↓ (in chat)      Move across multi-line drafts\n"
     "Ctrl+N / Ctrl+O    Open or switch project\n"
     "Type / ↑ ↓         Filter and select a project\n"
@@ -611,7 +660,7 @@ static const char *help =
     "Space / e / d / a  Toggle, edit, delete or Today helper\n"
     "Queue dialog       d Delete, c Clear, Enter Run next\n"
     "Ctrl+P / Ctrl+R    Pick lead or workers\n"
-    "Ctrl+G             Inspect the latest swarm\n"
+    "Ctrl+G             Inspect the focused swarm\n"
     "j k / ↑ ↓          Move in sidebars and drawers\n"
     "h l / ← →          Collapse or expand\n"
     "Space / + −        Toggle or adjust worker slots\n"
@@ -682,6 +731,7 @@ static void details(App *a, GArray *lines, int width) {
     if (*str(o,"handoff_from"))
         append(lines,GOLD,0,-1,g_strdup_printf("Handoff from @%s",str(o,"handoff_from")));
     wrap(lines,width,TEXT,0,str(o,job?"task":"request"));
+    if (!job) exchanges(turn,lines,width);
     Json *activity=get(o,"activity");
     for (int i=0; i<count(activity); ++i) wrap(lines,width,DIM,0,json_object_get_string(at(activity,i)));
     if (*str(o,job?"result":"reply")) {
@@ -741,20 +791,22 @@ static void draw_dialog(App *a, Json *request) {
                           "Add project to-do","Edit project to-do","Delete project to-do?",
                           "Remove project?","Queued messages"};
     bool picker=!request && (a->dialog==OPEN || a->dialog==SWITCH);
-    int w=MIN(COLS-4,request || picker || a->dialog==DETAILS || a->dialog==SKILL || a->dialog==QUEUE?78:60);
+    bool panel=!request && a->dialog==PANEL;
+    int w=MIN(COLS-4,panel?110:request || picker || a->dialog==DETAILS || a->dialog==SKILL || a->dialog==QUEUE?78:60);
     int n=request?0:options(a);
     bool ask=a->dialog==DETAILS && eq(str(detail_job(a),"role"),"lead");
     bool todo=a->dialog==ADD_GLOBAL_TODO || a->dialog==EDIT_GLOBAL_TODO ||
               a->dialog==ADD_PROJECT_TODO || a->dialog==EDIT_PROJECT_TODO;
     bool field=!request && (ask || todo);
-    int h=MIN(LINES-2,picker?21:a->dialog==QUEUE?MAX(9,MIN(18,n+6)):n?n+6:!request && todo?9:23);
+    int h=MIN(LINES-2,panel?36:picker?21:a->dialog==QUEUE?MAX(9,MIN(18,n+6)):n?n+6:!request && todo?9:23);
     int x=(COLS-w)/2, y=(LINES-h)/2, left=x+3, width=w-6;
     g_array_set_size(a->hits,0);
     cursor_y=-1;
     fill(y,x,h,w,SIDE);
     rule(y,x,w,GOLD,SIDE);
     rule(y+h-1,x,w,DIM,SIDE);
-    put(y+1,left,width,GOLD|A_BOLD,SIDE,request?"Permission required":titles[a->dialog]);
+    const char *heading=panel ? str(a->panel,"title") : request ? "Permission required" : titles[a->dialog];
+    put(y+1,left,width,GOLD|A_BOLD,SIDE,*heading ? heading : "Git diff");
     if (picker) { draw_picker(a,y,left,h,width); return; }
     const char *hint="PgUp / PgDn  Scroll     Esc  Close";
     int area=h-5-(field?3:0);
@@ -805,6 +857,9 @@ static void draw_dialog(App *a, Json *request) {
             wrap(lines,width,DIM,0,str(request,"path"));
             wrap(lines,width,TEXT,0,str(request,"prompt"));
             hint="^Y  Allow     Esc  Decline     PgDn  More";
+        } else if (panel) {
+            wrap(lines,width,TEXT,0,str(a->panel,"text"));
+            hint="j/k or PgUp/PgDn  Scroll    Esc  Close";
         } else if (a->dialog==DETAILS) {
             details(a,lines,width);
             hint="Tab  Next agent    PgUp / PgDn  Scroll    Esc  Close";
@@ -832,6 +887,8 @@ static void footer(App *a) {
     int x=demo?9:12;
     const char *hint=COLS>100?"Tab Focus  F2 Projects  F3 Swarm  F6 To-dos  ^T Menu  ^P Lead  ^R Workers  F4 Settings  F1 Help":
                          COLS>=72?"Tab Focus  ^T Menu  ^P Lead  ^R Workers  F4 Settings  F1 Help":"Tab Focus  F1 Help";
+    if (a->focus==CHAT && num(current(a),"active"))
+        hint="Tab Focus  /also  /steer  /focus  /help  ^X Stop";
     if (a->focus==PROJECTS) hint=a->project_row<count(global_todos(a)) ?
         "Space Toggle   a Helper   e Edit   d Delete   + Add   ^T Menu   Esc Chat":
         "↑ ↓ Move   Enter Open   d Remove   ^O Projects   ^T Menu   Esc Chat";

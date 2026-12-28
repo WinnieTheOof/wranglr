@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .activity import quota_error, tool_label
+from .economics import CallMetrics
 
 MAX_STDERR = 64 * 1024
 SHUTDOWN_GRACE = 1.0
@@ -242,12 +243,14 @@ class ACPConnection:
     async def prompt(self, prompt: str, cwd: Path, *, label: str, max_output: int,
                      failure: Callable[[str], Exception], quota_exc: type[Exception],
                      activity: Callable[[str], None], model: Callable[[str], None],
-                     permit: PermissionHandler | None) -> str:
+                     permit: PermissionHandler | None,
+                     metrics: Callable[[dict], None] | None = None) -> str:
         proc = self.proc
         chunks: list[str] = []
         output_size = 0
         tool_labels: dict[str, str] = {}
         tool_marks: dict[str, str] = {}
+        call_metrics = CallMetrics()
 
         def report_model(payload) -> None:
             name = extract_acp_model(payload)
@@ -350,6 +353,7 @@ class ACPConnection:
                         params_obj = msg.get("params")
                         if (isinstance(params_obj, dict)
                                 and params_obj.get("sessionId", self.session_id) == self.session_id):
+                            call_metrics.add_event(msg)
                             handle_update(params_obj)
                     continue
                 if msg.get("id") == req_id:
@@ -359,34 +363,39 @@ class ACPConnection:
                             raise quota_exc(f"{label} usage limit reached.")
                         raise failure(message[:600])
                     result = msg.get("result")
+                    if method == "session/prompt":
+                        call_metrics.add_event(msg)
                     return result if isinstance(result, dict) else {}
 
-        if not self.session_id:
-            await call("initialize", {
-                "protocolVersion": 1,
-                "clientCapabilities": {},
-                "clientInfo": {"name": "wranglr", "version": "0.1"},
-            })
-            session = await call("session/new", {"cwd": str(cwd), "mcpServers": []})
-            report_model(session)
-            self.session_id = _first_str(session.get("sessionId"))
+        try:
             if not self.session_id:
-                raise failure("ACP session/new returned no sessionId.")
-        elif self.seen_model:
-            model(self.seen_model)
-        result = await call("session/prompt", {
-            "sessionId": self.session_id,
-            "prompt": [{"type": "text", "text": prompt}],
-        })
-        report_model(result)
-        stop_reason = _first_str(result.get("stopReason")).lower()
-        reply = "".join(chunks).strip()
-        if stop_reason and stop_reason != "end_turn":
-            raise failure(f"stopped ({stop_reason}).")
-        if not reply:
-            await self.close()
-            stderr = "" if self.stderr_task.cancelled() else self.stderr_task.result()
-            if quota_error(stderr):
-                raise quota_exc(f"{label} usage limit reached.")
-            raise failure(f"returned no text. {stderr[-600:] or 'No final response.'}")
-        return reply
+                await call("initialize", {
+                    "protocolVersion": 1,
+                    "clientCapabilities": {},
+                    "clientInfo": {"name": "wranglr", "version": "0.1"},
+                })
+                session = await call("session/new", {"cwd": str(cwd), "mcpServers": []})
+                report_model(session)
+                self.session_id = _first_str(session.get("sessionId"))
+                if not self.session_id:
+                    raise failure("ACP session/new returned no sessionId.")
+            elif self.seen_model:
+                model(self.seen_model)
+            result = await call("session/prompt", {
+                "sessionId": self.session_id,
+                "prompt": [{"type": "text", "text": prompt}],
+            })
+            report_model(result)
+            stop_reason = _first_str(result.get("stopReason")).lower()
+            reply = "".join(chunks).strip()
+            if stop_reason and stop_reason != "end_turn":
+                raise failure(f"stopped ({stop_reason}).")
+            if not reply:
+                await self.close()
+                stderr = "" if self.stderr_task.cancelled() else self.stderr_task.result()
+                if quota_error(stderr):
+                    raise quota_exc(f"{label} usage limit reached.")
+                raise failure(f"returned no text. {stderr[-600:] or 'No final response.'}")
+            return reply
+        finally:
+            call_metrics.emit(metrics)

@@ -5,12 +5,14 @@ from pathlib import Path
 
 from rich.text import Text
 from textual import events, on
-from textual.app import App, ComposeResult
+from textual.app import App, ComposeResult, SuspendNotSupported
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalGroup
 from textual.widgets import Static, TextArea
 from textual.widgets.option_list import Option
 
+from .control import Controller
+from .diffview import open_nvim
 from .engine import Engine, MAX_BATCH, SKILL, Runner
 from .providers import Provider, run_cli, short_model
 from .state import Job, Project, Store, Turn
@@ -19,7 +21,7 @@ from .usage import LOW, Usage, Window
 from .widgets import (
     COLORS, DIM, ICE, MINT, MUTED, PAPER, PEACH, RED, AddProject, Approval, Composer,
     Activity, Details, EditTodo, Handoff, JobView, Link, Picker, ProjectSwitcher,
-    QueueDialog, ToolPermission, Transcript, shorten, status_line,
+    QueueDialog, RunProgress, ToolPermission, Transcript, shorten, status_line,
 )
 
 CHORD_HINT = "^T: t Project to-dos · a Add project · g Add Today · h Helper · q Queue · Esc Cancel"
@@ -62,7 +64,8 @@ class Wranglr(App):
         self.projects = self.store.projects()
         self.current = self.project(path or (self.projects[0].path if self.projects else Path.cwd()))
         self.store.visit(self.current)
-        self.running: dict[Path, asyncio.Task] = {}
+        self.controller = Controller(self.engine, store, demo=demo, refresh=self.refresh_project,
+                                     notify=self.notify, panel=self.show_panel, nvim=self.show_diff)
         self.unread: set[Path] = set()
         self.approvals = asyncio.Lock()
         self.hidden = set()
@@ -123,11 +126,13 @@ class Wranglr(App):
                         yield Link("× F6", self.action_toggle_project_todos, id="project-todos-close")
                     self.project_todos = ProjectTodos(id="project-todos")
                     yield self.project_todos
+                self.question_bar = Link("", self.answer_question, id="question-bar")
+                yield self.question_bar
                 self.queue_bar = Link("", self.action_queue, id="queue-bar")
                 self.queue_bar.tooltip = "Click or press Ctrl+T q to manage queued messages"
                 yield self.queue_bar
                 with Vertical(id="compose"):
-                    self.editor = Composer(placeholder="Message the orchestrator…",
+                    self.editor = Composer(placeholder="Message the orchestrator…  /help",
                                            highlight_cursor_line=False, id="editor")
                     yield self.editor
                     with Horizontal(id="actions"):
@@ -198,9 +203,8 @@ class Wranglr(App):
     def sync_roster(self):
         project = self.current
         running = set()
-        if project.active:
-            turn = project.turns[-1]
-            if turn.status in ("planning", "synthesizing"):
+        for turn in project.active_turns:
+            if turn.status in ("planning", "synthesizing", "reviewing"):
                 running.add(turn.lead)
             running.update(job.provider for job in turn.assignments
                            if job.started and not job.ended and job.status != "working")
@@ -446,12 +450,13 @@ class Wranglr(App):
         self.update_queue_bar()
         self.location.update(Text.assemble((project.name + "  ▾", "bold " + PAPER),
                                            ("\n" + shorten(project.path), MUTED)))
-        lead = project.turns[-1].lead if project.active else project.lead
+        turn = project.current_turn
+        lead = turn.lead if turn and not turn.ended else project.lead
         color = COLORS.get(lead, ICE)
         self.provider_button.update(Text.assemble(("◆ ", color),
                                                   (self.label(lead) + " ▾", PAPER)))
+        self.update_question_bar()
         self.update_send_button()
-        turn = project.turns[-1] if project.turns else None
         if turn:
             self.badge.update(status_line(turn))
         elif project.lead in self.engine.available:
@@ -468,19 +473,47 @@ class Wranglr(App):
                                     ("▰" * bars + "▱" * (5 - bars), MINT),
                                     (f"  {score} XP", MUTED)))
         count = len(turn.assignments) if turn else 0
-        self.swarm_header.update(Text.assemble(("Swarm", "bold " + PAPER),
+        tag = f" #{turn.id}" if turn and not turn.ended else ""
+        self.swarm_header.update(Text.assemble(("Swarm" + tag, "bold " + PAPER),
                                                 (f"  {count}", MUTED), ("   ^G", DIM)))
+
+    def pending_question(self) -> Turn | None:
+        turn = self.current.current_turn
+        if turn and not turn.ended and turn.question:
+            return turn
+        return next((t for t in self.current.active_turns if t.question), None)
+
+    def update_question_bar(self):
+        question = self.pending_question()
+        self.question_bar.display = question is not None
+        if question:
+            hint = f"/answer #{question.id}"
+            self.question_bar.update(Text.assemble((hint + "   ", "bold " + PEACH),
+                                                   (" ".join(question.question.split()), PAPER)))
+            self.question_bar.tooltip = Text(question.question)
+            self.editor.placeholder = f"Answer #{question.id}…  /also starts another task"
+        elif self.current.active:
+            self.editor.placeholder = "Queue a message…  /also  /steer  /help"
+        else:
+            self.editor.placeholder = "Message the orchestrator…  /help"
+
+    def answer_question(self):
+        if turn := self.pending_question():
+            self.example(f"/answer #{turn.id} ")
 
     def update_send_button(self):
         if not hasattr(self, "send_button") or not self.send_button.is_mounted:
             return
-        if self.current.active:
-            if self.editor.text.strip():
-                self.send_button.update(Text(" Queue  ↵ ", "bold #15161e on " + PEACH))
-            else:
-                self.send_button.update(Text(" ■  Stop  ^X ", "bold " + RED))
-        else:
-            self.send_button.update(Text(" Send  ↵ ", "bold #15161e on " + PEACH))
+        text = self.editor.text.strip()
+        if self.current.active and not text:
+            self.send_button.update(Text(" ■  Stop  ^X ", "bold " + RED))
+            return
+        action = "Send"
+        if text.startswith("/"):
+            action = "Run"
+        elif self.current.active:
+            action = "Answer" if self.pending_question() else "Queue"
+        self.send_button.update(Text(f" {action}  ↵ ", "bold #15161e on " + PEACH))
 
     def update_queue_bar(self, *, refresh_dialog: bool = True):
         if not hasattr(self, "queue_bar") or not self.queue_bar.is_mounted:
@@ -509,12 +542,19 @@ class Wranglr(App):
     def tick(self):
         if not self.current.active:
             return
-        turn = self.current.turns[-1]
-        self.badge.update(status_line(turn))
-        for widget in self.chat.query("#progress"):
-            widget.update(self.chat.progress(turn))
+        self.badge.update(status_line(self.current.current_turn))
+        for widget in self.chat.query(RunProgress):
+            widget.update(self.chat.progress(widget.turn))
         for view in self.team.query(JobView):
             view.tick()
+
+    def refresh_project(self, project: Project):
+        if self.closing:
+            return
+        if project is self.current:
+            self.redraw()
+        else:
+            self.project_list.refresh(recompose=True)
 
     def changed(self, project: Project, turn: Turn):
         self.store.save(project, turn)
@@ -529,7 +569,7 @@ class Wranglr(App):
                 self.update_header()
                 self.team.refresh(recompose=True)
                 self.tick()
-        elif turn.ended:
+        elif turn.ended or turn.question:
             self.unread.add(project.path)
             self.project_list.refresh(recompose=True)
 
@@ -700,7 +740,7 @@ class Wranglr(App):
     def remove_project(self, project: Project):
         if project not in self.projects:
             return
-        if project.active or project.path in self.running:
+        if project.active or self.controller.busy(project):
             self.notify("Stop this project's active run before removing it.", severity="warning")
             return
         if len(self.projects) <= 1:
@@ -710,7 +750,7 @@ class Wranglr(App):
         def confirm(choice):
             if choice != 1 or project not in self.projects:
                 return
-            if project.active or project.path in self.running:
+            if project.active or self.controller.busy(project):
                 self.notify("Stop this project's active run before removing it.", severity="warning")
                 return
             if len(self.projects) <= 1:
@@ -763,13 +803,36 @@ class Wranglr(App):
                          choose)
 
     def action_swarm(self):
-        if self.current.turns:
-            self.inspect_turn(self.current.turns[-1])
+        if turn := self.current.current_turn:
+            self.inspect_turn(turn)
         else:
             self.notify("Delegated tasks appear here once they start.")
 
     def inspect_turn(self, turn, job=None):
         self.push_screen(Activity(turn, job))
+
+    def focus_turn(self, turn: Turn):
+        try:
+            self.controller.submit(self.current, f"/focus #{turn.id}")
+        except ValueError as exc:
+            self.notify(str(exc), severity="warning")
+
+    def show_panel(self, title: str, text: str):
+        self.push_screen(Details(title, Text(text)))
+
+    def show_diff(self, text: str):
+        try:
+            with self.suspend():
+                # Resume Textual even when the editor cannot start.
+                try:
+                    open_nvim(text)
+                    return
+                except (ValueError, OSError) as exc:
+                    error = str(exc)
+        except SuspendNotSupported:
+            error = "This terminal cannot suspend Wranglr."
+        self.show_panel("Project diff", text)
+        self.notify(error, severity="warning")
 
     def show_skill(self):
         self.push_screen(Details("Brief replies  ·  active", Text(SKILL)))
@@ -781,6 +844,14 @@ class Wranglr(App):
                      "An @mention enables that provider for one turn. For instant dispatch, "
                      "write one @provider: task per line.\n\n")
         for keys, label in [
+            ("/help", "All commands, project memory, team and stats"),
+            ("/also task", "Start independent work alongside this run"),
+            ("/steer #id note", "Update the lead at its next checkpoint"),
+            ("/steer! #id note", "Interrupt and replan immediately"),
+            ("/answer #id text", "Reply to a clarification"),
+            ("/runs", "List runs and their numbers"),
+            ("/focus #id", "Choose a run for the swarm, Ctrl+G and Ctrl+X"),
+            ("/auto N", "Start N project to-dos. /auto off pauses."),
             ("Tab / Shift+Tab", "Cycle columns and open project to-do drawer"),
             ("Esc", "Return to chat, cancel Ctrl+T chord, or close dialog"),
             ("↑↓ / k j", "Move through a sidebar or drawer"),
@@ -797,7 +868,7 @@ class Wranglr(App):
             ("Queue dialog", "d Delete, c Clear, Enter Send next when idle"),
             ("Ctrl+R", "Worker roster"), ("Ctrl+G", "Activity. Tab through agents to ask a lead."),
             ("Ctrl+B", "Toggle both sidebars"), ("PgUp / Dn", "Scroll chat"),
-            ("Ctrl+J", "New line"), ("Ctrl+X", "Stop this run"), ("Ctrl+Q", "Stop all runs and quit"),
+            ("Ctrl+J", "New line"), ("Ctrl+X", "Stop the focused run"), ("Ctrl+Q", "Stop all runs and quit"),
         ]:
             guide.append(keys.ljust(18), MINT).append(label + "\n")
         self.push_screen(Details("Wranglr  ·  Shortcuts", guide))
@@ -861,31 +932,17 @@ class Wranglr(App):
                     dialog.dismiss(False)
                 raise
 
-    def can_start_turn(self, project: Project) -> str | None:
-        if project.lead not in self.engine.available:
-            return "unavailable"
-        if not self.demo and not project.path.is_dir():
-            return "Project directory missing. Open another with Ctrl+N."
-        return None
-
-    def start_turn(self, project: Project, request: str) -> bool:
-        error = self.can_start_turn(project)
-        if error == "unavailable":
-            if project is self.current:
-                self.action_provider()
+    def start_next(self, project: Project) -> bool:
+        if project.active or not project.queue:
             return False
-        if error:
-            if project is self.current:
-                self.notify(error, severity="error")
+        request = project.dequeue()
+        try:
+            self.controller.start(project, request)
+        except ValueError as exc:
+            project.queue.insert(0, request)
+            self.notify(str(exc), severity="error")
             return False
-        turn = Turn(request, project.lead)
-        project.turns.append(turn)
-        self.store.save(project, turn)
-        if project is self.current:
-            self.redraw()
-        else:
-            self.project_list.refresh(recompose=True)
-        self.running[project.path] = asyncio.create_task(self.run_turn(project, turn))
+        self.store.visit(project)
         return True
 
     def send_or_stop(self):
@@ -899,60 +956,29 @@ class Wranglr(App):
         request = self.editor.text.strip()
         if not request:
             return
-        if project.active:
-            project.enqueue(request)
-            project.draft = ""
-            self.editor.load_text("")
-            self.grow()
-            self.focus_chat()
-            self.update_queue_bar()
-            self.update_send_button()
-            self.notify(f"Queued ({len(project.queue)}) · Ctrl+T q to manage")
-            return
-        error = self.can_start_turn(project)
-        if error == "unavailable":
-            self.action_provider()
-            return
-        if error:
-            self.notify(error, severity="error")
+        try:
+            self.controller.submit(project, request)
+        except ValueError as exc:
+            if not request.startswith("/") and not project.active and project.lead not in self.engine.available:
+                self.action_provider()
+            else:
+                self.notify(str(exc), severity="error")
             return
         project.draft = ""
         self.editor.load_text("")
         self.grow()
-        self.focus_chat()
-        self.start_turn(project, request)
-
-    async def run_turn(self, project, turn):
-        try:
-            await self.engine.execute(project, turn)
-        except Exception as exc:
-            turn.stop(f"Run failed: {exc}", "failed")
-            self.changed(project, turn)
-        finally:
-            if self.running.get(project.path) is asyncio.current_task():
-                self.running.pop(project.path, None)
-            if (not self.closing and turn.status != "stopped"
-                    and project.queue and project in self.projects
-                    and not project.active and self.can_start_turn(project) is None):
-                next_request = project.dequeue()
-                if next_request is not None:
-                    self.start_turn(project, next_request)
-            elif not self.closing and project is self.current:
-                self.update_queue_bar()
-                self.update_send_button()
+        if len(self.screen_stack) == 1:
+            self.focus_chat()
 
     def action_stop(self):
-        task = self.running.get(self.current.path)
-        if task and not task.cancelling():
-            task.cancel()
-        elif not task:
+        if self.current.active:
+            try:
+                self.controller.stop(self.current)
+            except ValueError as exc:
+                self.notify(str(exc), severity="warning")
+        else:
             self.editor.action_cut()
 
     async def on_unmount(self):
         self.closing = True
-        tasks = list(self.running.values())
-        for task in tasks:
-            if not task.cancelling():
-                task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
-        await self.engine.sessions.close()
+        await self.controller.close()
