@@ -53,7 +53,7 @@ command = ["/bin/echo", "{prompt}"]
 
     async def test_cancel_stops_cli(self):
         provider = Provider("sleeper", (sys.executable, "-c",
-            "import time,os; open('pid','w').write(str(os.getpid())); time.sleep(20)"))
+            "import time,os\nwith open('pid.tmp','w') as f:\n f.write(str(os.getpid()))\nos.replace('pid.tmp','pid')\ntime.sleep(20)"))
         task = asyncio.create_task(run_cli(provider, "", self.root))
         async with asyncio.timeout(3):
             while not (self.root / "pid").exists():

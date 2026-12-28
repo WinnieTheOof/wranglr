@@ -244,6 +244,12 @@ def apply_worktree(project: Path, worktree_path: Path) -> str:
         if dest.exists() or dest.is_symlink():
             raise ValueError(f"Untracked file already exists in main project: {rel}")
 
+    # Refresh Git's stat cache so recently touched clean files do not trigger racy-index apply errors.
+    try:
+        _git(repo, "update-index", "-q", "--refresh")
+    except ProviderError:
+        pass
+
     # Pre-check patch cleanly before writing anything.
     if patch:
         try:

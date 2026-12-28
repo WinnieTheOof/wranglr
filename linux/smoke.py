@@ -4,6 +4,7 @@ import os
 import pty
 import re
 import select
+import shutil
 import signal
 import sqlite3
 import json
@@ -239,7 +240,7 @@ while req := recv():
     term.expect("Agy declined cleanly")
     term.send("\x1bOS")
     term.expect("Agent sessions")
-    term.send("k")
+    term.send("kkk")
     term.expect("Disk also saves Codex transcripts")
     term.send("\r")
     term.expect("off")
@@ -457,23 +458,151 @@ else:
     term.expect("No queued messages.")
     term.send("\x1b")
 
-    # Slash commands: /help panel, /remember + /memory, /stats, clarification question + /also parallel run.
+    # Slash commands: inline hint + Tab completion, Ctrl+K palette, /help, /remember, /memory, /stats, /search, /export.
     term.send("/help\r")
     term.expect("Wranglr commands")
     term.expect("/also task")
     term.send("\x1b")
+    term.expect("Message the orchestrator…")
+    term.send("/dev")
+    term.expect("Tab ↹")
+    term.send("\t")
+    term.expect("log")
+    term.send("\r")
+    term.expect("Devlog")
+    term.send("\x1b")
+    term.expect("Message the orchestrator…")
     term.send("/remember Keep native terminal fast.\r")
     term.expect("Pinned to project memory.")
     term.send("/memory\r")
     term.expect("Project memory")
     term.expect("Keep native terminal fast.")
     term.send("\x1b")
+    term.expect("Message the orchestrator…")
     term.send("/stats\r")
     term.expect("Agent usage")
     term.expect("qbot:")
     term.send("\x1b")
+    term.expect("Message the orchestrator…")
+    term.send("/search native fast\r")
+    term.expect("Memory #1")
+    term.send("\x1b")
+    term.expect("Message the orchestrator…")
+    term.send("\x0b")  # Ctrl+K Command Palette
+    term.expect("Commands")
+    term.send("config\r")
+    term.expect("Configuration")
+    term.send("\x1b")
+    term.expect("Message the orchestrator…")
     term.quit()
-    print("OK · growing prompt, Up/Down movement, message queueing, QUEUE dialog, auto-dequeue and slash commands")
+    print("OK · growing prompt, Up/Down movement, message queueing, QUEUE dialog, auto-dequeue, Tab completion and Ctrl+K palette")
+
+    # End-to-end native test of clarification questions, /also parallel runs, /focus, /steer!, /hire, /diff (F7), and /checkpoint.
+    git_bin = shutil.which("git")
+    assert git_bin, "git binary required for smoke test"
+    if not (root / "tools/git").exists():
+        (root / "tools/git").symlink_to(git_bin)
+    gitproj = root / "gitproj"
+    gitproj.mkdir()
+    git_env = dict(os.environ, GIT_AUTHOR_NAME="Smoke", GIT_AUTHOR_EMAIL="smoke@local",
+                   GIT_COMMITTER_NAME="Smoke", GIT_COMMITTER_EMAIL="smoke@local")
+    subprocess.run(["git", "init", "-b", "main"], cwd=gitproj, env=git_env, check=True, stdout=subprocess.DEVNULL)
+    (gitproj / "hello.txt").write_text("line1\n")
+    (gitproj / ".wranglr.toml").write_text('memory = ["Repo smoke note."]\n')
+    subprocess.run(["git", "add", "hello.txt", ".wranglr.toml"], cwd=gitproj, env=git_env, check=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=gitproj, env=git_env, check=True, stdout=subprocess.DEVNULL)
+    (gitproj / "hello.txt").write_text("line1\nline2 added\n")
+
+    gate_also = root / "gate_also"
+    gate_steer = root / "gate_steer"
+    steer_started = root / "steer_started"
+    wbot = root / "tools/wbot"
+    wbot.write_text("#!" + sys.executable + "\n" + f'''
+import json, pathlib, sys, time
+prompt = sys.stdin.read()
+data = json.loads(prompt.splitlines()[-1])
+req = data.get("request", "")
+if req == "ASK_Q":
+    if not data.get("clarifications"):
+        print(json.dumps({{"question": "Pick SQLite or Postgres?"}}))
+    else:
+        print("CHOSEN:" + data["clarifications"][-1]["answer"])
+elif req == "PARALLEL_JOB":
+    while not pathlib.Path({str(gate_also)!r}).exists():
+        time.sleep(0.05)
+    print("PARALLEL_OK")
+elif req == "STEER_JOB":
+    if not data.get("recovery"):
+        pathlib.Path({str(steer_started)!r}).write_text("1")
+        while not pathlib.Path({str(gate_steer)!r}).exists():
+            time.sleep(0.05)
+        print("OLD_PATH")
+    else:
+        print("REPLAN:" + ";".join(data["recovery"].get("steering", [])))
+else:
+    print("OK:" + req)
+''')
+    wbot.chmod(0o700)
+    (config / "providers.toml").write_text(
+        f'[providers.wbot]\nlabel = "WBot"\ncommand = ["{wbot}"]\n'
+    )
+    term = Terminal(str(gitproj), root=root)
+    term.expect("Message the orchestrator")
+    term.send("\x10j\r")
+    term.expect("WBot ▾")
+    # F7 opens syntax-colored Git diff.
+    term.send("\x1b[18~")  # F7
+    term.expect("Diff · gitproj")
+    term.expect("+line2 added")
+    term.send("\x1b")
+    term.expect("Message the orchestrator…")
+    # /checkpoint + /checkpoints
+    term.send("/checkpoint smoke-snap\r")
+    term.expect("Saved checkpoint")
+    term.send("/checkpoints\r")
+    term.expect("Safety checkpoints")
+    term.expect("smoke-snap")
+    term.send("\x1b")
+    term.expect("Message the orchestrator…")
+    # /hire + /team + /fire
+    term.send("/hire api wbot Backend API\r")
+    term.expect("api [wbot]: Backend API")
+    term.send("\x1b")
+    term.expect("Message the orchestrator…")
+    term.send("/fire api\r")
+    term.expect("No specialists hired")
+    term.send("\x1b")
+    term.expect("Message the orchestrator…")
+    # Clarification question + concurrent /also + /focus + plain answer.
+    term.send("ASK_Q\r")
+    term.expect("Pick SQLite or Postgres?")
+    with sqlite3.connect(config / "chat.sqlite3") as db:
+        ask_id, = db.execute("SELECT MAX(id) FROM turns WHERE project=?", (str(gitproj),)).fetchone()
+    term.send("/also PARALLEL_JOB\r")
+    term.expect("2 active")
+    term.send(f"/focus #{ask_id}\r")
+    term.expect("Answer the orchestrator…")
+    term.send("Postgres\r")
+    term.expect("CHOSEN:Postgres")
+    gate_also.write_text("go")
+    term.expect("PARALLEL_OK")
+    # /steer! immediate replan.
+    term.send("STEER_JOB\r")
+    end = time.monotonic() + 10
+    while not steer_started.exists() and time.monotonic() < end:
+        time.sleep(0.05)
+    assert steer_started.exists(), "STEER_JOB did not start"
+    term.send("/steer! Use minimal diff\r")
+    term.expect("REPLAN:Use minimal diff")
+    # F4 Peer review toggle (index 6).
+    term.send("\x1bOS")  # F4
+    term.expect("Peer review")
+    term.send("jjjjjj\r")
+    term.expect("Independent review on")
+    term.send("\x1b")
+    term.expect("Tab Focus")
+    term.quit()
+    print("OK · F7 diff, checkpoints, specialists, clarification + /also parallel runs, /steer! and F4 peer review")
 
     workspace = root / "picker"
     first = workspace / "first"

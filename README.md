@@ -209,8 +209,10 @@ depend on the model, matching context and cache lifetime.
 | Space / e / d / a | Toggle, edit, delete a to-do or trigger Today helper. |
 | Space / + − | Toggle a branch or provider, or adjust worker slots in Swarm. |
 | F2 / F3 / Ctrl+B | Show or hide projects, swarm, or both sidebars. |
-| F4 | Configure sessions and handoffs, isolate workers or toggle XP (10 XP per delegated turn, 50 XP per level). |
+| F4 | Configure sessions, handoffs, worker isolation, peer review, quick diff or XP. |
 | F5 | Refresh usage (in `--demo`, cycle simulated low/exhausted quota). |
+| F7 | Inspect syntax-colored project Git diff. |
+| Ctrl+K / Tab | Open the filterable slash-command palette / complete slash commands and arguments. |
 | Ctrl+P / Ctrl+R | Choose orchestrator / adjust provider slots. |
 | Ctrl+G | Inspect the focused swarm. |
 | PgUp / PgDn | Scroll conversation history or activity. |
@@ -220,15 +222,16 @@ depend on the model, matching context and cache lifetime.
 
 ## Live steering, memory, specialists and autonomy
 
-Type `/help` in chat on either macOS or Linux for the full command list (use `//` to send a literal leading slash).
+Type `/help` in chat on either macOS or Linux for the full command list (use `//` to send a literal leading slash). Typing `/` shows an inline suggestion bar with **Tab** completion for commands, active run IDs, specialist names, providers and worktree targets, and **Ctrl+K** opens a filterable command palette.
 
-- **Concurrent runs and live steering**: Start independent work alongside an active run with `/also task` (up to four active runs per project), switch the focused swarm with `/focus #id`, and check active runs or stall idle times with `/runs`. Send `/steer [#id] note` to redirect at the next lead checkpoint, or `/steer! [#id] note` to cancel active calls and replan immediately from saved progress.
+- **Concurrent runs and live steering**: Start independent work alongside an active run with `/also task` (up to four active runs per project), switch the focused swarm with `/focus #id`, and check active runs or stall idle times with `/runs`. Wranglr also alerts you automatically if an active non-waiting run goes idle for 5 minutes. Send `/steer [#id] note` to redirect at the next lead checkpoint, or `/steer! [#id] note` to cancel active calls and replan immediately from saved progress.
 - **Clarification questions**: The orchestrator can emit `{"question":"..."}` when it needs user input while other runs keep working. Plain chat answers the focused question, or target a specific run with `/answer #id text`.
-- **Project memory, devlog and restart**: Pin architectural facts or decisions with `/remember note`, view them with `/memory`, remove pins with `/forget N`, and read the bounded project timeline with `/devlog`. Use `/restart` when idle to reset orchestrator chat context while retaining pinned memory, recent milestones, team hires and devlog.
+- **Project memory, devlog, search, export and restart**: Pin architectural facts or decisions with `/remember note`, view them with `/memory`, remove pins with `/forget N`, read the bounded project timeline with `/devlog`, search past runs and memory with `/search query`, and export Markdown reports to `.wranglr/*.md` with `/export [devlog|memory|stats]`. Use `/restart` when idle to reset orchestrator chat context while retaining pinned memory, recent milestones, team hires and devlog.
+- **Per-repository `.wranglr.toml` configuration**: Drop an optional read-only `.wranglr.toml` in a repository root to share `memory = [...]`, `review = true`, and `[team.<name>]` specialist definitions across teammates without overwriting local SQLite pins. Inspect active repository and provider settings with `/config`.
 - **Persistent specialists**: Hire project domain orchestrators with `/hire name provider role` (or let the lead hire them via top-level `"hire"` entries), list them with `/team`, and remove them with `/fire name`. Specialists retain their own reusable sessions across turns when session reuse is enabled.
-- **Agent economics and cost-aware routing**: Wranglr records per-call duration, failures, tokens and reported or estimated USD costs per provider (view with `/stats`). Optional `input_price` and `output_price` fields (USD per million tokens) in `providers.toml` estimate costs when a CLI does not report one. Delegating with `"provider":"auto"` or performing automatic quota handoffs chooses the most economical healthy provider.
-- **Peer review, recovery and diff viewer**: Enable independent cross-provider review with `/review on|off` or run one turn with `/review task`. Reloading after a crash marks unfinished turns as interrupted without auto-replaying; resume from saved progress with `/recover [#id]`. Inspect staged, unstaged and untracked project changes (or a retained worker worktree with `#id N`) using `/diff` or a read-only `/nvim` popup.
-- **Background autonomy**: Approve the first N open project to-dos (up to 6) with `/auto N` to work through them sequentially, or `/auto off` to stop after the current item. Autonomy pauses automatically if an item fails, isn't marked done, or leaves a worktree for review.
+- **Agent economics and cost-aware routing**: Wranglr records per-call duration, failures, tokens and reported or estimated USD costs per provider (view with `/stats`). Optional `input_price` and `output_price` fields (USD per million tokens) in `providers.toml` estimate costs when a CLI does not report one, and built-in providers (`codex`, `claude`, `agy`) can override `model`, `label`, or rates without redefining `command`. Delegating with `"provider":"auto"` or performing automatic quota handoffs chooses the most economical healthy provider.
+- **Peer review, recovery, diff viewer and worktree lifecycle**: Enable independent cross-provider review with `/review on|off` (or **F4 → Peer review**) or run one turn with `/review task`. Reloading after a crash marks unfinished turns as interrupted without auto-replaying; resume from saved progress with `/recover [#id]`. Inspect syntax-colored staged, unstaged and untracked changes with **F7**, `/diff [#id N]`, or a read-only `/nvim [#id N]` popup. Manage retained isolated worktrees directly with `/worktrees`, `/apply #id N`, and `/discard #id N`.
+- **Background autonomy and safety checkpoints**: Approve the first N open project to-dos (up to 6) with `/auto N` to work through them sequentially, or `/auto off` to stop after the current item. Before `/auto N` begins (or whenever you run `/checkpoint [label]`), Wranglr saves a non-intrusive Git snapshot under `refs/wranglr/checkpoints/` without touching `HEAD` or your stash stack; inspect snapshots with `/checkpoints` and restore safely with `/rollback [N]`. Autonomy pauses automatically if an item fails, isn't marked done, or leaves a worktree for review.
 
 ## Remaining usage and handoffs
 
