@@ -5,7 +5,7 @@ import re
 import time
 from pathlib import Path
 
-from . import diffview, economics, journal, repo_config, specialists
+from . import checkpoints, diffview, economics, journal, repo_config, specialists, worktrees
 from .state import Project, Turn
 
 MAX_ACTIVE = 4
@@ -34,6 +34,12 @@ COMMANDS: tuple[tuple[str, str, str, bool], ...] = (
     ("/auto", "/auto N|off", "Work through the first N open to-dos (max 6)", True),
     ("/diff", "/diff [#id N]", "View project or worker worktree Git diff", False),
     ("/nvim", "/nvim [#id N]", "Open read-only diff in Neovim", False),
+    ("/worktrees", "/worktrees", "List retained isolated worker checkouts", False),
+    ("/apply", "/apply #id N", "Apply a retained worker checkout into the project", True),
+    ("/discard", "/discard #id N", "Remove a retained worker checkout", True),
+    ("/checkpoint", "/checkpoint [label]", "Save a non-intrusive Git safety snapshot", False),
+    ("/checkpoints", "/checkpoints", "List saved safety checkpoints", False),
+    ("/rollback", "/rollback [N]", "Restore working tree from safety checkpoint N", False),
     ("/help", "/help", "Show all chat commands", False),
 )
 HELP = """Enter sends a prompt. During work it queues the next message.
@@ -66,6 +72,12 @@ PROJECT
 /auto N              Work through the first N open project to-dos (max 6)
 /auto off            Stop after the current item
 /diff or /nvim       View project changes, or add #id N for a worker tree
+/worktrees           List retained isolated worker checkouts
+/apply #id N         Apply a retained worker checkout cleanly to the repo
+/discard #id N       Remove a retained worker checkout
+/checkpoint [label]  Save a Git safety snapshot (auto-saved before /auto)
+/checkpoints         List saved safety checkpoints
+/rollback [N]        Restore working tree from safety checkpoint N
 
 Use // to send a literal leading slash. IDs are optional unless noted.
 A stopped CLI may leave edits behind. Review the diff before resuming."""
@@ -152,7 +164,7 @@ def suggest_commands(text: str, project: Project, available: dict | None = None,
         for t in reversed(project.turns):
             if t.status in ("failed", "partial", "stopped"):
                 add(f"/recover #{t.id}", f"#{t.id} {t.status}", " ".join(t.request.split())[:60], immediate=True)
-    elif cmd in ("/diff", "/nvim"):
+    elif cmd in ("/diff", "/nvim", "/apply", "/discard"):
         for t in reversed(project.turns):
             for idx, job in enumerate(t.assignments, 1):
                 if job.worktree:
@@ -431,6 +443,12 @@ class Controller:
                 items = [t.text for t in project.todos if not t.done][:int(arg)]
                 if not items:
                     raise ValueError("No open project to-dos.")
+                if not self.demo:
+                    try:
+                        cp = checkpoints.create(project.path, f"before-auto-{len(items)}")
+                        self.notify(f"Saved safety checkpoint {cp.oid} before autonomy.")
+                    except ValueError:
+                        pass
                 self.auto[project.path] = items
                 self._next_item(project)
         elif cmd == "/review":
@@ -486,13 +504,51 @@ class Controller:
                 self.nvim(view)
             else:
                 self.panel(f"Diff · {path.name}", view)
+        elif cmd in ("/apply", "/discard"):
+            if self.busy(project):
+                raise ValueError(f"Stop active work before running {cmd}.")
+            turn, index = target(project, require(arg, f"{cmd} #run N"), active=False)
+            if not index.isdigit() or not 1 <= int(index) <= len(turn.assignments):
+                raise ValueError(f"Use {cmd} #run N with a 1-based assignment number.")
+            worker = turn.assignments[int(index) - 1]
+            if not worker.worktree:
+                raise ValueError("No retained worktree for that assignment.")
+            wt_path = Path(worker.worktree)
+            msg = (worktrees.apply_worktree(project.path, wt_path) if cmd == "/apply"
+                   else worktrees.discard_worktree(project.path, wt_path))
+            worker.worktree = ""
+            self.store.save(project, turn)
+            self.notify(msg)
+        elif cmd == "/checkpoint":
+            if self.demo:
+                raise ValueError("Checkpoints require a real Git project.")
+            cp = checkpoints.create(project.path, arg or "manual")
+            self.notify(f"Saved checkpoint {cp.oid} ({cp.label}).")
+        elif cmd == "/rollback":
+            if self.demo:
+                raise ValueError("Rollback requires a real Git project.")
+            if self.busy(project):
+                raise ValueError("Stop active runs before rolling back files.")
+            idx = 1
+            if arg:
+                if not arg.isdigit() or int(arg) < 1:
+                    raise ValueError("Usage: /rollback [N]")
+                idx = int(arg)
+            msg = checkpoints.rollback(project.path, idx)
+            self.notify(msg)
         elif cmd == "/help":
             self.panel("Wranglr commands", HELP)
-        elif cmd in ("/runs", "/memory", "/devlog", "/team", "/stats", "/config"):
-            title, render = {"/runs": ("Runs", runs), "/memory": ("Project memory", journal.memory),
-                             "/devlog": ("Devlog", journal.devlog), "/team": ("Specialists", specialists.describe),
-                             "/stats": ("Agent usage", lambda p: economics.stats(p, self.engine.providers)),
-                             "/config": ("Configuration", lambda p: repo_config.describe(p, self.engine.providers))}[cmd]
+        elif cmd in ("/runs", "/memory", "/devlog", "/team", "/stats", "/config", "/worktrees", "/checkpoints"):
+            title, render = {
+                "/runs": ("Runs", runs),
+                "/memory": ("Project memory", journal.memory),
+                "/devlog": ("Devlog", journal.devlog),
+                "/team": ("Specialists", specialists.describe),
+                "/stats": ("Agent usage", lambda p: economics.stats(p, self.engine.providers)),
+                "/config": ("Configuration", lambda p: repo_config.describe(p, self.engine.providers)),
+                "/worktrees": ("Worker checkouts", worktrees.describe_all),
+                "/checkpoints": ("Safety checkpoints", lambda p: checkpoints.describe(p.path)),
+            }[cmd]
             self.panel(title, render(project))
         else:
             raise ValueError("Unknown command. See /help or use // for a literal slash.")
