@@ -37,7 +37,7 @@ class CLITests(unittest.TestCase):
         self.fake_providers = {
             "claude": Provider("Claude", ("/fake/claude",)),
             "codex": Provider("Codex", ()),
-            "agy": Provider("Agy", ("/fake/agy",), streaming=True),
+            "agy": Provider("Agy", ("/fake/agy",), protocol="acp"),
         }
 
     def _state_dir(self) -> Path:
@@ -219,7 +219,8 @@ class CLITests(unittest.TestCase):
         for d in (proj_dir, work_dir, home_dir, dup_a, dup_b):
             d.mkdir(parents=True)
         # Symlink ~/projects -> ~/Projects should deduplicate to a single match.
-        (self.home / "projects").symlink_to(self.home / "Projects")
+        if not (self.home / "projects").exists():  # Already aliases Projects on case-insensitive filesystems.
+            (self.home / "projects").symlink_to(self.home / "Projects")
 
         for query, expected in (
             ("fresh-repo", proj_dir),
@@ -280,14 +281,18 @@ class CLITests(unittest.TestCase):
         self.assertIn("/fake/claude", out)
         self.assertIn("unavailable", out)
 
-        # --doctor agy runs check_agy.
+        # --doctor agy runs check_provider.
         async def ok_check(_provider):
             return None
 
-        with patch("wranglr.__main__.check_agy", side_effect=ok_check):
+        with patch("wranglr.__main__.check_provider", side_effect=ok_check):
             code, out, err = self._run_cli(["--doctor", "agy"])
         self.assertEqual(code, 0, err)
         self.assertIn("Agy returned a response", out)
+        with patch("wranglr.__main__.check_provider", side_effect=ok_check):
+            code, out, err = self._run_cli(["--doctor", "claude"])
+        self.assertEqual(code, 0, err)
+        self.assertIn("Claude returned a response", out)
 
         # --demo with native closes its in-memory store cleanly.
         demo_stores = []

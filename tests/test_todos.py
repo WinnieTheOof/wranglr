@@ -301,3 +301,4 @@ class TodoUITests(unittest.IsolatedAsyncioTestCase):
             await pilot.press("f4")
             options = self.app.screen.query_one(OptionList)
             self.assertTrue(options.get_option_at_index(3).disabled)
+            self.assertTrue(options.get_option_at_index(4).disabled)

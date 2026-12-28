@@ -51,15 +51,17 @@ pipx install .
 
 ## Quick start
 
-Install and sign in to at least one provider CLI (`codex`, `claude`, or `agy`).
+Install and sign in to at least one provider CLI (`codex`, `claude`, `agy`,
+or a [configured provider](#add-a-cli)).
 Verify what Wranglr finds on your `PATH`:
 
 ```sh
 wranglr --doctor
 ```
 
-To check Agy end to end with one short diagnostic prompt in a temporary
-directory, run `wranglr --doctor agy`.
+To check one provider end to end, run `wranglr --doctor PROVIDER`, for example
+`wranglr --doctor agy`. This sends one short diagnostic prompt in a temporary
+directory. A plain `--doctor` only lists executables.
 
 Launch Wranglr into a project by path or by fuzzy name (matching saved projects
 or repositories under `~` and common project directories like `~/Projects`,
@@ -157,10 +159,40 @@ sequential tasks or shared instructions, use normal chat.
 **Inspect a branch** by clicking its arrow or using the sidebar keys. **Enter**
 opens activity with status, model, instructions, tool events and reports. Press
 **Tab** in activity to step through the agents. A domain lead has its own
-question field. Each question starts a fresh call to that provider with the
-branch snapshot and recent follow-ups. The answer stays in that branch. These
-calls do not modify an in-flight prompt. **Esc** closes the view and cancels
+question field. A finished lead can answer in its own session. While it's
+working, questions use a separate snapshot so they can't change the active
+plan. The answer stays in that branch. **Esc** closes the view and cancels
 any pending question. Click a past task count to reopen that turn.
+
+### Agent sessions
+
+**F4 → Agent sessions** cycles through three modes per project.
+
+| Mode | What happens |
+| --- | --- |
+| Auto (default) | Keep ACP connections open, including Agy. Resume Claude and compatible CLIs by exact session ID. Built-in Codex stays ephemeral. |
+| Off | Start every call fresh with the relevant bounded context. Each CLI still controls its own logs. |
+| Disk | Use Auto and also let built-in Codex save transcripts for `exec resume`. Codex stores these files separately. Turning the option off doesn't delete them. |
+
+The project lead can continue through planning, worker reports and follow-ups.
+Each domain lead gets a private session for its own branch. A resumed lead
+receives the current roster, checklist and new task or reports without another
+copy of chat history. Look for **↻ Resumed** in activity.
+
+For a worker you expect to need again, use the same name on separate turns.
+For example, send `@agy/index: Review the indexing tests` and later
+`@agy/index: Recheck deletion coverage in tests/index.py`. The orchestrator can
+also name a top-level worker by adding `"session":"index"` to an object-form
+assignment. Names are local to the project and provider. Use each name at most
+once per batch. Unnamed workers, nested workers, isolated worktrees and quota
+transfers start fresh. Keep assignments self-contained in case a session expires.
+
+Wranglr retains up to eight idle sessions for ten minutes each. It drops them
+when you change leads, isolation or session mode, remove the project, or quit.
+It keeps handles in memory only. If a provider disconnects mid-task, Wranglr
+reports the failure and avoids replaying potentially completed edits. Session
+reuse can reduce startup and repeated input. Provider cache hits and billing
+depend on the model, matching context and cache lifetime.
 
 | Shortcut | Action |
 | --- | --- |
@@ -177,7 +209,7 @@ any pending question. Click a past task count to reopen that turn.
 | Space / e / d / a | Toggle, edit, delete a to-do or trigger Today helper. |
 | Space / + − | Toggle a branch or provider, or adjust worker slots in Swarm. |
 | F2 / F3 / Ctrl+B | Show or hide projects, swarm, or both sidebars. |
-| F4 | Configure handoffs, isolate workers or toggle XP (10 XP per delegated turn, 50 XP per level). |
+| F4 | Configure sessions and handoffs, isolate workers or toggle XP (10 XP per delegated turn, 50 XP per level). |
 | F5 | Refresh usage (in `--demo`, cycle simulated low/exhausted quota). |
 | Ctrl+P / Ctrl+R | Choose orchestrator / adjust provider slots. |
 | Ctrl+G | Inspect the latest swarm. |
@@ -207,8 +239,8 @@ calls are needed to poll usage.
    can trigger one retry on another provider. Ordinary errors stay on the
    original provider. Running calls are never killed to force a transfer.
 
-Automatic selection prefers providers with measured capacity above 5% and
-favors Agy for Codex work. A provider with unknown capacity is a last resort.
+Automatic selection chooses the enabled provider with the highest measured
+remaining capacity above 5%. A provider with unknown capacity is a last resort.
 The backup inherits the project directory, original assignment, bounded reports
 and recent tool labels. For a lead switch the history is reduced to the
 preceding exchange, up to 500 characters per field. A handoff starts a fresh
@@ -226,8 +258,8 @@ records the route. The configured project lead stays unchanged.
   also pipe its input JSON to `wranglr --claude-status` before rendering its
   usual output. The helper keeps only usage figures and reset times in the
   local state directory. Wranglr does not change Claude's configuration.
-- Custom provider commands have no built-in quota feed. A failed call with an
-  explicit quota error can still trigger a handoff.
+- Custom providers can supply a `usage_command` or compatible rate-limit events.
+  An explicit quota error can trigger a handoff even without a usage feed.
 
 ## Review worker edits in Git worktrees
 
@@ -253,11 +285,9 @@ removal of retained worktrees to you.
 - Use trusted directories and CLIs. Providers inherit your shell environment.
   Stopping a process does not revert edits or guarantee cancellation of remote
   work.
-- Codex uses ephemeral `exec` with workspace write access. Claude uses print
-  mode. Agy runs sandboxed with streaming JSON over stdin and stdout. Update
-  Agy if it doesn't support `--input-format stream-json`. Each CLI's own
-  permissions and billing apply. Interactive permission prompts are not
-  relayed.
+- Codex uses `exec` with workspace write access. Claude uses print mode.
+  Agy runs `agy acp --sandbox --stdio`. ACP tool permission requests appear in
+  the TUI and apply to one action. Each CLI's own permissions and billing apply.
 - A turn can run six assignments total across three top-level batches, with up
   to four concurrent delegated calls. Each domain lead may launch one batch of
   workers. A lead releases its slot while its workers run.
@@ -269,7 +299,7 @@ removal of retained worktrees to you.
   `$XDG_STATE_HOME`) stores chats, global Today items, project to-dos, branch
   questions, worker reports, recent activity and settings as plaintext. Drafts
   and queued messages stay in memory while switching projects. The main
-  orchestrator gets up to 8,000 characters of recent chat and up to 1,600
+  orchestrator gets up to 8,000 characters of recent chat on a fresh call and up to 1,600
   characters per direct report. Switching the orchestrator shares this context
   with the next provider. Providers may keep their own logs.
 
@@ -292,6 +322,38 @@ Commands run directly without a shell. The CLI should read a prompt from stdin,
 print its final answer to stdout, and return a nonzero exit code on failure.
 For CLIs that need a positional prompt, add `"{prompt}"` as a separate argument.
 Enable the provider in the roster or choose it as lead.
+
+For a custom-only roster, put `builtins = false` at the **top** of the TOML
+file, before any provider sections. Wranglr skips built-in discovery. Each
+configured ID can lead, delegate, work or serve as a backup.
+
+Use `protocol = "acp"` for an Agent Client Protocol v1 stdio server. Wranglr
+handles session setup, prompts, tool events and one-time permissions. Set any
+required sandbox flags in the command. Here are two example adapters.
+
+```toml
+[providers.studio]
+protocol = "acp"
+command = ["my-acp-server", "--stdio"]
+usage_command = ["my-quota-helper", "--json"]
+
+[providers.reviewer]
+protocol = "jsonl"
+command = ["my-agent", "--json"]
+resume_args = ["--json", "--resume", "{session}"]
+```
+
+The JSON Lines adapter accepts a final event like
+`{"type":"result","session_id":"abc","result":"All checks passed"}`.
+`resume_args` replaces **all** arguments after the executable when continuing,
+so repeat any required model or sandbox flags. Include `{session}` once as a
+separate argument. Without a usable ID or resume arguments the CLI starts fresh.
+Session storage depends on the CLI.
+
+An optional `usage_command` runs in a temporary directory on refresh. Supply a
+read-only command that prints a JSON object such as
+`{"five_hour":{"used_percentage":25},"seven_day":{"used_percentage":40}}`.
+Each window can include `resets_at` as a Unix timestamp or ISO date-time.
 
 An orchestrator must follow the supplied prompt and return either plain text or
 a JSON object like this when delegating. Wranglr validates the whole batch

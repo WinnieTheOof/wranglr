@@ -170,43 +170,13 @@ def parse_permission_request(params: dict) -> PermissionRequest:
 
 
 def choose_permission_outcome(options: tuple[dict, ...], allowed: bool) -> dict:
-    def option_id(opt: dict) -> str:
-        return _first_str(opt.get("optionId"), opt.get("id"))
-
-    def find_by_kind(*kinds: str) -> str:
-        for want in kinds:
-            for opt in options:
-                if _first_str(opt.get("kind")).lower() == want:
-                    oid = option_id(opt)
-                    if oid:
-                        return oid
-        return ""
-
-    def find_by_word(*words: str) -> str:
-        for opt in options:
-            haystack = " ".join(
-                _first_str(opt.get(k)) for k in ("kind", "optionId", "id", "name")
-            ).lower()
-            if any(word in haystack for word in words):
-                oid = option_id(opt)
-                if oid:
-                    return oid
-        return ""
-
-    if allowed:
-        chosen = find_by_kind("allow_once", "allow_always") or find_by_word("allow", "approve")
-        if not chosen:
-            for opt in options:
-                chosen = option_id(opt)
-                if chosen:
-                    break
-        if chosen:
-            return {"outcome": {"outcome": "selected", "optionId": chosen}}
-        return {"outcome": {"outcome": "cancelled"}}
-
-    chosen = find_by_kind("reject_once", "reject_always") or find_by_word("reject", "deny")
-    if chosen:
-        return {"outcome": {"outcome": "selected", "optionId": chosen}}
+    # The TUI asks about a single action. Never silently grant a sticky
+    # permission (or select an arbitrary option) in a long-lived session.
+    kind = "allow_once" if allowed else "reject_once"
+    for opt in options:
+        oid = _first_str(opt.get("optionId"), opt.get("id"))
+        if oid and _first_str(opt.get("kind"), oid).lower() == kind:
+            return {"outcome": {"outcome": "selected", "optionId": oid}}
     return {"outcome": {"outcome": "cancelled"}}
 
 
@@ -233,183 +203,190 @@ def _error_message(error) -> str:
     return str(error or "ACP request failed")
 
 
-async def run_acp(
-    proc: asyncio.subprocess.Process,
-    prompt: str,
-    cwd: Path,
-    *,
-    label: str,
-    max_output: int,
-    failure: Callable[[str], Exception],
-    quota_exc: type[Exception],
-    stop: Callable[[asyncio.subprocess.Process], Awaitable[None]],
-    activity: Callable[[str], None] = lambda _: None,
-    model: Callable[[str], None] = lambda _: None,
-    permit: PermissionHandler | None = None,
-) -> str:
-    next_id = 0
-    seen_model = ""
-    chunks: list[str] = []
-    output_size = 0
-    tool_labels: dict[str, str] = {}
-    tool_marks: dict[str, str] = {}
+class ACPConnection:
+    """One private stdio connection, with a fresh set of callbacks per prompt."""
 
-    stderr_task = asyncio.create_task(_read_stderr_tail(proc.stderr))
+    def __init__(self, proc: asyncio.subprocess.Process,
+                 stop: Callable[[asyncio.subprocess.Process], Awaitable[None]]):
+        self.proc = proc
+        self.stop = stop
+        self.stderr_task = asyncio.create_task(_read_stderr_tail(proc.stderr))
+        self.session_id = ""
+        self.next_id = 0
+        self.seen_model = ""
 
-    def report_model(payload) -> None:
-        nonlocal seen_model
-        name = extract_acp_model(payload)
-        if name and name != seen_model:
-            seen_model = name
-            model(name)
+    @property
+    def alive(self) -> bool:
+        return self.proc.returncode is None and not self.proc.stdout.at_eof() and not self.proc.stdin.is_closing()
 
-    async def send(payload: dict) -> None:
-        data = (json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n").encode()
+    async def close(self, graceful: bool = True) -> None:
+        proc = self.proc
+        proc.stdin.close()
         try:
-            proc.stdin.write(data)
-            await proc.stdin.drain()
-        except (BrokenPipeError, ConnectionResetError) as exc:
-            raise failure("closed ACP stdin unexpectedly.") from exc
-
-    def handle_update(params: dict) -> None:
-        nonlocal output_size
-        update = params.get("update") if isinstance(params.get("update"), dict) else {}
-        report_model(params)
-        report_model(update)
-        kind = update.get("sessionUpdate")
-        if kind == "agent_message_chunk":
-            text = _content_text(update.get("content"))
-            if text:
-                output_size += len(text.encode())
-                if output_size > max_output:
-                    raise failure("CLI output exceeded 2 MiB. Try a smaller task.")
-                chunks.append(text)
-        elif kind in ("tool_call", "tool_call_update"):
-            tool_id = _first_str(update.get("toolCallId"))
-            label_text = _activity_label(update, tool_labels.get(tool_id, ""))
-            if tool_id:
-                tool_labels[tool_id] = label_text
-            status = _first_str(update.get("status")).lower()
-            if status in ("completed", "done"):
-                mark = "✓ "
-            elif status in ("failed", "error", "cancelled", "rejected"):
-                mark = "× "
-            elif status in ("pending", "in_progress", "running") or kind == "tool_call":
-                mark = "› "
-            else:
-                return
-            if tool_id and tool_marks.get(tool_id) == mark:
-                return
-            if tool_id:
-                tool_marks[tool_id] = mark
-            activity(mark + label_text)
-
-    async def handle_request(msg: dict) -> None:
-        req_id = msg.get("id")
-        method = msg.get("method")
-        params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
-        if method == "session/request_permission":
-            request = parse_permission_request(params)
-            allowed = bool(await permit(request)) if permit is not None else False
-            outcome = choose_permission_outcome(request.options, allowed)
-            await send({"jsonrpc": "2.0", "id": req_id, "result": outcome})
-        else:
-            await send({
-                "jsonrpc": "2.0",
-                "id": req_id,
-                "error": {"code": -32601, "message": f"Unsupported client method: {method}"},
-            })
-
-    async def call(method: str, params: dict) -> dict:
-        nonlocal next_id
-        next_id += 1
-        req_id = next_id
-        await send({"jsonrpc": "2.0", "id": req_id, "method": method, "params": params})
-        while True:
-            line = await proc.stdout.readline()
-            if not line:
-                code = await proc.wait()
-                stderr = await stderr_task
-                if quota_error(stderr):
-                    raise quota_exc(f"{label} usage limit reached.")
-                detail = stderr[-600:] or "No final response. Check agy login and run wranglr --doctor agy."
-                reason = f"exited {code}" if code else "closed ACP connection"
-                raise failure(f"{reason}. {detail}".strip())
-            stripped = line.strip()
-            if not stripped:
-                continue
-            try:
-                msg = json.loads(stripped)
-            except ValueError as exc:
-                raise failure(f"ACP stream error: {exc}") from exc
-            if not isinstance(msg, dict):
-                continue
-            if "method" in msg:
-                if "id" in msg:
-                    await handle_request(msg)
-                elif msg.get("method") == "session/update":
-                    params_obj = msg.get("params")
-                    if isinstance(params_obj, dict):
-                        handle_update(params_obj)
-                continue
-            if msg.get("id") == req_id:
-                if "error" in msg and msg["error"] is not None:
-                    message = _error_message(msg["error"])
-                    if quota_error(message):
-                        raise quota_exc(f"{label} usage limit reached.")
-                    raise failure(message[:600])
-                result = msg.get("result")
-                return result if isinstance(result, dict) else {}
-
-    async def shutdown(graceful: bool) -> str:
-        if proc.stdin and not proc.stdin.is_closing():
-            proc.stdin.close()
-        if proc.returncode is None:
             if graceful:
-                try:
-                    await asyncio.wait_for(proc.wait(), timeout=SHUTDOWN_GRACE)
-                    if not proc.stdout.at_eof():
-                        await proc.stdout.read()
-                except TimeoutError:
-                    await stop(proc)
-            else:
-                await stop(proc)
-        if not stderr_task.done():
-            try:
-                await asyncio.wait_for(asyncio.shield(stderr_task), timeout=0.25)
-            except TimeoutError:
-                stderr_task.cancel()
-        results = await asyncio.gather(stderr_task, return_exceptions=True)
-        return results[0] if results and isinstance(results[0], str) else ""
+                async with asyncio.timeout(SHUTDOWN_GRACE):
+                    await proc.stdout.read()
+                    await proc.wait()
+                    await asyncio.shield(self.stderr_task)
+                return
+        except TimeoutError:
+            pass
+        finally:
+            # Release the stderr reader before stop() drains both pipes.
+            if not self.stderr_task.done():
+                self.stderr_task.cancel()
+            await asyncio.gather(self.stderr_task, return_exceptions=True)
+            if proc.returncode is None:
+                await self.stop(proc)
 
-    completed = False
-    try:
-        await call("initialize", {
-            "protocolVersion": 1,
-            "clientCapabilities": {},
-            "clientInfo": {"name": "wranglr", "version": "0.1"},
-        })
-        session = await call("session/new", {"cwd": str(cwd), "mcpServers": []})
-        report_model(session)
-        session_id = _first_str(session.get("sessionId"))
-        if not session_id:
-            raise failure("ACP session/new returned no sessionId.")
+    async def prompt(self, prompt: str, cwd: Path, *, label: str, max_output: int,
+                     failure: Callable[[str], Exception], quota_exc: type[Exception],
+                     activity: Callable[[str], None], model: Callable[[str], None],
+                     permit: PermissionHandler | None) -> str:
+        proc = self.proc
+        chunks: list[str] = []
+        output_size = 0
+        tool_labels: dict[str, str] = {}
+        tool_marks: dict[str, str] = {}
+
+        def report_model(payload) -> None:
+            name = extract_acp_model(payload)
+            if name and name != self.seen_model:
+                self.seen_model = name
+                model(name)
+
+        async def send(payload: dict) -> None:
+            data = (json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n").encode()
+            try:
+                proc.stdin.write(data)
+                await proc.stdin.drain()
+            except (BrokenPipeError, ConnectionResetError) as exc:
+                raise failure("closed ACP stdin unexpectedly.") from exc
+
+        def handle_update(params: dict) -> None:
+            nonlocal output_size
+            update = params.get("update") if isinstance(params.get("update"), dict) else {}
+            report_model(params)
+            report_model(update)
+            kind = update.get("sessionUpdate")
+            if kind == "agent_message_chunk":
+                text = _content_text(update.get("content"))
+                if text:
+                    output_size += len(text.encode())
+                    if output_size > max_output:
+                        raise failure("CLI output exceeded 2 MiB. Try a smaller task.")
+                    chunks.append(text)
+            elif kind in ("tool_call", "tool_call_update"):
+                tool_id = _first_str(update.get("toolCallId"))
+                label_text = _activity_label(update, tool_labels.get(tool_id, ""))
+                if tool_id:
+                    tool_labels[tool_id] = label_text
+                status = _first_str(update.get("status")).lower()
+                if status in ("completed", "done"):
+                    mark = "✓ "
+                elif status in ("failed", "error", "cancelled", "rejected"):
+                    mark = "× "
+                elif status in ("pending", "in_progress", "running") or kind == "tool_call":
+                    mark = "› "
+                else:
+                    return
+                if tool_id and tool_marks.get(tool_id) == mark:
+                    return
+                if tool_id:
+                    tool_marks[tool_id] = mark
+                activity(mark + label_text)
+
+        async def handle_request(msg: dict) -> None:
+            req_id = msg.get("id")
+            method = msg.get("method")
+            params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
+            if method == "session/request_permission":
+                request = parse_permission_request(params)
+                same_session = params.get("sessionId", self.session_id) == self.session_id
+                once = choose_permission_outcome(request.options, True)
+                can_permit = once["outcome"]["outcome"] == "selected"
+                if same_session and self.session_id and permit and can_permit and await permit(request):
+                    outcome = once
+                else:
+                    outcome = choose_permission_outcome(request.options, False)
+                await send({"jsonrpc": "2.0", "id": req_id, "result": outcome})
+            else:
+                await send({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": {"code": -32601, "message": f"Unsupported client method: {method}"},
+                })
+
+        async def call(method: str, params: dict) -> dict:
+            self.next_id += 1
+            req_id = self.next_id
+            await send({"jsonrpc": "2.0", "id": req_id, "method": method, "params": params})
+            while True:
+                try:
+                    line = await proc.stdout.readline()
+                except ValueError as exc:
+                    raise failure("ACP event exceeded 2 MiB.") from exc
+                if not line:
+                    code = await proc.wait()
+                    stderr = await asyncio.shield(self.stderr_task)
+                    if quota_error(stderr):
+                        raise quota_exc(f"{label} usage limit reached.")
+                    detail = stderr[-600:] or "No final response."
+                    reason = f"exited {code}" if code else "closed ACP connection"
+                    raise failure(f"{reason}. {detail}".strip())
+                stripped = line.strip()
+                if not stripped:
+                    continue
+                try:
+                    msg = json.loads(stripped)
+                except ValueError as exc:
+                    raise failure(f"ACP stream error: {exc}") from exc
+                if not isinstance(msg, dict):
+                    continue
+                if "method" in msg:
+                    if "id" in msg:
+                        await handle_request(msg)
+                    elif msg.get("method") == "session/update":
+                        params_obj = msg.get("params")
+                        if (isinstance(params_obj, dict)
+                                and params_obj.get("sessionId", self.session_id) == self.session_id):
+                            handle_update(params_obj)
+                    continue
+                if msg.get("id") == req_id:
+                    if "error" in msg and msg["error"] is not None:
+                        message = _error_message(msg["error"])
+                        if quota_error(message):
+                            raise quota_exc(f"{label} usage limit reached.")
+                        raise failure(message[:600])
+                    result = msg.get("result")
+                    return result if isinstance(result, dict) else {}
+
+        if not self.session_id:
+            await call("initialize", {
+                "protocolVersion": 1,
+                "clientCapabilities": {},
+                "clientInfo": {"name": "wranglr", "version": "0.1"},
+            })
+            session = await call("session/new", {"cwd": str(cwd), "mcpServers": []})
+            report_model(session)
+            self.session_id = _first_str(session.get("sessionId"))
+            if not self.session_id:
+                raise failure("ACP session/new returned no sessionId.")
+        elif self.seen_model:
+            model(self.seen_model)
         result = await call("session/prompt", {
-            "sessionId": session_id,
+            "sessionId": self.session_id,
             "prompt": [{"type": "text", "text": prompt}],
         })
         report_model(result)
         stop_reason = _first_str(result.get("stopReason")).lower()
         reply = "".join(chunks).strip()
+        if stop_reason and stop_reason != "end_turn":
+            raise failure(f"stopped ({stop_reason}).")
         if not reply:
-            stderr = await shutdown(graceful=True)
+            await self.close()
+            stderr = "" if self.stderr_task.cancelled() else self.stderr_task.result()
             if quota_error(stderr):
                 raise quota_exc(f"{label} usage limit reached.")
-            if stop_reason in ("refusal", "cancelled"):
-                raise failure(f"stopped ({stop_reason}).")
-            detail = stderr[-600:] or "No final response. Check agy login and run wranglr --doctor agy."
-            raise failure(f"returned no text. {detail}".strip())
-        completed = True
+            raise failure(f"returned no text. {stderr[-600:] or 'No final response.'}")
         return reply
-    finally:
-        await shutdown(graceful=completed)

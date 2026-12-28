@@ -15,7 +15,7 @@ from .engine import Engine, MAX_BATCH, SKILL, Runner
 from .providers import Provider, run_cli, short_model
 from .state import Job, Project, Store, Turn
 from .swarm import ProjectTodos, Projects, ProviderRow, Swarm
-from .usage import LOW, Usage, Window, read_usage
+from .usage import LOW, Usage, Window
 from .widgets import (
     COLORS, DIM, ICE, MINT, MUTED, PAPER, PEACH, RED, AddProject, Approval, Composer,
     Activity, Details, EditTodo, Handoff, JobView, Link, Picker, ProjectSwitcher,
@@ -41,7 +41,7 @@ class Wranglr(App):
         ("f3", "toggle('right')", "Swarm pane"),
         ("f4", "settings", "Settings"),
         ("f5", "usage", "Refresh usage"),
-        ("f6", "toggle_project_todos", "Project to-dos"),
+        Binding("f6", "toggle_project_todos", "Project to-dos", priority=True),
         ("ctrl+r", "roster", "Worker roster"),
         Binding("tab", "cycle(1)", "Next column", priority=True),
         Binding("shift+tab", "cycle(-1)", "Previous column", priority=True),
@@ -77,7 +77,7 @@ class Wranglr(App):
         for project in self.projects:
             if project.path == path:
                 return project
-        project = Project(path, next(iter(self.engine.available), "codex"))
+        project = Project(path, self.engine.default_lead)
         self.projects.append(project)
         return project
 
@@ -190,20 +190,8 @@ class Wranglr(App):
         self.run_worker(self.poll_usage())
 
     async def poll_usage(self):
-        async def poll(key: str, provider: Provider):
-            if not provider.command or not provider.streaming:
-                return
-            try:
-                snapshot = await read_usage(key, provider.command[0], self.store.directory)
-            except (OSError, EOFError, ValueError, TypeError, KeyError, AttributeError):
-                return
-            old = self.engine.usage.get(key)
-            if snapshot and (not old or snapshot.checked >= old.checked):
-                self.engine.usage[key] = snapshot
-                self.sync_roster()
-
         try:
-            await asyncio.gather(*(poll(k, p) for k, p in self.providers.items()))
+            await self.engine.poll_usage(self.store.directory, self.sync_roster)
         finally:
             self.polling = False
 
@@ -376,6 +364,12 @@ class Wranglr(App):
             elif index == 2:
                 self.action_usage()
             elif index == 3 and not project.active and not self.demo:
+                project.cycle_sessions()
+                self.engine.sessions.reset(project.path)
+                self.store.visit(project)
+                self.notify("Agent sessions · " + project.session_mode.title())
+            elif index == 4 and not project.active and not self.demo:
+                self.engine.sessions.reset(project.path)
                 project.isolate = not project.isolate
                 self.store.visit(project)
                 self.notify("Isolate workers " + ("on" if project.isolate else "off"))
@@ -384,13 +378,15 @@ class Wranglr(App):
         refresh = "Simulate Codex usage" if self.demo else "Refresh usage"
         items = [Option(f"Swarm XP            {state}"), Option(f"Quota handoffs      {mode}"),
                  Option(f"{refresh}    F5"),
+                 Option(f"Agent sessions       {project.session_mode.title()}",
+                        disabled=project.active or self.demo),
                  Option(f"Isolate workers     {'On' if project.isolate else 'Off'}",
                         disabled=project.active or self.demo)]
         isolation_note = ("Isolation requires a real project." if self.demo else
                           "Isolated workers use clean Git worktrees. Edits stay there for review.")
         self.push_screen(Picker("Settings", items, note=(
-            "Each successful delegated turn earns 10 XP. A level takes 50 XP. "
-            "Handoffs and isolation are saved per project. " + isolation_note)), choose)
+            "Agent sessions per project · Auto reuses leads and named workers. Off starts fresh. "
+            "Disk also saves Codex transcripts for resume. " + isolation_note)), choose)
 
     def configure_handoffs(self):
         project = self.current
@@ -721,6 +717,7 @@ class Wranglr(App):
                 self.notify("Cannot remove the last open project.", severity="warning")
                 return
             index = self.projects.index(project)
+            self.engine.sessions.reset(project.path)
             self.store.remove_project(project.path)
             self.projects.pop(index)
             self.unread.discard(project.path)
@@ -754,6 +751,8 @@ class Wranglr(App):
             options.append(Option(line, disabled=not provider.command))
         def choose(index):
             if index is not None:
+                if keys[index] != self.current.lead:
+                    self.engine.sessions.reset(self.current.path)
                 self.current.lead = keys[index]
                 self.store.visit(self.current)
                 self.redraw()
@@ -956,3 +955,4 @@ class Wranglr(App):
             if not task.cancelling():
                 task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
+        await self.engine.sessions.close()

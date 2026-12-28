@@ -54,6 +54,7 @@ class Stream:
         self.usage = usage
         self.on_model = model
         self.model = ""
+        self.session_id = ""
         self.limited = False
         self.text = ""
         self.error = ""
@@ -97,6 +98,12 @@ class Stream:
             self.agy(event)
             return
         kind = event.get("type")
+        # Only trust top-level session metadata. Tool output and assistant
+        # messages must never select the session to resume.
+        if kind == "thread.started":
+            self.session_id = _first_str(event.get("thread_id"))
+        elif kind == "result" or (kind == "system" and event.get("subtype") == "init"):
+            self.session_id = _first_str(event.get("session_id"), self.session_id)
         model_name = _first_str(
             event.get("model"),
             _nested_model(event, "init", "message", "thread", "turn", "item", "session"),

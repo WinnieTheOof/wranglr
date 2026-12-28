@@ -151,26 +151,40 @@ async def _rpc(proc, message):
     raise EOFError
 
 
-async def read_usage(key: str, binary: str, directory: Path) -> Usage | None:
+async def read_usage(key: str, binary: str, directory: Path, *,
+                     command: tuple[str, ...] = ()) -> Usage | None:
     """Poll installed CLI account commands in a neutral cwd, without reading credentials."""
     if key == "claude":
         cache = directory / "claude-usage.json"
         if not cache.is_file():
             return None
         return claude_usage(json.loads(cache.read_text()), cache.stat().st_mtime)
-    if key not in ("codex", "agy"):
+    if not command and key not in ("codex", "agy"):
         return None
-    args = ["app-server"] if key == "codex" else ["usage", "--json"]
+    argv = command or ((binary, "app-server") if key == "codex" else (binary, "usage", "--json"))
     with tempfile.TemporaryDirectory() as cwd:
         proc = await asyncio.create_subprocess_exec(
-            binary, *args, cwd=cwd, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+            *argv, cwd=cwd, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.DEVNULL, start_new_session=True, limit=1024 * 1024,
         )
         try:
             async with asyncio.timeout(12):
-                if key == "agy":
-                    output, _ = await proc.communicate()
-                    return agy_usage(json.loads(output))
+                if command or key == "agy":
+                    proc.stdin.close()
+                    output = bytearray()
+                    while chunk := await proc.stdout.read(65536):
+                        output += chunk
+                        if len(output) > 1024 * 1024:
+                            return None
+                    if await proc.wait():
+                        return None
+                    data = json.loads(output)
+                    if command:
+                        usage = claude_usage(data)
+                        if usage.five or usage.week:
+                            return Usage(usage.five, usage.week, "Custom usage command")
+                        return None
+                    return agy_usage(data)
                 client = {"name": "wranglr", "title": "Wranglr", "version": "0.1.0"}
                 await _rpc(proc, {"id": 1, "method": "initialize", "params": {"clientInfo": client}})
                 await _rpc(proc, {"method": "initialized", "params": {}})
@@ -181,9 +195,13 @@ async def read_usage(key: str, binary: str, directory: Path) -> Usage | None:
             if proc.returncode is None:
                 try:
                     os.killpg(proc.pid, signal.SIGTERM)
-                    await asyncio.wait_for(proc.wait(), 1)
+                    async with asyncio.timeout(1):
+                        while await proc.stdout.read(65536):
+                            pass
+                        await proc.wait()
                 except asyncio.TimeoutError:
                     os.killpg(proc.pid, signal.SIGKILL)
                 except ProcessLookupError:
                     pass
-                await proc.wait()
+                if proc.returncode is None:
+                    await proc.communicate()

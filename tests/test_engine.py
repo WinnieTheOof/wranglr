@@ -140,7 +140,7 @@ print(json.dumps({"type": "item.completed", "item": {"type": "agent_message", "t
         changed_events = []
         activity_calls = []
         providers = {
-            "codex": Provider("Codex", (sys.executable, "-c", script), streaming=True),
+            "codex": Provider("Codex", (sys.executable, "-c", script), protocol="jsonl"),
             "claude": Provider("Claude", ("fake",), model="claude-sonnet-4"),
         }
         self.engine = Engine(
@@ -283,7 +283,7 @@ send({'jsonrpc': '2.0', 'id': req['id'], 'result': {'stopReason': 'end_turn'}})
             agy = Path(tmp) / "agy"
             agy.write_text(f"#!{sys.executable}\n" + script)
             agy.chmod(0o700)
-            providers = {"agy": Provider("Agy", (str(agy), "acp", "--sandbox", "--stdio"), streaming=True)}
+            providers = {"agy": Provider("Agy", (str(agy), "acp", "--sandbox", "--stdio"), protocol="acp")}
             statuses = []
             seen_requests = []
 
@@ -298,6 +298,7 @@ send({'jsonrpc': '2.0', 'id': req['id'], 'result': {'stopReason': 'end_turn'}})
                 self.approve,
                 permit=permit,
             )
+            self.addAsyncCleanup(self.engine.sessions.close)
             turn = Turn("Push changes", "agy")
             self.project.turns.append(turn)
             await self.engine.execute(self.project, turn)

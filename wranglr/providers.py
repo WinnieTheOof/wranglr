@@ -1,7 +1,6 @@
 """Headless CLI adapters. Only local configuration chooses executables and flags."""
 
 import asyncio
-import json
 import os
 import re
 import shutil
@@ -9,18 +8,12 @@ import signal
 import subprocess
 import tomllib
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
-from .acp import PermissionHandler, PermissionRequest, run_acp
+from .acp import ACPConnection, PermissionHandler
 from .activity import Stream, quota_error
 
-BUILTINS = {
-    "codex": ("Codex", "exec", "--json", "--ephemeral", "--color", "never",
-              "--skip-git-repo-check", "--sandbox", "workspace-write", "-"),
-    "claude": ("Claude", "--print", "--verbose", "--output-format", "stream-json"),
-    "agy": ("Agy", "acp", "--sandbox", "--stdio"),
-}
 TIMEOUT = 15 * 60
 MAX_OUTPUT = 2 * 1024 * 1024
 
@@ -37,8 +30,47 @@ class QuotaExceeded(ProviderError):
 class Provider:
     label: str
     command: tuple[str, ...] = ()
-    streaming: bool = False
+    protocol: str = "plain"
     model: str = ""
+    usage_source: str = ""
+    usage_command: tuple[str, ...] = ()
+    resume_args: tuple[str, ...] = ()
+    # Alternate initial args for providers that need extra disk persistence.
+    disk_args: tuple[str, ...] = ()
+
+    def reusable(self, mode: str) -> bool:
+        if mode == "off" or (self.disk_args and mode != "disk"):
+            return False
+        return self.protocol == "acp" or bool(self.resume_args)
+
+
+_CODEX = ("exec", "--json", "--color", "never", "--skip-git-repo-check", "--sandbox", "workspace-write")
+_CLAUDE = ("--print", "--verbose", "--output-format", "stream-json")
+BUILTINS = {
+    "codex": Provider("Codex", ("codex", *_CODEX, "--ephemeral", "-"), "jsonl", usage_source="codex",
+                      disk_args=(*_CODEX, "-"), resume_args=(*_CODEX, "resume", "{session}", "-")),
+    "claude": Provider("Claude", ("claude", *_CLAUDE), "jsonl", usage_source="claude",
+                       resume_args=(*_CLAUDE, "--resume", "{session}")),
+    "agy": Provider("Agy", ("agy", "acp", "--sandbox", "--stdio"), "acp", usage_source="agy"),
+}
+
+
+@dataclass
+class Session:
+    """An ACP process or an exact CLI session handle. Never written to Wranglr's store."""
+
+    connection: ACPConnection | None = None
+    session_id: str = ""
+
+    @property
+    def alive(self) -> bool:
+        return self.connection.alive if self.connection else bool(self.session_id)
+
+    async def close(self):
+        if self.connection:
+            await self.connection.close()
+        self.connection = None
+        self.session_id = ""
 
 
 def extract_command_model(command) -> str:
@@ -89,14 +121,18 @@ def executable(name: str) -> str | None:
 
 
 def discover(config: Path) -> dict[str, Provider]:
+    settings = tomllib.loads(config.read_text()) if config.exists() else {}
+    builtins = settings.get("builtins", True)
+    if not isinstance(builtins, bool):
+        raise ValueError("Expected builtins to be true or false")
     providers = {}
-    for key, (label, *flags) in BUILTINS.items():
-        binary = executable(key)
-        command = (binary, *flags) if binary else ()
-        providers[key] = Provider(label, command, streaming=True, model=extract_command_model(command))
+    for key, provider in (BUILTINS if builtins else {}).items():
+        binary = executable(provider.command[0])
+        command = (binary, *provider.command[1:]) if binary else ()
+        providers[key] = replace(provider, command=command)
 
-    if config.exists():
-        entries = tomllib.loads(config.read_text()).get("providers", {})
+    if "providers" in settings:
+        entries = settings["providers"]
         if not isinstance(entries, dict):
             raise ValueError("Expected [providers.name] sections in providers.toml")
         for key, entry in entries.items():
@@ -112,9 +148,26 @@ def discover(config: Path) -> dict[str, Provider]:
             if not isinstance(model, str):
                 raise ValueError(f"Expected a string model for {key}")
             model = model.strip() or extract_command_model(argv)
+            protocol = entry.get("protocol", "plain")
+            if protocol not in ("plain", "jsonl", "acp"):
+                raise ValueError(f"Expected protocol plain, jsonl or acp for {key}")
+            if protocol == "acp" and "{prompt}" in argv:
+                raise ValueError(f"ACP uses stdio. Remove {{prompt}} from {key}")
+            resume = entry.get("resume_args", [])
+            if (not isinstance(resume, list) or not all(isinstance(s, str) for s in resume)
+                    or resume and (protocol != "jsonl" or resume.count("{session}") != 1)):
+                raise ValueError(f"Expected jsonl resume_args with one {{session}} argument for {key}")
+            usage = entry.get("usage_command", [])
+            if not isinstance(usage, list) or not all(isinstance(s, str) and s for s in usage):
+                raise ValueError(f"Expected a usage_command array for {key}")
+            if usage:
+                probe = shutil.which(os.path.expanduser(usage[0]))
+                usage = [os.path.abspath(probe), *usage[1:]] if probe else []
             binary = shutil.which(os.path.expanduser(argv[0]))
             providers[key] = Provider(label, (os.path.abspath(binary), *argv[1:]) if binary else (),
-                                      model=model)
+                                      protocol, model, usage_command=tuple(usage), resume_args=tuple(resume))
+    if not providers:
+        raise ValueError("Define at least one provider when builtins = false")
     return providers
 
 
@@ -155,14 +208,19 @@ async def run_cli(provider: Provider, prompt: str, cwd: Path, *,
                   usage: Callable[[dict], None] = lambda _: None,
                   model: Callable[[str], None] = lambda _: None,
                   permit: PermissionHandler | None = None,
-                  isolated: bool = False) -> str:
+                  isolated: bool = False, session: Session | None = None) -> str:
     if not provider.command:
         raise ProviderError(f"{provider.label} is unavailable. Check your PATH or switch with Ctrl+P.")
-    argv = [prompt if arg == "{prompt}" else arg for arg in provider.command]
-    acp = provider.streaming and len(provider.command) > 1 and provider.command[1] == "acp"
-    agy_stream = provider.streaming and "--input-format" in provider.command
-    agy = acp or agy_stream
-    use_stdin = acp or "{prompt}" not in provider.command
+    command = provider.command
+    if session and session.session_id:
+        command = (command[0], *(session.session_id if arg == "{session}" else arg
+                                for arg in provider.resume_args))
+    elif session and provider.disk_args:
+        command = (command[0], *provider.disk_args)
+    argv = [prompt if arg == "{prompt}" else arg for arg in command]
+    acp = provider.protocol == "acp"
+    agy = provider.usage_source == "agy"
+    use_stdin = "{prompt}" not in command
 
     def failure(message: str) -> ProviderError:
         hint = _agy_hint(message) if agy else ""
@@ -172,14 +230,34 @@ async def run_cli(provider: Provider, prompt: str, cwd: Path, *,
         if use_stdin:
             try:
                 # Keep the prompt out of argv and below Linux's per-argument size limit.
-                data = (json.dumps({"event": "user", "message": {"content": prompt}},
-                                   ensure_ascii=False) + "\n") if agy_stream else prompt
-                proc.stdin.write(data.encode())
+                proc.stdin.write(prompt.encode())
                 await proc.stdin.drain()
             except (BrokenPipeError, ConnectionResetError):
                 pass
             finally:
                 proc.stdin.close()
+
+    async def exchange(connection: ACPConnection) -> str:
+        completed = False
+        try:
+            async with asyncio.timeout(TIMEOUT):
+                reply = await connection.prompt(
+                    prompt, cwd, label=provider.label, max_output=MAX_OUTPUT,
+                    failure=failure, quota_exc=QuotaExceeded,
+                    activity=activity, model=model, permit=permit,
+                )
+            completed = True
+            return reply
+        except TimeoutError as exc:
+            raise ProviderError(f"{provider.label} timed out after {TIMEOUT // 60} minutes.") from exc
+        finally:
+            if session is None or not completed:
+                if session:
+                    session.connection = None
+                await connection.close(graceful=completed)
+
+    if session and session.connection:
+        return await exchange(session.connection)
 
     env = dict(os.environ, PWD=str(cwd))
     if isolated:
@@ -197,21 +275,18 @@ async def run_cli(provider: Provider, prompt: str, cwd: Path, *,
     except OSError as exc:
         raise ProviderError(f"Could not start {provider.label}: {exc}") from exc
     if acp:
-        try:
-            async with asyncio.timeout(TIMEOUT):
-                return await run_acp(
-                    proc, prompt, cwd,
-                    label=provider.label, max_output=MAX_OUTPUT,
-                    failure=failure, quota_exc=QuotaExceeded, stop=_stop,
-                    activity=activity, model=model, permit=permit,
-                )
-        except TimeoutError as exc:
-            raise ProviderError(f"{provider.label} timed out after {TIMEOUT // 60} minutes.") from exc
+        connection = ACPConnection(proc, _stop)
+        if session:
+            session.connection = connection
+        return await exchange(connection)
+
+    stream = Stream(activity, usage, model)
+
     async def output() -> str:
-        if not provider.streaming:
+        if provider.protocol == "plain":
             return await _read(proc.stdout)
         try:
-            return await Stream(activity, usage, model).read(proc.stdout)
+            return await stream.read(proc.stdout)
         except (ValueError, TypeError, AttributeError) as exc:
             if quota_error(str(exc)):
                 raise QuotaExceeded(f"{provider.label} usage limit reached.") from exc
@@ -240,4 +315,6 @@ async def run_cli(provider: Provider, prompt: str, cwd: Path, *,
         if agy and not detail:
             detail = "No final response. Check agy login and run wranglr --doctor agy."
         raise failure(f"{reason}. {detail}".strip())
+    if session and re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,255}", stream.session_id):
+        session.session_id = stream.session_id
     return stdout

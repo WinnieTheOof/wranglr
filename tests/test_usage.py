@@ -58,7 +58,7 @@ class UsageTests(unittest.IsolatedAsyncioTestCase):
     async def test_provider_errors_classified_only_on_failure(self):
         def cli(event):
             data = json.dumps(event)
-            return Provider("test", (sys.executable, "-c", f"print({data!r})"), streaming=True)
+            return Provider("test", (sys.executable, "-c", f"print({data!r})"), protocol="jsonl")
         for event in [
             {"type": "turn.failed", "error": {"codexErrorInfo": "usageLimitExceeded"}},
             {"type": "result", "is_error": True, "result": "You've hit your usage limit"},
@@ -96,8 +96,8 @@ class RoutingTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_permission_once_per_turn_with_lead_and_multiple_jobs(self):
         turn = await self.execute("@codex: A\n@codex: B")
-        self.assertEqual(["agy", "agy", "agy"], self.labels())
-        self.assertEqual("agy", turn.lead)
+        self.assertEqual(["claude", "claude", "claude"], self.labels())
+        self.assertEqual("claude", turn.lead)
         self.assertEqual("codex", turn.handoff_from)
         self.assertEqual("codex", self.project.lead)
         self.assertEqual(1, self.authorize.await_count)
@@ -120,8 +120,8 @@ class RoutingTests(unittest.IsolatedAsyncioTestCase):
         plan = {"tasks": [["codex", "normal", "N"], ["codex", "important", "I", "worker", "high"]]}
         self.run_cli.side_effect = [json.dumps(plan), "priority report", "routine report", "Done"]
         turn = await self.execute()
-        self.assertEqual(["claude", "agy", "codex", "claude"], self.labels())
-        self.assertEqual(["codex", "agy"], [job.provider for job in turn.jobs])
+        self.assertEqual(["claude", "claude", "codex", "claude"], self.labels())
+        self.assertEqual(["codex", "claude"], [job.provider for job in turn.jobs])
         self.assertEqual("Done", turn.reply)
         self.authorize.assert_not_awaited()
 
@@ -147,7 +147,7 @@ class RoutingTests(unittest.IsolatedAsyncioTestCase):
         self.run_cli.side_effect = QuotaExceeded("out")
         turn = await self.execute()
         self.assertEqual("failed", turn.status)
-        self.assertEqual(["codex", "agy"], self.labels())
+        self.assertEqual(["codex", "claude"], self.labels())
 
     async def test_do_not_retry_an_ordinary_failure(self):
         self.engine.usage.clear()

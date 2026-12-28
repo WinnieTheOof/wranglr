@@ -27,6 +27,15 @@ class InterfaceTests(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(app.store.close)
         return app
 
+    async def test_f4_session_choice_is_per_project_and_codex_disk_is_opt_in(self):
+        app = self.make_app(AsyncMock())
+        async with app.run_test(size=(128, 36)) as pilot:
+            self.assertEqual("auto", app.current.session_mode)
+            for mode in ("off", "disk", "auto"):
+                await pilot.press("f4", "end", "up", "enter")
+                self.assertEqual(mode, app.current.session_mode)
+                self.assertEqual(mode, app.store.projects()[0].session_mode)
+
     async def test_switch_while_running_and_restore_drafts(self):
         release = asyncio.Event()
         async def hold(*args):
@@ -475,6 +484,7 @@ class InterfaceTests(unittest.IsolatedAsyncioTestCase):
 
             app.current.enqueue("Clear me")
             app.update_queue_bar()
+            await pilot.pause()  # Wait for the newly visible bar to have a click target.
             await pilot.click("#queue-bar")
             self.assertIsInstance(app.screen, QueueDialog)
             await pilot.press("c")

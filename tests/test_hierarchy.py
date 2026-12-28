@@ -153,7 +153,7 @@ class HierarchyTests(unittest.IsolatedAsyncioTestCase):
 class StreamTests(unittest.IsolatedAsyncioTestCase):
     async def stream(self, events):
         data = "\n".join(map(json.dumps, events))
-        provider = Provider("fake", (sys.executable, "-c", f"print({data!r})"), streaming=True)
+        provider = Provider("fake", (sys.executable, "-c", f"print({data!r})"), protocol="jsonl")
         actions = []
         output = await run_cli(provider, "", Path.cwd(), activity=actions.append)
         return actions, output

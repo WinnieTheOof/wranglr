@@ -51,7 +51,7 @@ DEMO_MODELS = {
 
 
 def demo_data():
-    providers = {k: Provider(v[0], ("demo",), model=DEMO_MODELS[k]) for k, v in BUILTINS.items()}
+    providers = {k: Provider(v.label, ("demo",), model=DEMO_MODELS[k]) for k, v in BUILTINS.items()}
     store = Store()
     store.save_global_todos([
         Todo("Review pull requests"),

@@ -261,7 +261,7 @@ int options(App *a) {
     case OPEN: return count(a->matches);
     case SWITCH: return a->switch_rows->len+1;
     case LEAD: return a->providers->len;
-    case SETTINGS: return 5;
+    case SETTINGS: return 6;
     case DELETE_GLOBAL_TODO: case DELETE_PROJECT_TODO: case REMOVE_PROJECT: return 2;
     case QUEUE: return count(queue_items(a));
     case POLICY: return 3+a->providers->len;
@@ -328,6 +328,7 @@ static void choose(App *a) {
         if (i == 2) show(a,SKILL);
         if (i == 3) { command(a,"refresh",NULL,0); show(a,NONE); }
         if (i == 4) command(a,"isolate",NULL,0);
+        if (i == 5) command(a,"sessions",NULL,0);
         return;
     case POLICY: {
         g_autofree char *target = g_strconcat("to:",str(provider(a,i-3),"key"),NULL);

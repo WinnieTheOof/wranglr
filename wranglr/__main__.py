@@ -17,20 +17,18 @@ def data_dir(root: Path, filename: str) -> Path:
     return old if (old / filename).exists() and not (new / filename).exists() else new
 
 
-async def check_agy(provider):
+async def check_provider(provider):
     if not provider.command:
-        raise ProviderError("Agy unavailable. Check that agy --help works on your PATH.")
-    if not provider.streaming:
-        raise ProviderError("A custom [providers.agy] command overrides the built-in adapter.")
+        raise ProviderError(f"{provider.label} unavailable. Check your PATH.")
     with tempfile.TemporaryDirectory() as workdir:
         try:
             async with asyncio.timeout(60):
                 reply = await run_cli(provider, "Reply with exactly wranglr-ok. Use no tools, files or external actions.",
                                       Path(workdir))
                 if "wranglr-ok" not in reply.lower():
-                    raise ProviderError("Agy responded without the expected diagnostic text. Check agy in a terminal.")
+                    raise ProviderError(f"{provider.label} responded without the expected diagnostic text.")
         except TimeoutError as exc:
-            raise ProviderError("Agy timed out after 60 seconds. Check your connection and agy login.") from exc
+            raise ProviderError(f"{provider.label} timed out after 60 seconds.") from exc
 
 
 COMMON_PROJECT_DIRS = ("Projects", "projects", "src", "code", "dev", "work", "repos", "workspace")
@@ -122,13 +120,9 @@ def resolve_project(project: Path, store: Store) -> Path:
         if not project.is_absolute() and not raw.startswith("~") and ".." not in project.parts:
             home = Path.home()
             candidates: list[Path] = []
-            seen_candidates: set[Path] = set()
             for candidate in (home / project, *(home / folder / project for folder in COMMON_PROJECT_DIRS)):
-                if candidate.is_dir():
-                    resolved = candidate.resolve()
-                    if resolved not in seen_candidates:
-                        seen_candidates.add(resolved)
-                        candidates.append(resolved)
+                if candidate.is_dir() and not any(candidate.samefile(p) for p in candidates):
+                    candidates.append(candidate.resolve())
             if len(candidates) == 1:
                 return candidates[0]
             if len(candidates) > 1:
@@ -143,8 +137,8 @@ def main(native=None, argv=None):
     parser.add_argument("--herdr", action="store_true", help="start or reattach to a persistent Herdr Core terminal")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--demo", action="store_true", help="open a simulated offline workspace")
-    mode.add_argument("--doctor", nargs="?", const="all", choices=("all", "agy"),
-                      help="list provider executables, or add agy to send one small diagnostic prompt")
+    mode.add_argument("--doctor", nargs="?", const="all", metavar="PROVIDER",
+                      help="list provider executables, or specify an ID to send one small diagnostic prompt")
     mode.add_argument("--claude-status", action="store_true", help="read Claude status-line quota JSON from stdin")
     mode.add_argument("-l", "--list", action="store_true", help="list saved projects")
     args = parser.parse_args(argv)
@@ -187,12 +181,15 @@ def main(native=None, argv=None):
             providers = discover(config / "providers.toml")
         except (ValueError, OSError) as exc:
             parser.error(f"Cannot load providers.toml: {exc}")
-        if args.doctor == "agy":
+        if args.doctor and args.doctor != "all":
+            if args.doctor not in providers:
+                parser.error(f"Unknown provider {args.doctor!r}. Run wranglr --doctor to list providers.")
+            provider = providers[args.doctor]
             try:
-                asyncio.run(check_agy(providers["agy"]))
+                asyncio.run(check_provider(provider))
             except ProviderError as exc:
                 parser.exit(1, f"{exc}\n")
-            print("Agy returned a response through Wranglr.")
+            print(f"{provider.label} returned a response through Wranglr.")
             return
         if args.doctor:
             for name, provider in providers.items():

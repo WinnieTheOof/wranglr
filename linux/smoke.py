@@ -165,55 +165,57 @@ send({"jsonrpc": "2.0", "id": sess["id"], "result": {
     "sessionId": "smoke-sess",
     "configOptions": [{"id": "model", "category": "model", "currentValue": "models/gemini-2.5-pro"}],
 }})
-req = recv()
-prompt = req["params"]["prompt"][0]["text"]
-request = json.loads(prompt.splitlines()[-1])
-if request.get("request") == "Improve the experience":
-    if not request["history"]:
-        raise SystemExit("Expected project history and the current request")
+while req := recv():
+    assert req["method"] == "session/prompt" and req["params"]["sessionId"] == "smoke-sess"
+    prompt = req["params"]["prompt"][0]["text"]
+    request = json.loads(prompt.splitlines()[-1])
+    if request.get("request") == "Improve the experience":
+        if not request["history"]:
+            raise SystemExit("Expected project history and the current request")
+        send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "smoke-sess", "update": {
+            "sessionUpdate": "tool_call", "toolCallId": "t1", "kind": "read", "status": "completed",
+            "locations": [{"path": "README.md"}],
+        }}})
+        send({"jsonrpc": "2.0", "id": 7, "method": "session/request_permission", "params": {
+            "sessionId": "smoke-sess",
+            "toolCall": {
+                "toolCallId": "t2",
+                "title": "Run command",
+                "kind": "execute",
+                "rawInput": {"CommandLine": "git push origin main"},
+            },
+            "options": [
+                {"optionId": "allow_once", "kind": "allow_once", "name": "Allow once"},
+                {"optionId": "reject_once", "kind": "reject_once", "name": "Deny"},
+            ],
+        }})
+        perm = recv()
+        choice = perm["result"]["outcome"]["optionId"]
+        text = "Agy answered successfully" if choice == "allow_once" else "Agy tool declined"
+    elif request.get("request") == "Decline this tool":
+        assert req["id"] > 3 and "history" not in request
+        send({"jsonrpc": "2.0", "id": 8, "method": "session/request_permission", "params": {
+            "sessionId": "smoke-sess",
+            "toolCall": {
+                "toolCallId": "t3",
+                "title": "Delete file",
+                "kind": "delete",
+                "locations": [{"path": "danger.txt"}],
+            },
+            "options": [
+                {"optionId": "allow_once", "kind": "allow_once", "name": "Allow once"},
+                {"optionId": "reject_once", "kind": "reject_once", "name": "Deny"},
+            ],
+        }})
+        perm = recv()
+        choice = perm["result"]["outcome"]["optionId"]
+        text = "Agy declined cleanly" if choice == "reject_once" else "Unexpected allow"
+    else:
+        text = "Agy fallback"
     send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "smoke-sess", "update": {
-        "sessionUpdate": "tool_call", "toolCallId": "t1", "kind": "read", "status": "completed",
-        "locations": [{"path": "README.md"}],
+        "sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": text},
     }}})
-    send({"jsonrpc": "2.0", "id": 7, "method": "session/request_permission", "params": {
-        "sessionId": "smoke-sess",
-        "toolCall": {
-            "toolCallId": "t2",
-            "title": "Run command",
-            "kind": "execute",
-            "rawInput": {"CommandLine": "git push origin main"},
-        },
-        "options": [
-            {"optionId": "allow_once", "kind": "allow_once", "name": "Allow once"},
-            {"optionId": "reject_once", "kind": "reject_once", "name": "Deny"},
-        ],
-    }})
-    perm = recv()
-    choice = perm["result"]["outcome"]["optionId"]
-    text = "Agy answered successfully" if choice == "allow_once" else "Agy tool declined"
-elif request.get("request") == "Decline this tool":
-    send({"jsonrpc": "2.0", "id": 8, "method": "session/request_permission", "params": {
-        "sessionId": "smoke-sess",
-        "toolCall": {
-            "toolCallId": "t3",
-            "title": "Delete file",
-            "kind": "delete",
-            "locations": [{"path": "danger.txt"}],
-        },
-        "options": [
-            {"optionId": "allow_once", "kind": "allow_once", "name": "Allow once"},
-            {"optionId": "reject_once", "kind": "reject_once", "name": "Deny"},
-        ],
-    }})
-    perm = recv()
-    choice = perm["result"]["outcome"]["optionId"]
-    text = "Agy declined cleanly" if choice == "reject_once" else "Unexpected allow"
-else:
-    text = "Agy fallback"
-send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "smoke-sess", "update": {
-    "sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": text},
-}}})
-send({"jsonrpc": "2.0", "id": req["id"], "result": {"stopReason": "end_turn"}})
+    send({"jsonrpc": "2.0", "id": req["id"], "result": {"stopReason": "end_turn"}})
 ''')
     agy.chmod(0o700)
     term = Terminal(str(root), root=root)
@@ -235,6 +237,12 @@ send({"jsonrpc": "2.0", "id": req["id"], "result": {"stopReason": "end_turn"}})
     term.expect("danger.txt")
     term.send("\x1b")  # Esc declines tool permission inline.
     term.expect("Agy declined cleanly")
+    term.send("\x1bOS")
+    term.expect("Agent sessions")
+    term.send("k")
+    term.expect("Disk also saves Codex transcripts")
+    term.send("\r")
+    term.expect("off")
     term.quit()
     print("OK · Agy ACP adapter, model extraction, and live Ctrl+Y / Esc tool permission relay")
 

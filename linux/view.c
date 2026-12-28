@@ -642,6 +642,8 @@ static char *option(App *a, int i) {
         if (i==1) return g_strdup_printf("Show XP              %s",num(a->state,"xp")?"on":"off");
         if (i==4) return g_strdup_printf("Isolate workers      %s",num(a->state,"demo")?"real projects only":
                                           num(a->state,"isolate")?"on · Git worktrees":"off");
+        if (i==5) return g_strdup_printf("Agent sessions        %s",num(a->state,"demo")?"real projects only":
+                                          str(a->state,"sessions"));
         return g_strdup(i==2?"Brief replies        Read preset  ›":"Refresh usage        F5");
     }
     const char *modes[]={"Ask before switching","Off","Automatic · best available"};
@@ -795,6 +797,8 @@ static void draw_dialog(App *a, Json *request) {
         hint="↑ ↓  Move     Enter  Choose     Esc  Back";
         if (a->dialog==SETTINGS && a->choice==4)
             hint="Clean Git worktrees · edits stay there for review";
+        if (a->dialog==SETTINGS && a->choice==5)
+            hint="Auto · Off · Disk also saves Codex transcripts";
     } else {
         g_autoptr(GArray) lines=lines_new();
         if (request) {

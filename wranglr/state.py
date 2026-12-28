@@ -6,6 +6,8 @@ import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
+SESSION_MODES = ("auto", "off", "disk")
+
 
 @dataclass
 class Job:
@@ -24,6 +26,7 @@ class Job:
     messages: list[dict[str, str]] = field(default_factory=list)
     worktree: str = ""
     model: str = ""
+    worker_name: str = ""
 
     @classmethod
     def load(cls, data: dict) -> "Job":
@@ -109,6 +112,10 @@ class Project:
     todos: list[Todo] = field(default_factory=list)
     isolate: bool = False
     queue: list[str] = field(default_factory=list)
+    session_mode: str = "auto"
+
+    def cycle_sessions(self) -> None:
+        self.session_mode = SESSION_MODES[(SESSION_MODES.index(self.session_mode) + 1) % len(SESSION_MODES)]
 
     def update_todo(self, action: str, index: int = -1, text: str = "") -> None:
         update_todo_list(self.todos, action, index, text)
@@ -190,7 +197,7 @@ class Store:
 
     def visit(self, project: Project) -> None:
         with self.db:
-            preferences = {"handoff": project.handoff, "roster": project.roster,
+            preferences = {"handoff": project.handoff, "roster": project.roster, "sessions": project.session_mode,
                            "isolate": project.isolate, "todos": [asdict(t) for t in project.todos]}
             self.db.executemany("INSERT OR REPLACE INTO settings VALUES (?,?)",
                                 [(f"{key}:{project.path}", json.dumps(value))
@@ -205,7 +212,7 @@ class Store:
             row = self.db.execute("DELETE FROM projects WHERE path=?", (str(path),))
             self.db.execute("DELETE FROM turns WHERE project=?", (str(path),))
             self.db.executemany("DELETE FROM settings WHERE key=?",
-                                [(f"{key}:{path}",) for key in ("handoff", "roster", "isolate", "todos")])
+                                [(f"{key}:{path}",) for key in ("handoff", "roster", "isolate", "todos", "sessions")])
             return row.rowcount > 0
 
     def save(self, project: Project, turn: Turn) -> None:
@@ -226,7 +233,8 @@ class Store:
                                     roster=self.setting("roster:" + path),
                                     handoff=self.setting("handoff:" + path, "ask"),
                                     todos=[Todo(**t) for t in self.setting("todos:" + path, [])],
-                                    isolate=self.setting("isolate:" + path, False)))
+                                    isolate=self.setting("isolate:" + path, False),
+                                    session_mode=self.setting("sessions:" + path, "auto")))
         return projects
 
     def close(self) -> None:

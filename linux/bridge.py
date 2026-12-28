@@ -15,7 +15,7 @@ from wranglr.engine import Engine, MAX_BATCH, SKILL
 from wranglr.projects import discover_projects, resolve_directory, search_projects, shorten_path
 from wranglr.providers import ProviderError, run_cli, short_model
 from wranglr.state import Project, Turn
-from wranglr.usage import Usage, Window, read_usage
+from wranglr.usage import Usage, Window
 
 
 def emit(**data):
@@ -48,7 +48,7 @@ class Session:
     def select(self, path):
         project = next((p for p in self.projects if p.path == path), None)
         if project is None:
-            project = Project(path, next(iter(self.engine.available), "codex"))
+            project = Project(path, self.engine.default_lead)
             self.projects.append(project)
         self.current = project
         self.store.visit(project)
@@ -111,7 +111,7 @@ class Session:
         emit(event="state", demo=self.demo, projects=projects, selected=self.projects.index(p),
              todos=[asdict(t) for t in p.todos],
              global_todos=[asdict(t) for t in self.store.global_todos()],
-             queue=list(p.queue), isolate=p.isolate,
+             queue=list(p.queue), isolate=p.isolate, sessions=p.session_mode,
              lead=p.lead, policy=p.handoff, providers=providers, xp=self.store.setting("xp", False),
              turns=[self.serialize_turn(t) for t in p.turns], asking=("ask", p.path) in self.tasks)
 
@@ -207,20 +207,9 @@ class Session:
             self.dirty.set()
 
     async def usage(self):
-        async def poll(key, provider):
-            if not provider.command or not provider.streaming:
-                return
-            try:
-                data = await read_usage(key, provider.command[0], self.store.directory)
-            except (OSError, EOFError, ValueError, TypeError, KeyError, AttributeError):
-                return
-            if data and (key not in self.engine.usage or data.checked >= self.engine.usage[key].checked):
-                self.engine.usage[key] = data
-                self.dirty.set()
-
         while True:
             self.refresh.clear()
-            await asyncio.gather(*(poll(k, p) for k, p in self.engine.providers.items()))
+            await self.engine.poll_usage(self.store.directory, self.dirty.set)
             try:
                 await asyncio.wait_for(self.refresh.wait(), 180)
             except TimeoutError:
@@ -276,6 +265,7 @@ class Session:
             target = self.projects[index]
             if target.active or ("ask", target.path) in self.tasks:
                 raise ValueError("Wait for this project to finish before removing it.")
+            self.engine.sessions.reset(target.path)
             self.store.remove_project(target.path)
             self.projects.pop(index)
             self.unread.discard(target.path)
@@ -334,13 +324,17 @@ class Session:
                 left = self.engine.usage["codex"].remaining()[0]
                 self.engine.usage["codex"] = Usage(Window({18: 4, 4: 0}.get(left, 18)), Window(62))
             self.refresh.set()
-        elif op in ("slot", "lead", "policy", "isolate"):
+        elif op in ("slot", "lead", "policy", "isolate", "sessions"):
             if p.active:
                 raise ValueError("Wait for this turn to finish before changing providers.")
-            if op == "isolate":
+            if op in ("isolate", "sessions"):
                 if self.demo:
-                    raise ValueError("Worker isolation needs a real project.")
-                p.isolate = not p.isolate
+                    raise ValueError("This setting needs a real project.")
+                self.engine.sessions.reset(p.path)
+                if op == "isolate":
+                    p.isolate = not p.isolate
+                else:
+                    p.cycle_sessions()
             elif op == "policy":
                 if arg not in ("ask", "auto", "off") and arg not in {"to:" + k for k in p.slots}:
                     raise ValueError("Choose an enabled provider.")
@@ -348,6 +342,8 @@ class Session:
             elif arg not in self.engine.available:
                 raise ValueError("Provider unavailable.")
             elif op == "lead":
+                if p.lead != arg:
+                    self.engine.sessions.reset(p.path)
                 p.lead = arg
             else:
                 slots = p.slots.copy()
@@ -390,6 +386,7 @@ class Session:
             for task in tasks:
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
+            await self.engine.sessions.close()
 
 
 def serve(store, providers, path, usage):
