@@ -1,7 +1,7 @@
 # Build locally with makepkg -si from the repository root.
 pkgname=wranglr
 pkgver=0.1.0
-pkgrel=1
+pkgrel=2
 pkgdesc='One terminal conversation per project for orchestrating CLI agents'
 arch=('x86_64' 'aarch64')
 url='https://github.com/WinnieTheOof/wranglr'

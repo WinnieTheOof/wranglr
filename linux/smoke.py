@@ -120,3 +120,39 @@ with tempfile.TemporaryDirectory() as home:
     term.expect("offline-report")
     term.quit()
     print("OK · local provider, Unicode paste and restored chat")
+
+    # Use the actual provider discovery + CLI adapter. One agent has already
+    # answered here, so switching the lead exercises the persisted project too.
+    agy = root / "tools/agy"
+    agy.write_text("#!" + sys.executable + "\n" + r'''
+import json
+import sys
+if "--help" in sys.argv:
+    raise SystemExit(0)
+if "usage" in sys.argv:
+    print("{}")
+    raise SystemExit(0)
+if "--input-format" in sys.argv:
+    prompt = json.loads(sys.stdin.readline())["message"]["content"]
+else:
+    prompt = sys.argv[-1]
+request = json.loads(prompt.splitlines()[-1])
+if request.get("request") != "Improve the experience" or not request["history"]:
+    raise SystemExit("Expected project history and the current request")
+print(json.dumps({"event":"init", "init":{}}))
+print(json.dumps({"event":"step_update", "step_update":{
+    "step_type":"tool", "step_index":2, "state":"DONE", "tool_name":"read_file"}}))
+print(json.dumps({"event":"result", "result":{
+    "status":"SUCCESS", "response":"Agy answered successfully", "num_turns":1}}))
+''')
+    agy.chmod(0o700)
+    term = Terminal(str(root), root=root)
+    term.expect("offline-report")
+    term.send("\x10")
+    term.expect("Choose orchestrator")
+    term.send("j\r")
+    term.expect("Agy ▾")
+    term.send("Improve the experience\r")
+    term.expect("Agy answered successfully")
+    term.quit()
+    print("OK · switching orchestrator to Agy and reading its final response")

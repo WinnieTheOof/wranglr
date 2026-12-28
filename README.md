@@ -45,8 +45,9 @@ low Codex quota, then send `@codex: Check the index` and approve a handoff to
 Agy with **Ctrl+Y**. In the demo F5 cycles between 4%, 0% and 18% remaining.
 
 For real work, install and sign in to at least one provider CLI separately.
-The doctor command lists the executables Wranglr found. It does not check login
-status, model access or available credits.
+`--doctor` lists the executables Wranglr found. To check Agy end to end,
+run `./bin/wranglr --doctor agy`. This sends one short diagnostic prompt
+in a temporary directory through the same adapter the chat uses.
 
 ```sh
 ./bin/wranglr --doctor
@@ -162,8 +163,9 @@ The swarm records the route. The configured project lead stays unchanged.
   across files, but there is no isolation between workers. Stopping a process
   does not revert edits or guarantee cancellation of remote work.
 - Codex uses ephemeral `exec` with workspace write access. Claude uses print
-  mode. Agy uses sandboxed print mode with a prompt argument, which may be
-  visible in local process listings. Each CLI's own permissions and billing
+  mode. Agy runs sandboxed with streaming JSON over stdin and stdout.
+  Update Agy if it doesn't support `--input-format stream-json`.
+  Each CLI's own permissions and billing
   apply. Interactive permission prompts are not relayed.
 - A turn can run six assignments total across three top-level batches, with
   up to four concurrent delegated calls. Each domain lead may launch one

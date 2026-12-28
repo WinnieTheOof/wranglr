@@ -1,6 +1,7 @@
 """Headless CLI adapters. Only local configuration chooses executables and flags."""
 
 import asyncio
+import json
 import os
 import re
 import shutil
@@ -17,7 +18,8 @@ BUILTINS = {
     "codex": ("Codex", "exec", "--json", "--ephemeral", "--color", "never",
               "--skip-git-repo-check", "--sandbox", "workspace-write", "-"),
     "claude": ("Claude", "--print", "--verbose", "--output-format", "stream-json"),
-    "agy": ("Agy", "--sandbox", "--disable-slash-commands", "--output-format", "stream-json", "--print", "{prompt}"),
+    "agy": ("Agy", "--sandbox", "--disable-slash-commands",
+            "--input-format", "stream-json", "--output-format", "stream-json"),
 }
 TIMEOUT = 15 * 60
 MAX_OUTPUT = 2 * 1024 * 1024
@@ -102,6 +104,16 @@ async def _stop(proc: asyncio.subprocess.Process) -> None:
     await asyncio.gather(proc.stdout.read(), proc.stderr.read(), proc.wait())
 
 
+def _agy_hint(message: str) -> str:
+    if re.search(r"authenticat(?:ion required|e|ion failed)|not logged in|sign in|invalid_grant", message, re.I):
+        return "Run agy login in a terminal, then retry."
+    if re.search(r"sandbox|bubblewrap|bwrap|operation not permitted", message, re.I):
+        return "Check agy --sandbox in a terminal on this machine."
+    if re.search(r"unknown flag|flag provided but not defined|input-format", message, re.I):
+        return "Update Antigravity CLI to a version with stream-json input."
+    return ""
+
+
 async def run_cli(provider: Provider, prompt: str, cwd: Path, *,
                   activity: Callable[[str], None] = lambda _: None,
                   usage: Callable[[dict], None] = lambda _: None) -> str:
@@ -109,11 +121,19 @@ async def run_cli(provider: Provider, prompt: str, cwd: Path, *,
         raise ProviderError(f"{provider.label} is unavailable. Check your PATH or switch with Ctrl+P.")
     argv = [prompt if arg == "{prompt}" else arg for arg in provider.command]
     use_stdin = "{prompt}" not in provider.command
+    agy = provider.streaming and "--input-format" in provider.command
+
+    def failure(message: str) -> ProviderError:
+        hint = _agy_hint(message) if agy else ""
+        return ProviderError(f"{provider.label} {message} {hint}".strip())
 
     async def write_prompt() -> None:
         if use_stdin:
             try:
-                proc.stdin.write(prompt.encode())
+                # Keep the prompt out of argv and below Linux's per-argument size limit.
+                data = (json.dumps({"event": "user", "message": {"content": prompt}},
+                                   ensure_ascii=False) + "\n") if agy else prompt
+                proc.stdin.write(data.encode())
                 await proc.stdin.drain()
             except (BrokenPipeError, ConnectionResetError):
                 pass
@@ -136,7 +156,7 @@ async def run_cli(provider: Provider, prompt: str, cwd: Path, *,
         except (ValueError, TypeError, AttributeError) as exc:
             if quota_error(str(exc)):
                 raise QuotaExceeded(f"{provider.label} usage limit reached.") from exc
-            raise ProviderError(f"{provider.label} stream error: {exc}") from exc
+            raise failure(f"stream error: {exc}") from exc
 
     tasks = [asyncio.create_task(op) for op in (
         output(), _read(proc.stderr), write_prompt(), proc.wait()
@@ -158,5 +178,7 @@ async def run_cli(provider: Provider, prompt: str, cwd: Path, *,
         if quota_error(stderr) or (code and quota_error(stdout)):
             raise QuotaExceeded(f"{provider.label} usage limit reached.")
         detail = (stderr or stdout)[-600:]
-        raise ProviderError(f"{provider.label} {reason}. {detail}".strip())
+        if agy and not detail:
+            detail = "No final response. Check agy login and run wranglr --doctor agy."
+        raise failure(f"{reason}. {detail}".strip())
     return stdout

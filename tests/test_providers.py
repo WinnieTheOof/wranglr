@@ -1,4 +1,5 @@
 import asyncio
+import json
 import os
 import sys
 import tempfile
@@ -6,7 +7,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from wranglr.providers import Provider, ProviderError, discover, executable, run_cli
+from wranglr.providers import Provider, ProviderError, QuotaExceeded, discover, executable, run_cli
 
 
 class ProviderTests(unittest.IsolatedAsyncioTestCase):
@@ -65,3 +66,49 @@ command = ["/bin/echo", "{prompt}"]
         async with asyncio.timeout(3):
             with self.assertRaisesRegex(ProviderError, "2 MiB"):
                 await run_cli(noisy, "", self.root)
+
+    def agy(self, *events):
+        binary = self.root / "agy"
+        stream = "\n".join(map(json.dumps, events))
+        binary.write_text(f"""#!{sys.executable}
+import json, sys
+from pathlib import Path
+assert '--sandbox' in sys.argv and '--disable-slash-commands' in sys.argv
+assert '--print' not in sys.argv and '--dangerously-skip-permissions' not in sys.argv
+for flag in ('--input-format', '--output-format'):
+    assert sys.argv[sys.argv.index(flag)+1] == 'stream-json'
+Path('request.json').write_text(sys.stdin.read())
+print({stream!r})
+""")
+        binary.chmod(0o700)
+        with patch("wranglr.providers.executable", return_value=str(binary)):
+            return discover(self.root / "providers.toml")["agy"]
+
+    async def test_agy_prompt_and_final_result(self):
+        plan = '{"tasks":[["codex","Index","Read only"]]}'
+        provider = self.agy(
+            {"event": "init", "init": {}},
+            {"event": "step_update", "step_update": {"step_type": "agent_response", "text_delta": "working"}},
+            {"event": "step_update", "step_update": {"step_type": "tool", "state": "DONE",
+             "tool_info": {"name": "run_command", "parameters": {"CommandLine": "echo secret"}, "output": "private"}}},
+            {"event": "result", "result": {"status": "SUCCESS", "response": plan + "\n"}},
+        )
+        prompt = 'Review "index"\n' + 'ä' * 70000
+        actions = []
+        self.assertEqual(await run_cli(provider, prompt, self.root, activity=actions.append), plan)
+        self.assertEqual(actions, ["✓ Run command"])
+        self.assertEqual(json.loads((self.root / "request.json").read_text()),
+                         {"event": "user", "message": {"content": prompt}})
+
+    async def test_agy_failed_or_truncated_result_never_returns_partial_text(self):
+        partial = {"event": "step_update", "step_update": {"step_type": "agent_response", "text_delta": "draft"}}
+        with self.assertRaisesRegex(ProviderError, "No final response"):
+            await run_cli(self.agy(partial), "check", self.root)
+        for error, kind, hint in [
+            ("Authentication required", ProviderError, "agy login"),
+            ("Failed to initialize sandbox", ProviderError, "agy --sandbox"),
+            ("Individual quota reached", QuotaExceeded, "usage limit"),
+        ]:
+            result = {"event": "result", "result": {"status": "ERROR", "response": "partial", "error": error}}
+            with self.subTest(error=error), self.assertRaisesRegex(kind, hint):
+                await run_cli(self.agy(partial, result), "check", self.root)

@@ -26,7 +26,7 @@ def quota_error(text: str) -> bool:
     return bool(re.search(
         r"usage[_ ]?limit[_ ]?(?:reached|exceeded)|(?:hit|reached|exceeded) (?:your |the )?"
         r"(?:weekly |five.hour |5.hour )?(?:usage |subscription |plan |claude )?limit\b|"
-        r"quota[_ ]?(?:exceeded|exhausted)|insufficient_quota|credits_depleted|"
+        r"quota[_ ]?(?:exceeded|exhausted|reached)|insufficient_quota|credits_depleted|"
         r"(?:weekly|5h|five.hour) (?:rate )?limit (?:reached|exceeded)", text, re.I))
 
 
@@ -38,7 +38,35 @@ class Stream:
         self.text = ""
         self.error = ""
 
+    def agy(self, event: dict) -> None:
+        # Agy sends deltas, tool records and a separate, authoritative result.
+        # Never pass an unfinished response to the delegation parser.
+        if event["event"] == "step_update":
+            step = event.get("step_update") or {}
+            if step.get("step_type") != "tool":
+                return
+            info = step.get("tool_info") or {}
+            name = step.get("tool_name") or info.get("name") or "tool"
+            mark = "× " if info.get("error") else "✓ " if step.get("state") == "DONE" else "› "
+            self.emit(mark + tool_label(name, {}))
+        elif event["event"] == "result":
+            result = event.get("result") or {}
+            status = result.get("status")
+            response = result.get("response")
+            if status != "SUCCESS" or result.get("error"):
+                message = result.get("error")
+                if isinstance(message, dict):
+                    message = message.get("message")
+                if status == "WAITING" and not message:
+                    message = "Waiting for input. Open agy in this project to resolve the prompt."
+                self.error = str(message or status or "Missing Agy result status")
+            elif isinstance(response, str):
+                self.text = response
+
     def process(self, event: dict) -> None:
+        if "event" in event and "type" not in event:
+            self.agy(event)
+            return
         kind = event.get("type")
         if "rate_limits" in event or kind == "rate_limit_event":
             self.usage(event)
