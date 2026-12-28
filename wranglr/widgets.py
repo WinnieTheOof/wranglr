@@ -552,6 +552,30 @@ class AddProject(Dialog):
         self._show_error("Enter the path to an existing directory.")
 
 
+def format_diff(text: str) -> Text:
+    """Colorize unified diff output for the built-in panel viewer."""
+    out = Text()
+    for i, line in enumerate(text.splitlines()):
+        if i:
+            out.append("\n")
+        if line.startswith(("diff --git ", "Untracked files:", "===")):
+            style = "bold " + PEACH
+        elif line.startswith(("+++ ", "--- ", "index ")):
+            style = "bold " + PAPER
+        elif line.startswith("@@"):
+            style = "bold " + ICE
+        elif line.startswith("+"):
+            style = MINT
+        elif line.startswith("-"):
+            style = RED
+        elif line.startswith("[") and "truncated" in line.lower():
+            style = MUTED
+        else:
+            style = PAPER
+        out.append(line, style)
+    return out
+
+
 class Details(Dialog):
     def __init__(self, heading: str, body: Text):
         super().__init__()

@@ -262,7 +262,7 @@ int options(App *a) {
     case OPEN: return count(a->matches);
     case SWITCH: return a->switch_rows->len+1;
     case LEAD: return a->providers->len;
-    case SETTINGS: return 6;
+    case SETTINGS: return 8;
     case DELETE_GLOBAL_TODO: case DELETE_PROJECT_TODO: case REMOVE_PROJECT: return 2;
     case QUEUE: return count(queue_items(a));
     case POLICY: return 3+a->providers->len;
@@ -330,6 +330,8 @@ static void choose(App *a) {
         if (i == 3) { command(a,"refresh",NULL,0); show(a,NONE); }
         if (i == 4) command(a,"isolate",NULL,0);
         if (i == 5) command(a,"sessions",NULL,0);
+        if (i == 6) command(a,"review",NULL,0);
+        if (i == 7) { command(a,"diff",NULL,0); show(a,NONE); }
         return;
     case POLICY: {
         g_autofree char *target = g_strconcat("to:",str(provider(a,i-3),"key"),NULL);
@@ -551,6 +553,7 @@ void input(App *a, wint_t key, bool special) {
     case KEY_F(4): show(a,SETTINGS); return;
     case KEY_F(5): command(a,"refresh",NULL,0); notice(a,"Refreshing usage"); return;
     case KEY_F(6): toggle_project_todos(a); return;
+    case KEY_F(7): command(a,"diff",NULL,0); return;
     case 2: a->hide_left=a->hide_right=!(a->hide_left || a->hide_right); a->focus=CHAT; return;
     case 7: inspect(a,focused_index(a),-1); return;
     case 14: show(a,OPEN); return;

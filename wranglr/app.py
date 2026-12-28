@@ -14,6 +14,7 @@ from textual.widgets.option_list import Option
 from .control import Controller
 from .diffview import open_nvim
 from .engine import Engine, MAX_BATCH, SKILL, Runner
+from . import repo_config
 from .providers import Provider, run_cli, short_model
 from .state import Job, Project, Store, Turn
 from .swarm import ProjectTodos, Projects, ProviderRow, Swarm
@@ -21,7 +22,7 @@ from .usage import LOW, Usage, Window
 from .widgets import (
     COLORS, DIM, ICE, MINT, MUTED, PAPER, PEACH, RED, AddProject, Approval, Composer,
     Activity, Details, EditTodo, Handoff, JobView, Link, Picker, ProjectSwitcher,
-    QueueDialog, RunProgress, ToolPermission, Transcript, shorten, status_line,
+    QueueDialog, RunProgress, ToolPermission, Transcript, format_diff, shorten, status_line,
 )
 
 CHORD_HINT = "^T: t Project to-dos · a Add project · g Add Today · h Helper · q Queue · Esc Cancel"
@@ -44,6 +45,7 @@ class Wranglr(App):
         ("f4", "settings", "Settings"),
         ("f5", "usage", "Refresh usage"),
         Binding("f6", "toggle_project_todos", "Project to-dos", priority=True),
+        Binding("f7", "diff", "Project diff", priority=True),
         ("ctrl+r", "roster", "Worker roster"),
         Binding("tab", "cycle(1)", "Next column", priority=True),
         Binding("shift+tab", "cycle(-1)", "Previous column", priority=True),
@@ -377,15 +379,25 @@ class Wranglr(App):
                 project.isolate = not project.isolate
                 self.store.visit(project)
                 self.notify("Isolate workers " + ("on" if project.isolate else "off"))
+            elif index == 5:
+                project.review = not project.review
+                self.store.visit(project)
+                self.notify("Independent review " + ("on" if project.review else "off"))
+            elif index == 6:
+                self.action_diff()
         state = "On" if self.gamify else "Off"
         mode = self.current.handoff.replace("to:", "auto → ")
         refresh = "Simulate Codex usage" if self.demo else "Refresh usage"
+        review_on = repo_config.effective_review(project)
+        review_label = "On (repo)" if (review_on and not project.review) else ("On" if project.review else "Off")
         items = [Option(f"Swarm XP            {state}"), Option(f"Quota handoffs      {mode}"),
                  Option(f"{refresh}    F5"),
                  Option(f"Agent sessions       {project.session_mode.title()}",
                         disabled=project.active or self.demo),
                  Option(f"Isolate workers     {'On' if project.isolate else 'Off'}",
-                        disabled=project.active or self.demo)]
+                        disabled=project.active or self.demo),
+                 Option(f"Peer review         {review_label}"),
+                 Option("Project diff        F7")]
         isolation_note = ("Isolation requires a real project." if self.demo else
                           "Isolated workers use clean Git worktrees. Edits stay there for review.")
         self.push_screen(Picker("Settings", items, note=(
@@ -818,7 +830,14 @@ class Wranglr(App):
             self.notify(str(exc), severity="warning")
 
     def show_panel(self, title: str, text: str):
-        self.push_screen(Details(title, Text(text)))
+        body = format_diff(text) if title.startswith("Diff") or title == "Project diff" else Text(text)
+        self.push_screen(Details(title, body))
+
+    def action_diff(self):
+        try:
+            self.controller.submit(self.current, "/diff")
+        except ValueError as exc:
+            self.notify(str(exc), severity="warning")
 
     def show_diff(self, text: str):
         try:
@@ -858,6 +877,7 @@ class Wranglr(App):
             ("Enter", "Open selected item, send, or queue while running"),
             ("← → / h l", "Fold or expand a branch"), ("Space", "Toggle item, branch, or worker"),
             ("F2 / F3 / F6", "Projects / swarm sidebar / project to-do drawer"),
+            ("F7", "Inspect project Git diff"),
             ("F4", "Settings and quota handoffs"),
             ("F5", "Refresh 5h / 7d remaining. — means unknown."),
             ("Ctrl+O / N", "Switch / open project"), ("Ctrl+P", "Choose orchestrator"),

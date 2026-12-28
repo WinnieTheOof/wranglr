@@ -289,7 +289,7 @@ class TodoUITests(unittest.IsolatedAsyncioTestCase):
         from wranglr.app import Wranglr
         app = Wranglr(self.app.store, self.app.providers)
         async with app.run_test(size=(128, 36)) as pilot:
-            await pilot.press("f4", "end", "enter")
+            await pilot.press("f4", "down", "down", "down", "down", "enter")
             self.assertTrue(app.current.isolate)
             restored = {p.name: p.isolate for p in app.store.projects()}
             self.assertTrue(restored["atlas"])

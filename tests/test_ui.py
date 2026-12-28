@@ -32,7 +32,7 @@ class InterfaceTests(unittest.IsolatedAsyncioTestCase):
         async with app.run_test(size=(128, 36)) as pilot:
             self.assertEqual("auto", app.current.session_mode)
             for mode in ("off", "disk", "auto"):
-                await pilot.press("f4", "end", "up", "enter")
+                await pilot.press("f4", "down", "down", "down", "enter")
                 self.assertEqual(mode, app.current.session_mode)
                 self.assertEqual(mode, app.store.projects()[0].session_mode)
 

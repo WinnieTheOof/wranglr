@@ -15,6 +15,7 @@ from wranglr.demo import simulate
 from wranglr.engine import Engine, MAX_BATCH, SKILL
 from wranglr.projects import discover_projects, resolve_directory, search_projects, shorten_path
 from wranglr.providers import ProviderError, run_cli, short_model
+from wranglr import repo_config
 from wranglr.state import Project, Turn
 from wranglr.usage import Usage, Window
 
@@ -36,8 +37,11 @@ class Session:
             self.engine, store, demo=self.demo,
             refresh=lambda _: self.dirty.set(),
             notify=lambda text: emit(event="notice", text=str(text)),
-            panel=lambda title, text: emit(event="panel", title=title, text=text),
-            nvim=lambda text: emit(event="nvim", title="Project diff", text=text),
+            panel=lambda title, text: emit(
+                event="panel", title=title, text=text,
+                kind="diff" if (title.startswith("Diff") or title == "Project diff") else "text",
+            ),
+            nvim=lambda text: emit(event="nvim", title="Project diff", text=text, kind="diff"),
         )
         self.projects = store.projects()
         self.pending = {}
@@ -121,6 +125,7 @@ class Session:
              todos=[asdict(t) for t in p.todos],
              global_todos=[asdict(t) for t in self.store.global_todos()],
              queue=list(p.queue), isolate=p.isolate, sessions=p.session_mode,
+             review=repo_config.effective_review(p),
              lead=p.lead, policy=p.handoff, providers=providers, xp=self.store.setting("xp", False),
              turns=[self.serialize_turn(t) for t in p.turns], asking=("ask", p.path) in self.tasks)
 
@@ -293,6 +298,12 @@ class Session:
                 task.cancel()
         elif op == "xp":
             self.store.configure("xp", not self.store.setting("xp", False))
+        elif op == "review":
+            p.review = not p.review
+            self.store.visit(p)
+            emit(event="notice", text="Independent review " + ("on" if p.review else "off"))
+        elif op == "diff":
+            self.controller.submit(p, "/diff")
         elif op == "refresh":
             if self.demo:
                 left = self.engine.usage["codex"].remaining()[0]

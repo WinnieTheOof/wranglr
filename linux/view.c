@@ -657,6 +657,7 @@ static const char *help =
     "d                  Remove a project in Projects\n"
     "Ctrl+T             To-dos & queue chord (t/a/g/h/q)\n"
     "F6                 Toggle project to-do drawer\n"
+    "F7                 Inspect project Git diff\n"
     "Space / e / d / a  Toggle, edit, delete or Today helper\n"
     "Queue dialog       d Delete, c Clear, Enter Run next\n"
     "Ctrl+P / Ctrl+R    Pick lead or workers\n"
@@ -693,6 +694,8 @@ static char *option(App *a, int i) {
                                           num(a->state,"isolate")?"on · Git worktrees":"off");
         if (i==5) return g_strdup_printf("Agent sessions        %s",num(a->state,"demo")?"real projects only":
                                           str(a->state,"sessions"));
+        if (i==6) return g_strdup_printf("Peer review          %s",num(a->state,"review")?"on":"off");
+        if (i==7) return g_strdup("Project diff         F7");
         return g_strdup(i==2?"Brief replies        Read preset  ›":"Refresh usage        F5");
     }
     const char *modes[]={"Ask before switching","Off","Automatic · best available"};
@@ -851,6 +854,10 @@ static void draw_dialog(App *a, Json *request) {
             hint="Clean Git worktrees · edits stay there for review";
         if (a->dialog==SETTINGS && a->choice==5)
             hint="Auto · Off · Disk also saves Codex transcripts";
+        if (a->dialog==SETTINGS && a->choice==6)
+            hint="Independent cross-provider review after runs finish";
+        if (a->dialog==SETTINGS && a->choice==7)
+            hint="Inspect staged, unstaged and untracked Git changes";
     } else {
         g_autoptr(GArray) lines=lines_new();
         if (request) {
@@ -858,7 +865,24 @@ static void draw_dialog(App *a, Json *request) {
             wrap(lines,width,TEXT,0,str(request,"prompt"));
             hint="^Y  Allow     Esc  Decline     PgDn  More";
         } else if (panel) {
-            wrap(lines,width,TEXT,0,str(a->panel,"text"));
+            if (eq(str(a->panel,"kind"),"diff")) {
+                g_auto(GStrv) raw=g_strsplit(str(a->panel,"text"),"\n",-1);
+                for (int r=0; raw && raw[r]; ++r) {
+                    const char *ln=raw[r];
+                    int st=TEXT;
+                    if (g_str_has_prefix(ln,"diff --git ") || g_str_has_prefix(ln,"Untracked files:") ||
+                        g_str_has_prefix(ln,"===")) st=GOLD|A_BOLD;
+                    else if (g_str_has_prefix(ln,"+++ ") || g_str_has_prefix(ln,"--- ") ||
+                             g_str_has_prefix(ln,"index ")) st=TEXT|A_BOLD;
+                    else if (g_str_has_prefix(ln,"@@")) st=BLUE|A_BOLD;
+                    else if (ln[0]=='+') st=GREEN;
+                    else if (ln[0]=='-') st=RED;
+                    else if (ln[0]=='[' && strstr(ln,"truncated")) st=DIM;
+                    wrap(lines,width,st,0,ln);
+                }
+            } else {
+                wrap(lines,width,TEXT,0,str(a->panel,"text"));
+            }
             hint="j/k or PgUp/PgDn  Scroll    Esc  Close";
         } else if (a->dialog==DETAILS) {
             details(a,lines,width);
