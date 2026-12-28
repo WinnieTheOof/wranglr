@@ -576,6 +576,102 @@ def format_diff(text: str) -> Text:
     return out
 
 
+class CommandPalette(Dialog):
+    """Filterable slash-command palette opened with Ctrl+K."""
+
+    def __init__(self, commands: tuple[tuple[str, str, str, bool], ...]):
+        super().__init__()
+        self.commands = list(commands)
+        self.entries: list[tuple[str, str, str, bool]] = []
+        self._last_query: str | None = None
+
+    def compose(self) -> ComposeResult:
+        with Vertical(classes="dialog fuzzy-dialog"):
+            yield Static("Commands  ·  ^K", classes="heading")
+            yield Input("", placeholder="Filter slash commands…", select_on_focus=False)
+            yield FilterOptions(id="palette-options")
+            yield Static("↑↓  Navigate    Enter  Run or fill    Esc  Back", classes="keys")
+
+    def on_mount(self) -> None:
+        self.refresh_options("")
+        self.query_one(Input).focus()
+
+    def _option_for(self, entry: tuple[str, str, str, bool]) -> Option:
+        cmd, usage, summary, takes_arg = entry
+        return Option(Text.assemble(
+            (usage.ljust(24), "bold " + PEACH if not takes_arg else "bold " + ICE),
+            ("  " + summary, MUTED),
+        ))
+
+    def refresh_options(self, query: str) -> None:
+        text = query.strip().lstrip("/")
+        if not text:
+            entries = list(self.commands)
+        else:
+            ranked = []
+            for idx, entry in enumerate(self.commands):
+                cmd, usage, summary, _ = entry
+                cmd_score = fuzzy_score(text, cmd.lstrip("/"))
+                sum_score = fuzzy_score(text, summary)
+                if cmd_score is not None:
+                    score = max(cmd_score + 20, sum_score) if sum_score is not None else cmd_score + 20
+                else:
+                    score = sum_score
+                if score is not None:
+                    ranked.append((score, -idx, entry))
+            ranked.sort(key=lambda item: item[:2], reverse=True)
+            entries = [entry for _, _, entry in ranked]
+        self.entries = entries
+        self._last_query = query
+        options = self.query_one(OptionList)
+        options.clear_options()
+        options.add_options([self._option_for(entry) for entry in entries])
+        if entries:
+            options.highlighted = 0
+
+    def _dismiss_index(self, index: int | None) -> None:
+        if index is None or not 0 <= index < len(self.entries):
+            return
+        cmd, _, _, takes_arg = self.entries[index]
+        self.dismiss((cmd, takes_arg))
+
+    @on(Input.Changed)
+    def filter_commands(self, event: Input.Changed) -> None:
+        if event.value != self._last_query:
+            self.refresh_options(event.value)
+
+    def on_key(self, event: events.Key) -> None:
+        if event.key in ("up", "down", "ctrl+n", "ctrl+p"):
+            event.prevent_default()
+            event.stop()
+            field = self.query_one(Input)
+            if self._last_query != field.value:
+                self.refresh_options(field.value)
+            options = self.query_one(OptionList)
+            if not self.entries:
+                return
+            step = -1 if event.key in ("up", "ctrl+p") else 1
+            current = options.highlighted if options.highlighted is not None else 0
+            options.highlighted = (current + step) % len(self.entries)
+        elif event.key in ("home", "end"):
+            event.prevent_default()
+            event.stop()
+            options = self.query_one(OptionList)
+            if self.entries:
+                options.highlighted = 0 if event.key == "home" else len(self.entries) - 1
+
+    @on(Input.Submitted)
+    def submit(self, event: Input.Submitted) -> None:
+        if self._last_query != event.value:
+            self.refresh_options(event.value)
+        options = self.query_one(OptionList)
+        self._dismiss_index(options.highlighted if options.highlighted is not None else 0)
+
+    @on(OptionList.OptionSelected)
+    def selected(self, event: OptionList.OptionSelected) -> None:
+        self._dismiss_index(event.option_index)
+
+
 class Details(Dialog):
     def __init__(self, heading: str, body: Text):
         super().__init__()

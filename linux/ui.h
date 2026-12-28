@@ -22,7 +22,7 @@ typedef enum { PROJECTS, CHAT, PROJECT_TODOS, SWARM } Column;
 typedef enum { NONE, OPEN, SWITCH, LEAD, SETTINGS, POLICY, DETAILS, HELP, SKILL,
                ADD_GLOBAL_TODO, EDIT_GLOBAL_TODO, DELETE_GLOBAL_TODO,
                ADD_PROJECT_TODO, EDIT_PROJECT_TODO, DELETE_PROJECT_TODO,
-               REMOVE_PROJECT, QUEUE, PANEL } Dialog;
+               REMOVE_PROJECT, QUEUE, PANEL, PALETTE } Dialog;
 enum { TEXT=1, DIM, GOLD, GREEN, BLUE, RED, LILAC, COAL, BAR, SEND };
 enum { PASTE_START=KEY_MAX+5, PASTE_END, HIT_PROJECT, HIT_JOB, HIT_FOLD, HIT_SLOT, HIT_ROW, HIT_CHAT, HIT_TURN,
        HIT_GLOBAL_TODO, HIT_GLOBAL_EDIT, HIT_ADD_GLOBAL_TODO,
@@ -31,11 +31,11 @@ typedef struct { GString *text; size_t pos; } Editor;
 typedef struct { Json *job; int depth, index; bool expanded; } Branch;
 typedef struct { int y, x, height, width, key, index; } Hit;
 typedef struct {
-    Json *state, *matches, *panel;
+    Json *state, *matches, *panel, *commands;
     GQueue *permissions;
     GString *outbox;
     GPtrArray *drafts, *providers, *jobs;
-    GArray *branches, *hits, *switch_rows;
+    GArray *branches, *hits, *switch_rows, *palette_rows;
     GHashTable *folds;
     Editor field;
     char *skill, *notice, *picker_error, *diff_file;
@@ -50,6 +50,7 @@ typedef struct {
 
 static inline Json *current(App *a) { return at(get(a->state, "projects"), a->selected); }
 static inline int switch_index(App *a, int row) { return g_array_index(a->switch_rows, int, row); }
+static inline int palette_index(App *a, int row) { return g_array_index(a->palette_rows, int, row); }
 static inline Json *todos(App *a) { return get(a->state, "todos"); }
 static inline Json *global_todos(App *a) { return get(a->state, "global_todos"); }
 static inline Json *queue_items(App *a) { return get(a->state, "queue"); }
@@ -92,6 +93,7 @@ void rebuild(App *);
 void input(App *, wint_t key, bool special);
 void field_set(Editor *, const char *);
 void filter_projects(App *);
+void filter_commands(App *);
 void open_project(App *);
 void palette(void);
 void draw(App *);

@@ -74,7 +74,7 @@ Link:hover { background: $rk-line; color: $rk-text; }
 #project-todos-add { width: auto; color: $rk-peach; margin-right: 2; }
 #project-todos-close { width: auto; color: $rk-dim; }
 #project-todos { height: auto; max-height: 6; padding: 0; }
-#queue-bar, #question-bar {
+#queue-bar, #question-bar, #command-bar {
     display: none;
     height: 1;
     margin: 0 2 1 2;
@@ -121,7 +121,7 @@ Link:hover { background: $rk-line; color: $rk-text; }
 .tiny #bar { padding: 0 1; }
 .tiny #bar Link { margin-right: 1; }
 .tiny #project-todos-drawer { margin: 0 1 1 1; }
-.tiny #queue-bar, .tiny #question-bar { margin: 0 1 1 1; padding: 0 1; }
+.tiny #queue-bar, .tiny #question-bar, .tiny #command-bar { margin: 0 1 1 1; padding: 0 1; }
 .tiny #compose { margin: 0 1 1 1; }
 .tiny #top { padding: 1 1 0 1; }
 .tiny #chat { padding: 1 1 0 1; }
@@ -130,7 +130,7 @@ Link:hover { background: $rk-line; color: $rk-text; }
 .flat .example, .flat #subtitle, .flat #xp { display: none; }
 .flat #project-todos-drawer { max-height: 5; margin-bottom: 0; }
 .flat #project-todos { max-height: 3; }
-.flat #queue-bar, .flat #question-bar { margin-bottom: 0; }
+.flat #queue-bar, .flat #question-bar, .flat #command-bar { margin-bottom: 0; }
 .flat #compose { margin-bottom: 0; }
 .flat #editor, .flat #editor:focus { height: 2; }
 Dialog { align: center middle; background: #080b11 70%; }

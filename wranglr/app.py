@@ -11,7 +11,7 @@ from textual.containers import Horizontal, Vertical, VerticalGroup
 from textual.widgets import Static, TextArea
 from textual.widgets.option_list import Option
 
-from .control import Controller
+from .control import COMMANDS, Controller, complete_command, suggest_commands
 from .diffview import open_nvim
 from .engine import Engine, MAX_BATCH, SKILL, Runner
 from . import repo_config
@@ -20,8 +20,8 @@ from .state import Job, Project, Store, Turn
 from .swarm import ProjectTodos, Projects, ProviderRow, Swarm
 from .usage import LOW, Usage, Window
 from .widgets import (
-    COLORS, DIM, ICE, MINT, MUTED, PAPER, PEACH, RED, AddProject, Approval, Composer,
-    Activity, Details, EditTodo, Handoff, JobView, Link, Picker, ProjectSwitcher,
+    COLORS, DIM, ICE, MINT, MUTED, PAPER, PEACH, RED, AddProject, Approval, CommandPalette,
+    Composer, Activity, Details, EditTodo, Handoff, JobView, Link, Picker, ProjectSwitcher,
     QueueDialog, RunProgress, ToolPermission, Transcript, format_diff, shorten, status_line,
 )
 
@@ -34,6 +34,7 @@ class Wranglr(App):
     ENABLE_COMMAND_PALETTE = False
     BINDINGS = [
         ("ctrl+n", "add", "Add project"),
+        Binding("ctrl+k", "palette", "Commands", priority=True),
         Binding("ctrl+t", "todo_chord", "To-dos & queue", priority=True),
         ("ctrl+o", "projects", "Projects"),
         ("ctrl+p", "provider", "Orchestrator"),
@@ -133,6 +134,9 @@ class Wranglr(App):
                 self.queue_bar = Link("", self.action_queue, id="queue-bar")
                 self.queue_bar.tooltip = "Click or press Ctrl+T q to manage queued messages"
                 yield self.queue_bar
+                self.command_bar = Link("", self.complete_slash, id="command-bar")
+                self.command_bar.tooltip = "Tab completes slash command · Ctrl+K opens command palette"
+                yield self.command_bar
                 with Vertical(id="compose"):
                     self.editor = Composer(placeholder="Message the orchestrator…  /help",
                                            highlight_cursor_line=False, id="editor")
@@ -327,6 +331,10 @@ class Wranglr(App):
         self.call_after_refresh(column.highlight)
 
     def action_cycle(self, step: int):
+        if (step > 0 and self.focused is self.editor and self.editor.text.startswith("/")
+                and not self.editor.text.startswith("//") and "\n" not in self.editor.text):
+            if self.complete_slash():
+                return
         self.cancel_chord()
         columns = [self.project_list, self.editor]
         if self.show_project_todos:
@@ -526,6 +534,50 @@ class Wranglr(App):
         elif self.current.active:
             action = "Answer" if self.pending_question() else "Queue"
         self.send_button.update(Text(f" {action}  ↵ ", "bold #15161e on " + PEACH))
+
+    def update_command_bar(self):
+        if not hasattr(self, "command_bar") or not self.command_bar.is_mounted:
+            return
+        text = self.editor.text
+        suggestions = suggest_commands(text, self.current, self.engine.available, limit=4)
+        self.command_bar.display = bool(suggestions)
+        if suggestions:
+            bar = Text()
+            for idx, item in enumerate(suggestions):
+                if idx:
+                    bar.append("  ·  ", DIM)
+                bar.append(item["label"], "bold " + PEACH if idx == 0 else ICE)
+            bar.append("   Tab ↹  ^K", DIM)
+            self.command_bar.update(bar)
+
+    def complete_slash(self) -> bool:
+        text = self.editor.text
+        completed = complete_command(text, self.current, self.engine.available)
+        if completed == text:
+            return False
+        self.editor.load_text(completed)
+        self.editor.cursor_location = (0, len(completed))
+        self.current.draft = completed
+        self.grow()
+        self.focus_chat()
+        return True
+
+    def action_palette(self):
+        self.cancel_chord()
+
+        def finish(result):
+            if not result:
+                return
+            cmd, takes_arg = result
+            if not takes_arg:
+                try:
+                    self.controller.submit(self.current, cmd)
+                except ValueError as exc:
+                    self.notify(str(exc), severity="error")
+            else:
+                self.example(cmd + " ")
+
+        self.push_screen(CommandPalette(COMMANDS), finish)
 
     def update_queue_bar(self, *, refresh_dialog: bool = True):
         if not hasattr(self, "queue_bar") or not self.queue_bar.is_mounted:
@@ -864,6 +916,7 @@ class Wranglr(App):
                      "write one @provider: task per line.\n\n")
         for keys, label in [
             ("/help", "All commands, project memory, team and stats"),
+            ("Ctrl+K / Tab", "Command palette / autocomplete slash commands"),
             ("/also task", "Start independent work alongside this run"),
             ("/steer #id note", "Update the lead at its next checkpoint"),
             ("/steer! #id note", "Interrupt and replan immediately"),
@@ -928,6 +981,7 @@ class Wranglr(App):
         minimum = 2 if self.has_class("flat") else 3
         self.editor.styles.height = min(10, max(minimum, self.editor.wrapped_document.height))
         self.update_send_button()
+        self.update_command_bar()
 
     async def approve(self, project: Project, jobs: list[Job]) -> bool:
         return await self.confirm_turn(Approval(project, jobs))

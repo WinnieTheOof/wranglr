@@ -10,7 +10,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from wranglr.__main__ import main
-from wranglr.control import Controller
+from wranglr.control import COMMANDS, Controller, complete_command
 from wranglr.demo import simulate
 from wranglr.engine import Engine, MAX_BATCH, SKILL
 from wranglr.projects import discover_projects, resolve_directory, search_projects, shorten_path
@@ -304,6 +304,10 @@ class Session:
             emit(event="notice", text="Independent review " + ("on" if p.review else "off"))
         elif op == "diff":
             self.controller.submit(p, "/diff")
+        elif op == "complete":
+            completed = complete_command(arg, p, self.engine.available)
+            emit(event="completed", selected=self.projects.index(p), text=completed)
+            return
         elif op == "refresh":
             if self.demo:
                 left = self.engine.usage["codex"].remaining()[0]
@@ -348,7 +352,8 @@ class Session:
         for sig in (signal.SIGTERM, signal.SIGHUP):
             loop.add_signal_handler(sig, reader.feed_eof)
         poll = None if self.demo else asyncio.create_task(self.usage())
-        emit(event="skill", text=SKILL)
+        emit(event="skill", text=SKILL,
+             commands=[dict(cmd=c, usage=u, summary=s, arg=a) for c, u, s, a in COMMANDS])
         updates = asyncio.create_task(self.updates())
         try:
             while True:

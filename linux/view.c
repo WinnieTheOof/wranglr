@@ -393,6 +393,40 @@ static void queue_strip(App *a, int y, int x, int w, int pad) {
     hit(a,y,x+1,1,w-2,HIT_QUEUE,0);
 }
 
+static bool slash_hint_active(App *a) {
+    if (a->focus != CHAT || a->dialog || !count(a->commands)) return false;
+    const char *d = draft(a)->text->str;
+    return d[0] == '/' && d[1] != '/' && !strchr(d, '\n');
+}
+
+static void command_strip(App *a, int y, int x, int w, int pad) {
+    const char *d = draft(a)->text->str;
+    const char *sp = strchr(d, ' ');
+    g_autofree char *prefix = g_utf8_casefold(d, sp ? (gssize)(sp - d) : -1);
+    int left = x + pad, width = w - 2*pad;
+    fill(y, x+1, 1, w-2, SIDE);
+    int col = left, shown = 0, limit = x + w - pad - 13;
+    for (int i = 0; i < count(a->commands) && shown < 4 && col < limit; ++i) {
+        Json *c = at(a->commands, i);
+        g_autofree char *cname = g_utf8_casefold(str(c, "cmd"), -1);
+        bool hit_cmd = sp ? eq(cname, prefix) : g_str_has_prefix(cname, prefix);
+        if (!hit_cmd) continue;
+        const char *u = str(c, "usage");
+        if (shown && col + 3 < limit) {
+            put(y, col, 3, DIM, SIDE, " · ");
+            col += 3;
+        }
+        int ulen = (int)g_utf8_strlen(u, -1);
+        int take = MIN(ulen, limit - col);
+        if (take <= 0) break;
+        put(y, col, take, (shown == 0 ? GOLD|A_BOLD : BLUE), SIDE, u);
+        col += take;
+        ++shown;
+    }
+    if (!shown) put(y, left, MAX(0, width - 13), DIM, SIDE, "No matching command · /help");
+    if (width > 14) put(y, x + w - pad - 12, 12, DIM, SIDE, "Tab ↹  ^K");
+}
+
 static void conversation(App *a, int x, int w) {
     Json *t=focused_turn(a), *pending=NULL;
     int active=0;
@@ -407,6 +441,8 @@ static void conversation(App *a, int x, int w) {
     int top=4;
     int qn = count(queue_items(a));
     int qrows = qn > 0 ? 1 : 0;
+    int crows = slash_hint_active(a) ? 1 : 0;
+    int strip_rows = qrows + crows;
     int min_h = LINES < 24 ? 2 : 3;
     int max_h = MIN(8, MAX(2, (LINES - 10) / 3));
     int eh = CLAMP(editor_rows(draft(a), width), min_h, max_h);
@@ -415,7 +451,7 @@ static void conversation(App *a, int x, int w) {
     if (a->show_project_todos) {
         int tn = count(todos(a));
         int want_drawer = 2 + CLAMP(tn, 1, 5);
-        int avail = (LINES - 5 - eh - qrows) - top - 1 - min_chat;
+        int avail = (LINES - 5 - eh - strip_rows) - top - 1 - min_chat;
         if (avail < 3 && eh > 2) {
             int take = MIN(eh - 2, 3 - avail);
             eh -= take;
@@ -424,11 +460,12 @@ static void conversation(App *a, int x, int w) {
         drawer_h = CLAMP(want_drawer, 0, MAX(0, avail));
         if (drawer_h < 3) drawer_h = 0;
     } else {
-        int max_eh = (LINES - 5 - qrows) - top - 1 - min_chat;
+        int max_eh = (LINES - 5 - strip_rows) - top - 1 - min_chat;
         if (eh > max_eh) eh = MAX(2, max_eh);
     }
     int box = LINES - eh - 5;
-    int qy = qrows ? box - 1 : box;
+    int cy = crows ? box - 1 : box;
+    int qy = qrows ? cy - 1 : cy;
     int drawer_y = drawer_h ? qy - drawer_h : qy;
     int h = MAX(1, drawer_y - top - 1);
     label(1,left,width-(t?16:0),TEXT|A_BOLD,BASE,"%s  ▾",str(current(a),"name"));
@@ -489,6 +526,7 @@ static void conversation(App *a, int x, int w) {
     }
     if (drawer_h) project_todo_drawer(a,drawer_y,x,drawer_h,w,pad);
     if (qrows) queue_strip(a,qy,x,w,pad);
+    if (crows) command_strip(a,cy,x,w,pad);
     bool focus=a->focus==CHAT, busy=active>0;
     const char *text=draft(a)->text->str;
     bool can_send=has_nonspace(text);
@@ -645,6 +683,7 @@ static const char *help =
     "Esc                Return to chat or dismiss\n"
     "Enter / Ctrl+J     Send/queue or insert a line\n"
     "/help              All chat commands\n"
+    "Ctrl+K / Tab       Command palette / slash completion\n"
     "/also task         Start independent work now\n"
     "/focus #id         Select a run for swarm controls\n"
     "/steer #id text    Redirect an active run\n"
@@ -749,14 +788,23 @@ static void details(App *a, GArray *lines, int width) {
 }
 
 static void draw_picker(App *a, int y, int left, int h, int width) {
-    bool opening=a->dialog==OPEN;
+    bool opening=a->dialog==OPEN, pal=a->dialog==PALETTE;
     fill(y+2,left-1,1,width+2,FIELD);
-    editor(&a->field,y+2,left,1,width,true,opening?"Search or enter a directory":"Filter open projects");
+    editor(&a->field,y+2,left,1,width,true,
+           pal?"Filter slash commands…":opening?"Search or enter a directory":"Filter open projects");
     int n=options(a), area=h-7, first=MAX(0,a->choice-area+1);
     for (int i=first; i<n && i-first<area; ++i) {
         int row=y+4+i-first, bg=i==a->choice?SELECTED:SIDE;
         fill(row,left-1,1,width+2,bg);
         hit(a,row,left-1,1,width+2,HIT_ROW,i);
+        if (pal) {
+            Json *item=at(a->commands,palette_index(a,i));
+            const char *usage=str(item,"usage"), *summary=str(item,"summary");
+            int uw=MIN(24, width/2);
+            put(row,left,uw,(num(item,"arg")?BLUE:GOLD)|A_BOLD,bg,usage);
+            if (width > uw + 2) put(row,left+uw+2,width-uw-2,DIM,bg,summary);
+            continue;
+        }
         if (!opening && i==n-1) {
             put(row,left,width,GOLD,bg,"+ Open project");
             continue;
@@ -781,9 +829,10 @@ static void draw_picker(App *a, int y, int left, int h, int width) {
             put(row,left+offset,width-offset,DIM,bg,path);
         }
     }
-    if (!n) put(y+4,left,width,DIM,SIDE,a->matches?"No matches":"Searching…");
+    if (!n) put(y+4,left,width,DIM,SIDE,pal?"No matching commands":a->matches?"No matches":"Searching…");
     if (a->picker_error) put(y+h-3,left,width,RED,SIDE,a->picker_error);
-    put(y+h-2,left,width,DIM,SIDE,opening?"↑ ↓ Move   Tab Browse   Enter Open   Esc Back":
+    put(y+h-2,left,width,DIM,SIDE,pal?"↑ ↓ Move   Enter Run or fill   Esc Back":
+                                  opening?"↑ ↓ Move   Tab Browse   Enter Open   Esc Back":
                                           "↑ ↓ Move   Enter Choose   Esc Back");
 }
 
@@ -792,8 +841,8 @@ static void draw_dialog(App *a, Json *request) {
                           "Quota handoffs","Swarm activity","Keyboard shortcuts","Brief replies",
                           "Add Today item","Edit Today item","Delete Today item?",
                           "Add project to-do","Edit project to-do","Delete project to-do?",
-                          "Remove project?","Queued messages"};
-    bool picker=!request && (a->dialog==OPEN || a->dialog==SWITCH);
+                          "Remove project?","Queued messages","","Commands"};
+    bool picker=!request && (a->dialog==OPEN || a->dialog==SWITCH || a->dialog==PALETTE);
     bool panel=!request && a->dialog==PANEL;
     int w=MIN(COLS-4,panel?110:request || picker || a->dialog==DETAILS || a->dialog==SKILL || a->dialog==QUEUE?78:60);
     int n=request?0:options(a);

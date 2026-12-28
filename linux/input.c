@@ -110,10 +110,26 @@ Json *detail_job(App *a) { return detail(a,a->node,NULL); }
 static Editor *active_editor(App *a) {
     if (a->dialog == ADD_GLOBAL_TODO || a->dialog == EDIT_GLOBAL_TODO ||
         a->dialog == ADD_PROJECT_TODO || a->dialog == EDIT_PROJECT_TODO) return &a->field;
-    if (a->dialog == OPEN || a->dialog == SWITCH || (a->dialog == DETAILS && eq(str(detail_job(a),"role"),"lead")
+    if (a->dialog == OPEN || a->dialog == SWITCH || a->dialog == PALETTE ||
+        (a->dialog == DETAILS && eq(str(detail_job(a),"role"),"lead")
         && !num(a->state,"asking"))) return &a->field;
     if (a->focus == CHAT && !a->dialog && !a->sending) return draft(a);
     return NULL;
+}
+
+void filter_commands(App *a) {
+    Json *cmds = a->commands;
+    g_autofree char *query = g_utf8_casefold(a->field.text->str,-1);
+    const char *q = query;
+    while (*q == '/' || *q == ' ') ++q;
+    g_array_set_size(a->palette_rows,0);
+    a->choice = 0;
+    for (int i=0; i<count(cmds); ++i) {
+        Json *c = at(cmds,i);
+        g_autofree char *joined = g_strconcat(str(c,"cmd")," ",str(c,"usage")," ",str(c,"summary"),NULL);
+        g_autofree char *hay = g_utf8_casefold(joined,-1);
+        if (!*q || strstr(hay,q)) g_array_append_val(a->palette_rows,i);
+    }
 }
 
 void filter_projects(App *a) {
@@ -172,6 +188,7 @@ static void show(App *a, Dialog dialog) {
     if (dialog == ADD_PROJECT_TODO) a->show_project_todos = true;
     if (dialog == OPEN) search(a);
     if (dialog == SWITCH) filter_projects(a);
+    if (dialog == PALETTE) filter_commands(a);
     if (dialog == LEAD)
         for (guint i=0; i<a->providers->len; ++i)
             if (eq(str(provider(a,i),"key"),str(a->state,"lead"))) a->choice = i;
@@ -261,6 +278,7 @@ int options(App *a) {
     switch (a->dialog) {
     case OPEN: return count(a->matches);
     case SWITCH: return a->switch_rows->len+1;
+    case PALETTE: return a->palette_rows->len;
     case LEAD: return a->providers->len;
     case SETTINGS: return 8;
     case DELETE_GLOBAL_TODO: case DELETE_PROJECT_TODO: case REMOVE_PROJECT: return 2;
@@ -321,6 +339,21 @@ static void choose(App *a) {
     case SWITCH:
         if (i == options(a)-1) show(a,OPEN);
         else select_project(a,switch_index(a,i));
+        return;
+    case PALETTE:
+        if (i >= 0 && i < (int)a->palette_rows->len) {
+            Json *c = at(a->commands, palette_index(a, i));
+            const char *cmd = str(c, "cmd");
+            bool needs_arg = num(c, "arg");
+            show(a, NONE);
+            a->focus = CHAT;
+            if (!needs_arg) {
+                command(a, "send", cmd, 0);
+            } else {
+                g_autofree char *filled = g_strconcat(cmd, " ", NULL);
+                field_set(draft(a), filled);
+            }
+        }
         return;
     case LEAD: command(a,"lead",str(provider(a,i),"key"),0); break;
     case SETTINGS:
@@ -453,6 +486,7 @@ static void picker_input(App *a, int k) {
         edit(&a->field,k);
         if (length != a->field.text->len) {
             if (a->dialog == OPEN) search(a);
+            else if (a->dialog == PALETTE) filter_commands(a);
             else filter_projects(a);
         }
     }
@@ -463,6 +497,7 @@ void input(App *a, wint_t key, bool special) {
         a->paste=false;
         if (a->dialog == OPEN) search(a);
         if (a->dialog == SWITCH) filter_projects(a);
+        if (a->dialog == PALETTE) filter_commands(a);
         return;
     }
     if (special && key == PASTE_START) { a->paste=true; return; }
@@ -506,7 +541,7 @@ void input(App *a, wint_t key, bool special) {
         else a->focus=CHAT;
         return;
     }
-    if (a->dialog == OPEN || a->dialog == SWITCH) {
+    if (a->dialog == OPEN || a->dialog == SWITCH || a->dialog == PALETTE) {
         picker_input(a,k);
         return;
     }
@@ -537,8 +572,18 @@ void input(App *a, wint_t key, bool special) {
         return;
     }
     switch (k) {
-    case '\t': case KEY_BTAB:
-        cycle_focus(a, k=='\t' ? 1 : -1);
+    case '\t':
+        if (a->focus == CHAT && !a->sending) {
+            const char *d = draft(a)->text->str;
+            if (d[0] == '/' && d[1] != '/' && !strchr(d, '\n')) {
+                command(a, "complete", d, 0);
+                return;
+            }
+        }
+        cycle_focus(a, 1);
+        return;
+    case KEY_BTAB:
+        cycle_focus(a, -1);
         return;
     case KEY_F(1): show(a,HELP); return;
     case KEY_F(2):
@@ -556,6 +601,7 @@ void input(App *a, wint_t key, bool special) {
     case KEY_F(7): command(a,"diff",NULL,0); return;
     case 2: a->hide_left=a->hide_right=!(a->hide_left || a->hide_right); a->focus=CHAT; return;
     case 7: inspect(a,focused_index(a),-1); return;
+    case 11: show(a,PALETTE); return;
     case 14: show(a,OPEN); return;
     case 15: show(a,SWITCH); return;
     case 16: show(a,LEAD); return;

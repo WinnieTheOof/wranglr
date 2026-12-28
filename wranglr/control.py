@@ -10,6 +10,32 @@ from .state import Project, Turn
 
 MAX_ACTIVE = 4
 MAX_AUTO = 6
+COMMANDS: tuple[tuple[str, str, str, bool], ...] = (
+    ("/also", "/also task", "Start independent work alongside active runs", True),
+    ("/queue", "/queue task", "Enqueue a message even while a question is open", True),
+    ("/runs", "/runs", "Show active runs, questions and stall idle time", False),
+    ("/focus", "/focus #id", "Select an active swarm for sidebar and controls", True),
+    ("/steer", "/steer [#id] note", "Redirect the lead at its next checkpoint", True),
+    ("/steer!", "/steer! [#id] note", "Stop current calls and replan from progress", True),
+    ("/answer", "/answer [#id] text", "Answer a pending clarification question", True),
+    ("/stop", "/stop [#id]", "Cancel a run and pause queue draining", False),
+    ("/recover", "/recover [#id]", "Continue a stopped, partial or failed run", False),
+    ("/restart", "/restart", "Reset lead context while keeping memory and devlog", False),
+    ("/memory", "/memory", "Show pinned project memory and milestones", False),
+    ("/remember", "/remember note", "Pin a fact or architectural decision", True),
+    ("/forget", "/forget N", "Remove a numbered project memory pin", True),
+    ("/devlog", "/devlog", "Inspect the project timeline and next steps", False),
+    ("/team", "/team", "List persistent project specialists", False),
+    ("/hire", "/hire name provider role", "Hire a persistent domain specialist", True),
+    ("/fire", "/fire name", "Remove a hired specialist", True),
+    ("/stats", "/stats", "Inspect measured usage, duration and USD costs", False),
+    ("/config", "/config", "Show active .wranglr.toml and provider config", False),
+    ("/review", "/review on|off|task", "Toggle peer review or run a reviewed task", True),
+    ("/auto", "/auto N|off", "Work through the first N open to-dos (max 6)", True),
+    ("/diff", "/diff [#id N]", "View project or worker worktree Git diff", False),
+    ("/nvim", "/nvim [#id N]", "Open read-only diff in Neovim", False),
+    ("/help", "/help", "Show all chat commands", False),
+)
 HELP = """Enter sends a prompt. During work it queues the next message.
 When the lead asks a question, plain chat answers it.
 
@@ -67,6 +93,122 @@ def require(text, example):
     if not text:
         raise ValueError(f"Usage: {example}")
     return text
+
+
+def _common_prefix(values: list[str]) -> str:
+    if not values:
+        return ""
+    prefix = values[0]
+    for item in values[1:]:
+        while not item.startswith(prefix):
+            prefix = prefix[:-1]
+            if not prefix:
+                return ""
+    return prefix
+
+
+def suggest_commands(text: str, project: Project, available: dict | None = None,
+                     limit: int = 8) -> list[dict]:
+    """Return matching slash commands or contextual argument completions."""
+    if not text.startswith("/") or text.startswith("//") or "\n" in text:
+        return []
+    if " " not in text:
+        query = text.lower()
+        prefix_hits = []
+        other_hits = []
+        for cmd, usage, summary, takes_arg in COMMANDS:
+            entry = {
+                "cmd": cmd,
+                "insert": cmd + (" " if takes_arg else ""),
+                "label": usage,
+                "hint": summary,
+                "immediate": not takes_arg,
+            }
+            if cmd.startswith(query):
+                prefix_hits.append(entry)
+            elif query[1:] and (query[1:] in cmd or query[1:] in summary.lower()):
+                other_hits.append(entry)
+        return (prefix_hits + other_hits)[:limit]
+
+    cmd, _, rest = text.partition(" ")
+    cmd = cmd.lower()
+    arg = rest.lstrip()
+    results: list[dict] = []
+
+    def add(insert: str, label: str, hint: str, *, immediate: bool = False):
+        if not arg or insert[len(cmd) + 1:].lower().startswith(arg.lower()):
+            results.append({"cmd": cmd, "insert": insert, "label": label, "hint": hint, "immediate": immediate})
+
+    if cmd in ("/focus", "/steer", "/steer!", "/stop"):
+        suffix = " " if cmd in ("/steer", "/steer!") else ""
+        for t in project.active_turns:
+            add(f"{cmd} #{t.id}{suffix}", f"#{t.id} @{t.lead}", " ".join(t.request.split())[:60],
+                immediate=cmd in ("/focus", "/stop"))
+    elif cmd == "/answer":
+        candidates = [t for t in project.active_turns if t.question] or project.active_turns
+        for t in candidates:
+            add(f"/answer #{t.id} ", f"#{t.id}", (t.question or t.request)[:60])
+    elif cmd == "/recover":
+        for t in reversed(project.turns):
+            if t.status in ("failed", "partial", "stopped"):
+                add(f"/recover #{t.id}", f"#{t.id} {t.status}", " ".join(t.request.split())[:60], immediate=True)
+    elif cmd in ("/diff", "/nvim"):
+        for t in reversed(project.turns):
+            for idx, job in enumerate(t.assignments, 1):
+                if job.worktree:
+                    add(f"{cmd} #{t.id} {idx}", f"#{t.id} {idx} · {job.title}", job.worktree[-50:], immediate=True)
+    elif cmd == "/fire":
+        for name in sorted(project.team):
+            entry = project.team[name]
+            add(f"/fire {name}", name, f"[{entry['provider']}] {entry['role']}", immediate=True)
+    elif cmd == "/hire":
+        parts = arg.split()
+        if len(parts) == 1 and rest.endswith(" "):
+            for key in sorted(available or ()):
+                add(f"/hire {parts[0]} {key} ", f"{parts[0]} {key}", "Provider for specialist")
+        elif len(parts) == 2 and not rest.endswith(" "):
+            for key in sorted(available or ()):
+                if key.startswith(parts[1].lstrip("@").lower()):
+                    results.append({
+                        "cmd": cmd,
+                        "insert": f"/hire {parts[0]} {key} ",
+                        "label": f"{parts[0]} {key}",
+                        "hint": "Provider for specialist",
+                        "immediate": False,
+                    })
+    elif cmd == "/review":
+        for opt, desc in (("on", "Enable peer review by default"), ("off", "Disable default peer review")):
+            add(f"/review {opt}", opt, desc, immediate=True)
+    elif cmd == "/auto":
+        open_count = sum(1 for t in project.todos if not t.done)
+        for n in range(1, min(MAX_AUTO, open_count) + 1):
+            add(f"/auto {n}", str(n), f"Run first {n} open project to-do{'s' if n != 1 else ''}", immediate=True)
+        add("/auto off", "off", "Stop autonomy after the current item", immediate=True)
+    elif cmd == "/forget":
+        for idx, note in enumerate(project.memory, 1):
+            add(f"/forget {idx}", str(idx), " ".join(note.split())[:60], immediate=True)
+
+    return results[:limit]
+
+
+def complete_command(text: str, project: Project, available: dict | None = None) -> str:
+    """Complete a slash command or its argument using Tab."""
+    suggestions = suggest_commands(text, project, available, limit=20)
+    if not suggestions:
+        return text
+    if len(suggestions) == 1:
+        return suggestions[0]["insert"]
+    if " " not in text:
+        names = [s["cmd"] for s in suggestions]
+        prefix = _common_prefix(names)
+        if len(prefix) > len(text):
+            return prefix
+        return suggestions[0]["insert"]
+    inserts = [s["insert"] for s in suggestions]
+    prefix = _common_prefix(inserts)
+    if len(prefix) > len(text):
+        return prefix
+    return suggestions[0]["insert"]
 
 
 def runs(project):

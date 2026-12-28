@@ -263,9 +263,15 @@ static void receive(App *a, Json *obj) {
         a->dialog=PANEL;
         a->detail_scroll=0;
         a->ctrl_t_chord=false;
+    } else if (eq(event, "completed")) {
+        int idx = num(obj, "selected");
+        if (idx >= 0 && idx < (int)a->drafts->len)
+            field_set(g_ptr_array_index(a->drafts, idx), str(obj, "text"));
     } else if (eq(event, "skill")) {
         g_free(a->skill);
         a->skill = g_strdup(str(obj, "text"));
+        json_object_put(a->commands);
+        a->commands = json_object_get(get(obj, "commands"));
     } else if (eq(event, "notice")) {
         a->sending = false;
         notice(a, str(obj, "text"));
@@ -330,6 +336,7 @@ int main(int argc, char **argv) {
              .providers=g_ptr_array_new(), .jobs=g_ptr_array_new(),
              .hits=g_array_new(FALSE,FALSE,sizeof(Hit)), .branches=g_array_new(FALSE,FALSE,sizeof(Branch)),
              .switch_rows=g_array_new(FALSE,FALSE,sizeof(int)),
+             .palette_rows=g_array_new(FALSE,FALSE,sizeof(int)),
              .folds=g_hash_table_new(g_direct_hash,g_direct_equal)};
     GString *buf = g_string_new(NULL);
     initscr(); raw(); nonl(); noecho(); keypad(stdscr,TRUE); set_escdelay(40);
@@ -382,10 +389,12 @@ int main(int argc, char **argv) {
     json_object_put(a.state);
     json_object_put(a.matches);
     json_object_put(a.panel);
+    json_object_put(a.commands);
     g_queue_free_full(a.permissions,drop_json);
     g_ptr_array_unref(a.drafts); g_ptr_array_unref(a.providers); g_ptr_array_unref(a.jobs);
     g_array_free(a.branches, TRUE); g_array_free(a.hits, TRUE); g_hash_table_unref(a.folds);
     g_array_free(a.switch_rows, TRUE);
+    g_array_free(a.palette_rows, TRUE);
     g_string_free(a.outbox,TRUE);
     g_string_free(a.field.text,TRUE); g_string_free(buf,TRUE);
     g_free(a.skill); g_free(a.notice); g_free(a.picker_error);

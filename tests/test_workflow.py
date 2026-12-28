@@ -9,7 +9,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
 from wranglr import journal
-from wranglr.control import Controller
+from wranglr.control import Controller, complete_command, suggest_commands
 from wranglr.engine import Engine
 from wranglr.providers import Provider, discover
 from wranglr.state import Job, Project, Store, Todo, Turn
@@ -376,6 +376,58 @@ class WorkflowUITests(unittest.IsolatedAsyncioTestCase):
             await pilot.pause()
             self.assertEqual("Branch is main", app.current.turns[0].reply)
             self.assertEqual("Parallel done", app.current.turns[1].reply)
+
+    async def test_slash_completion_and_command_palette_and_colored_diff(self):
+        from wranglr.app import Wranglr
+        from wranglr.widgets import CommandPalette, Details, format_diff
+
+        styled = format_diff("diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n-old\n+new\n")
+        self.assertIn("+new", styled.plain)
+        self.assertTrue(len(styled.spans) >= 5)
+
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        store = Store(root / "state")
+        self.addCleanup(store.close)
+        repo = root / "proj"
+        repo.mkdir()
+        providers = {"codex": Provider("Codex", ("fake",)), "claude": Provider("Claude", ("fake",))}
+        app = Wranglr(store, providers, path=repo, runner=AsyncMock(return_value="ok"))
+        app.current.team["backend"] = {"provider": "claude", "role": "API"}
+        app.current.memory.append("Keep things simple")
+
+        # Pure completion tests
+        self.assertEqual("/devlog", complete_command("/dev", app.current, app.engine.available))
+        self.assertEqual("/fire backend", complete_command("/fire b", app.current, app.engine.available))
+        self.assertEqual("/hire api claude ", complete_command("/hire api cl", app.current, app.engine.available))
+        self.assertEqual("/forget 1", complete_command("/forget ", app.current, app.engine.available))
+        self.assertTrue(any(s["cmd"] == "/steer" for s in suggest_commands("/st", app.current, app.engine.available)))
+
+        async with app.run_test(size=(128, 36)) as pilot:
+            # Typing /dev shows command bar, Tab completes to /devlog.
+            app.editor.load_text("/dev")
+            await pilot.pause()
+            self.assertTrue(app.command_bar.display)
+            await pilot.press("tab")
+            await pilot.pause()
+            self.assertEqual("/devlog", app.editor.text)
+
+            # Ctrl+K opens CommandPalette; filtering for "stats" and pressing Enter opens stats panel.
+            app.editor.load_text("")
+            await pilot.press("ctrl+k")
+            await pilot.pause()
+            self.assertIsInstance(app.screen, CommandPalette)
+            await pilot.press("s", "t", "a", "t", "s", "enter")
+            await pilot.pause()
+            self.assertIsInstance(app.screen, Details)
+            await pilot.press("escape")
+            await pilot.pause()
+
+            # Filtering for "remember" fills "/remember " into the composer.
+            await pilot.press("ctrl+k")
+            await pilot.pause()
+            await pilot.press("r", "e", "m", "e", "m", "b", "e", "r", "enter")
+            await pilot.pause()
+            self.assertEqual("/remember ", app.editor.text)
 
 
 if __name__ == "__main__":
