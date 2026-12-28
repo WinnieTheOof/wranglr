@@ -15,6 +15,7 @@ from textual.screen import ModalScreen
 from textual.widgets import Input, OptionList, Static, TextArea
 from textual.widgets.option_list import Option
 
+from .acp import PermissionRequest
 from .projects import (
     discover_projects, fuzzy_score, resolve_directory, search_projects, shorten_path,
 )
@@ -610,6 +611,40 @@ class Handoff(Dialog):
                                        "the assignment, brief context and project access."))
             with Horizontal(classes="keys"):
                 yield Link(" ^Y  Allow turn ", self.action_allow)
+                yield Link(" Esc  Decline ", self.action_close)
+
+    def action_allow(self):
+        self.dismiss(True)
+
+
+class ToolPermission(Dialog):
+    BINDINGS = [("ctrl+y", "allow", "Allow")]
+
+    def __init__(self, project, provider_key: str, label: str, request: PermissionRequest):
+        super().__init__()
+        self.project = project
+        self.provider_key = provider_key
+        self.label = label
+        self.request = request
+
+    def compose(self):
+        heading = self.request.title or "Tool action"
+        if self.request.kind and self.request.kind.lower() not in heading.lower():
+            heading = f"{heading} [{self.request.kind}]"
+        with Vertical(classes="dialog wide"):
+            yield Static("Permission required", classes="heading")
+            with VerticalScroll():
+                body = Text.assemble(
+                    (shorten(self.project.path) + "\n\n", MUTED),
+                    (f"@{self.provider_key} ({self.label})", PEACH),
+                    (" requests tool permission:\n\n", PAPER),
+                    (heading, "bold " + PAPER),
+                )
+                if self.request.detail:
+                    body.append("\n\n" + self.request.detail, MUTED)
+                yield Static(body)
+            with Horizontal(classes="keys"):
+                yield Link(" ^Y  Allow ", self.action_allow)
                 yield Link(" Esc  Decline ", self.action_close)
 
     def action_allow(self):

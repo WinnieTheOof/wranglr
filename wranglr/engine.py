@@ -7,6 +7,7 @@ import time
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 
+from .acp import PermissionRequest
 from .providers import Provider, ProviderError, QuotaExceeded, run_cli
 from .usage import LOW, Usage, claude_event, percent
 from .state import Job, Project, Turn
@@ -22,6 +23,7 @@ TODO_BLOCK_RE = re.compile(r"```wranglr-todos(?:[ \t]*\r?\n|[ \t]+)(.*?)```", re
 Runner = Callable[[Provider, str, Path], Awaitable[str]]
 Approval = Callable[[Project, list[Job]], Awaitable[bool]]
 Permission = Callable[[Project, str, str, str], Awaitable[bool]]
+ToolPermission = Callable[[Project, str, PermissionRequest], Awaitable[bool]]
 
 
 def compact(data) -> str:
@@ -266,7 +268,8 @@ class Engine:
     def __init__(self, providers: dict[str, Provider], changed: Callable[[Project, Turn], None],
                  approve: Approval, runner: Runner = run_cli, authorize: Permission | None = None,
                  activity: Callable[[], None] | None = None,
-                 project_changed: Callable[[Project], None] | None = None):
+                 project_changed: Callable[[Project], None] | None = None,
+                 permit: ToolPermission | None = None):
         self.providers = providers
         self.available = {k: v.label for k, v in providers.items() if v.command}
         self.changed = changed
@@ -275,6 +278,7 @@ class Engine:
         self.authorize = authorize
         self.activity = activity
         self.project_changed = project_changed
+        self.permit = permit
         self.status = Status()
         self.usage: dict[str, Usage] = {}
         self.models: dict[str, str] = {k: v.model for k, v in providers.items() if v.model}
@@ -312,11 +316,32 @@ class Engine:
                 node.model = known
                 if active_turn is not None:
                     self.changed(project, active_turn)
+        async def request_permission(req: PermissionRequest) -> bool:
+            if not self.permit:
+                return False
+            previous = node.status
+            node.status = "approval"
+            summary = " ".join(req.title.split())[:60] or "tool"
+            record("? Permission · " + summary)
+            if active_turn is not None:
+                self.changed(project, active_turn)
+            try:
+                with self.status.approval():
+                    allowed = await self.permit(project, key, req)
+            finally:
+                if node.status == "approval":
+                    node.status = previous
+                if active_turn is not None:
+                    self.changed(project, active_turn)
+            record(("✓ Allowed · " if allowed else "× Declined · ") + summary)
+            return allowed
+
         isolated = isinstance(node, Job) and bool(node.worktree)
         cwd = Path(node.worktree) if isolated else project.path
         if self.run is run_cli:
             return await run_cli(provider, prompt, cwd, activity=record, usage=usage,
-                                 model=set_model, isolated=isolated)
+                                 model=set_model, permit=request_permission if self.permit else None,
+                                 isolated=isolated)
         return await self.run(provider, prompt, cwd)
 
     async def backup(self, project: Project, pool: Pool, source: str, reason: str) -> str | None:

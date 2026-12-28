@@ -12,14 +12,14 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
+from .acp import PermissionHandler, PermissionRequest, run_acp
 from .activity import Stream, quota_error
 
 BUILTINS = {
     "codex": ("Codex", "exec", "--json", "--ephemeral", "--color", "never",
               "--skip-git-repo-check", "--sandbox", "workspace-write", "-"),
     "claude": ("Claude", "--print", "--verbose", "--output-format", "stream-json"),
-    "agy": ("Agy", "--sandbox", "--disable-slash-commands",
-            "--input-format", "stream-json", "--output-format", "stream-json"),
+    "agy": ("Agy", "acp", "--sandbox", "--stdio"),
 }
 TIMEOUT = 15 * 60
 MAX_OUTPUT = 2 * 1024 * 1024
@@ -145,8 +145,8 @@ def _agy_hint(message: str) -> str:
         return "Run agy login in a terminal, then retry."
     if re.search(r"sandbox|bubblewrap|bwrap|operation not permitted", message, re.I):
         return "Check agy --sandbox in a terminal on this machine."
-    if re.search(r"unknown flag|flag provided but not defined|input-format", message, re.I):
-        return "Update Antigravity CLI to a version with stream-json input."
+    if re.search(r"unknown (?:flag|command)|flag provided but not defined|input-format|\bacp\b", message, re.I):
+        return "Update Antigravity CLI to a version with acp support."
     return ""
 
 
@@ -154,12 +154,15 @@ async def run_cli(provider: Provider, prompt: str, cwd: Path, *,
                   activity: Callable[[str], None] = lambda _: None,
                   usage: Callable[[dict], None] = lambda _: None,
                   model: Callable[[str], None] = lambda _: None,
+                  permit: PermissionHandler | None = None,
                   isolated: bool = False) -> str:
     if not provider.command:
         raise ProviderError(f"{provider.label} is unavailable. Check your PATH or switch with Ctrl+P.")
     argv = [prompt if arg == "{prompt}" else arg for arg in provider.command]
-    use_stdin = "{prompt}" not in provider.command
-    agy = provider.streaming and "--input-format" in provider.command
+    acp = provider.streaming and len(provider.command) > 1 and provider.command[1] == "acp"
+    agy_stream = provider.streaming and "--input-format" in provider.command
+    agy = acp or agy_stream
+    use_stdin = acp or "{prompt}" not in provider.command
 
     def failure(message: str) -> ProviderError:
         hint = _agy_hint(message) if agy else ""
@@ -170,7 +173,7 @@ async def run_cli(provider: Provider, prompt: str, cwd: Path, *,
             try:
                 # Keep the prompt out of argv and below Linux's per-argument size limit.
                 data = (json.dumps({"event": "user", "message": {"content": prompt}},
-                                   ensure_ascii=False) + "\n") if agy else prompt
+                                   ensure_ascii=False) + "\n") if agy_stream else prompt
                 proc.stdin.write(data.encode())
                 await proc.stdin.drain()
             except (BrokenPipeError, ConnectionResetError):
@@ -193,6 +196,17 @@ async def run_cli(provider: Provider, prompt: str, cwd: Path, *,
         )
     except OSError as exc:
         raise ProviderError(f"Could not start {provider.label}: {exc}") from exc
+    if acp:
+        try:
+            async with asyncio.timeout(TIMEOUT):
+                return await run_acp(
+                    proc, prompt, cwd,
+                    label=provider.label, max_output=MAX_OUTPUT,
+                    failure=failure, quota_exc=QuotaExceeded, stop=_stop,
+                    activity=activity, model=model, permit=permit,
+                )
+        except TimeoutError as exc:
+            raise ProviderError(f"{provider.label} timed out after {TIMEOUT // 60} minutes.") from exc
     async def output() -> str:
         if not provider.streaming:
             return await _read(proc.stdout)

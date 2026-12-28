@@ -140,8 +140,9 @@ with tempfile.TemporaryDirectory() as home:
     term.quit()
     print("OK · local provider, Unicode paste and restored chat")
 
-    # Use the actual provider discovery + CLI adapter. One agent has already
-    # answered here, so switching the lead exercises the persisted project too.
+    # Use the actual provider discovery + ACP CLI adapter. One agent has already
+    # answered here, so switching the lead exercises the persisted project and
+    # live tool permission relay (Ctrl+Y allow / Esc decline) in the native modal.
     agy = root / "tools/agy"
     agy.write_text("#!" + sys.executable + "\n" + r'''
 import json
@@ -151,18 +152,68 @@ if "--help" in sys.argv:
 if "usage" in sys.argv:
     print("{}")
     raise SystemExit(0)
-if "--input-format" in sys.argv:
-    prompt = json.loads(sys.stdin.readline())["message"]["content"]
-else:
-    prompt = sys.argv[-1]
+assert sys.argv[1] == "acp" and "--sandbox" in sys.argv and "--stdio" in sys.argv
+def send(obj):
+    print(json.dumps(obj), flush=True)
+def recv():
+    line = sys.stdin.readline()
+    return json.loads(line) if line else None
+init = recv()
+send({"jsonrpc": "2.0", "id": init["id"], "result": {"protocolVersion": 1}})
+sess = recv()
+send({"jsonrpc": "2.0", "id": sess["id"], "result": {
+    "sessionId": "smoke-sess",
+    "configOptions": [{"id": "model", "category": "model", "currentValue": "models/gemini-2.5-pro"}],
+}})
+req = recv()
+prompt = req["params"]["prompt"][0]["text"]
 request = json.loads(prompt.splitlines()[-1])
-if request.get("request") != "Improve the experience" or not request["history"]:
-    raise SystemExit("Expected project history and the current request")
-print(json.dumps({"event":"init", "init":{}}))
-print(json.dumps({"event":"step_update", "step_update":{
-    "step_type":"tool", "step_index":2, "state":"DONE", "tool_name":"read_file"}}))
-print(json.dumps({"event":"result", "result":{
-    "status":"SUCCESS", "response":"Agy answered successfully", "num_turns":1}}))
+if request.get("request") == "Improve the experience":
+    if not request["history"]:
+        raise SystemExit("Expected project history and the current request")
+    send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "smoke-sess", "update": {
+        "sessionUpdate": "tool_call", "toolCallId": "t1", "kind": "read", "status": "completed",
+        "locations": [{"path": "README.md"}],
+    }}})
+    send({"jsonrpc": "2.0", "id": 7, "method": "session/request_permission", "params": {
+        "sessionId": "smoke-sess",
+        "toolCall": {
+            "toolCallId": "t2",
+            "title": "Run command",
+            "kind": "execute",
+            "rawInput": {"CommandLine": "git push origin main"},
+        },
+        "options": [
+            {"optionId": "allow_once", "kind": "allow_once", "name": "Allow once"},
+            {"optionId": "reject_once", "kind": "reject_once", "name": "Deny"},
+        ],
+    }})
+    perm = recv()
+    choice = perm["result"]["outcome"]["optionId"]
+    text = "Agy answered successfully" if choice == "allow_once" else "Agy tool declined"
+elif request.get("request") == "Decline this tool":
+    send({"jsonrpc": "2.0", "id": 8, "method": "session/request_permission", "params": {
+        "sessionId": "smoke-sess",
+        "toolCall": {
+            "toolCallId": "t3",
+            "title": "Delete file",
+            "kind": "delete",
+            "locations": [{"path": "danger.txt"}],
+        },
+        "options": [
+            {"optionId": "allow_once", "kind": "allow_once", "name": "Allow once"},
+            {"optionId": "reject_once", "kind": "reject_once", "name": "Deny"},
+        ],
+    }})
+    perm = recv()
+    choice = perm["result"]["outcome"]["optionId"]
+    text = "Agy declined cleanly" if choice == "reject_once" else "Unexpected allow"
+else:
+    text = "Agy fallback"
+send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "smoke-sess", "update": {
+    "sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": text},
+}}})
+send({"jsonrpc": "2.0", "id": req["id"], "result": {"stopReason": "end_turn"}})
 ''')
     agy.chmod(0o700)
     term = Terminal(str(root), root=root)
@@ -172,9 +223,20 @@ print(json.dumps({"event":"result", "result":{
     term.send("j\r")
     term.expect("Agy ▾")
     term.send("Improve the experience\r")
+    term.expect("Permission required")
+    term.expect("git push origin main")
+    term.send("\x19")  # Ctrl+Y allows tool permission inline.
     term.expect("Agy answered successfully")
+    term.send("\x10")
+    term.expect("gemini-2.5-pro")
+    term.send("\x1b")
+    term.send("Decline this tool\r")
+    term.expect("Permission required")
+    term.expect("danger.txt")
+    term.send("\x1b")  # Esc declines tool permission inline.
+    term.expect("Agy declined cleanly")
     term.quit()
-    print("OK · switching orchestrator to Agy and reading its final response")
+    print("OK · Agy ACP adapter, model extraction, and live Ctrl+Y / Esc tool permission relay")
 
     term = Terminal(str(root), root=root)
     term.expect("Agy answered successfully")

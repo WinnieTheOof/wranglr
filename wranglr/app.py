@@ -19,7 +19,7 @@ from .usage import LOW, Usage, Window, read_usage
 from .widgets import (
     COLORS, DIM, ICE, MINT, MUTED, PAPER, PEACH, RED, AddProject, Approval, Composer,
     Activity, Details, EditTodo, Handoff, JobView, Link, Picker, ProjectSwitcher,
-    QueueDialog, Transcript, shorten, status_line,
+    QueueDialog, ToolPermission, Transcript, shorten, status_line,
 )
 
 CHORD_HINT = "^T: t Project to-dos · a Add project · g Add Today · h Helper · q Queue · Esc Cancel"
@@ -57,7 +57,7 @@ class Wranglr(App):
         self.providers = providers
         self.demo = demo
         self.engine = Engine(providers, self.changed, self.approve, runner, self.authorize,
-                             project_changed=self.project_changed)
+                             project_changed=self.project_changed, permit=self.permit_tool)
         self.polling = False
         self.projects = self.store.projects()
         self.current = self.project(path or (self.projects[0].path if self.projects else Path.cwd()))
@@ -845,6 +845,9 @@ class Wranglr(App):
     async def authorize(self, project, source, target, reason):
         return await self.confirm_turn(Handoff(project, source, target, reason))
 
+    async def permit_tool(self, project: Project, provider_key: str, request):
+        return await self.confirm_turn(ToolPermission(project, provider_key, self.label(provider_key), request))
+
     async def confirm_turn(self, dialog):
         async with self.approvals:
             result = asyncio.get_running_loop().create_future()
@@ -852,7 +855,12 @@ class Wranglr(App):
                 if not result.done():
                     result.set_result(bool(choice))
             await self.push_screen(dialog, resolve)
-            return await result
+            try:
+                return await result
+            except asyncio.CancelledError:
+                if dialog.is_mounted:
+                    dialog.dismiss(False)
+                raise
 
     def can_start_turn(self, project: Project) -> str | None:
         if project.lead not in self.engine.available:

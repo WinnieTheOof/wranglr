@@ -7,6 +7,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from wranglr.acp import PermissionRequest, choose_permission_outcome, extract_acp_model, parse_permission_request
 from wranglr.activity import Stream
 from wranglr.providers import (
     Provider, ProviderError, QuotaExceeded, discover, executable,
@@ -71,51 +72,229 @@ command = ["/bin/echo", "{prompt}"]
             with self.assertRaisesRegex(ProviderError, "2 MiB"):
                 await run_cli(noisy, "", self.root)
 
-    def agy(self, *events):
+    def agy(self, script_body: str):
         binary = self.root / "agy"
-        stream = "\n".join(map(json.dumps, events))
         binary.write_text(f"""#!{sys.executable}
 import json, sys
 from pathlib import Path
-assert '--sandbox' in sys.argv and '--disable-slash-commands' in sys.argv
+assert sys.argv[1] == 'acp'
+assert '--sandbox' in sys.argv and '--stdio' in sys.argv
 assert '--print' not in sys.argv and '--dangerously-skip-permissions' not in sys.argv
-for flag in ('--input-format', '--output-format'):
-    assert sys.argv[sys.argv.index(flag)+1] == 'stream-json'
-Path('request.json').write_text(sys.stdin.read())
-print({stream!r})
+assert '--input-format' not in sys.argv and '--output-format' not in sys.argv
+
+def send(obj):
+    print(json.dumps(obj), flush=True)
+
+def recv():
+    line = sys.stdin.readline()
+    return json.loads(line) if line else None
+
+{script_body}
 """)
         binary.chmod(0o700)
         with patch("wranglr.providers.executable", return_value=str(binary)):
             return discover(self.root / "providers.toml")["agy"]
 
-    async def test_agy_prompt_and_final_result(self):
+    async def test_agy_acp_prompt_model_activity_and_final_result(self):
         plan = '{"tasks":[["codex","Index","Read only"]]}'
-        provider = self.agy(
-            {"event": "init", "init": {}},
-            {"event": "step_update", "step_update": {"step_type": "agent_response", "text_delta": "working"}},
-            {"event": "step_update", "step_update": {"step_type": "tool", "state": "DONE",
-             "tool_info": {"name": "run_command", "parameters": {"CommandLine": "echo secret"}, "output": "private"}}},
-            {"event": "result", "result": {"status": "SUCCESS", "response": plan + "\n"}},
-        )
+        provider = self.agy(f"""
+init = recv()
+assert init['method'] == 'initialize'
+send({{'jsonrpc': '2.0', 'id': init['id'], 'result': {{'protocolVersion': 1}}}})
+sess = recv()
+assert sess['method'] == 'session/new'
+Path('cwd.txt').write_text(sess['params']['cwd'])
+send({{'jsonrpc': '2.0', 'id': sess['id'], 'result': {{
+    'sessionId': 'sess-1',
+    'configOptions': [{{'id': 'model', 'category': 'model', 'currentValue': 'models/gemini-2.5-pro'}}],
+}}}})
+req = recv()
+assert req['method'] == 'session/prompt'
+assert req['params']['sessionId'] == 'sess-1'
+Path('prompt.txt').write_text(req['params']['prompt'][0]['text'])
+send({{'jsonrpc': '2.0', 'method': 'session/update', 'params': {{'sessionId': 'sess-1', 'update': {{
+    'sessionUpdate': 'agent_thought_chunk', 'content': {{'type': 'text', 'text': 'internal reasoning'}}
+}}}}}})
+send({{'jsonrpc': '2.0', 'method': 'session/update', 'params': {{'sessionId': 'sess-1', 'update': {{
+    'sessionUpdate': 'tool_call', 'toolCallId': 't1', 'kind': 'execute', 'status': 'pending',
+    'title': 'Run secret command', 'rawInput': {{'CommandLine': 'git status --porcelain'}}
+}}}}}})
+send({{'jsonrpc': '2.0', 'method': 'session/update', 'params': {{'sessionId': 'sess-1', 'update': {{
+    'sessionUpdate': 'tool_call_update', 'toolCallId': 't1', 'status': 'completed'
+}}}}}})
+# Unknown server->client request must receive -32601 without stalling.
+send({{'jsonrpc': '2.0', 'id': 99, 'method': 'client/unknown', 'params': {{}}}})
+err_resp = recv()
+assert err_resp['id'] == 99 and err_resp['error']['code'] == -32601
+send({{'jsonrpc': '2.0', 'method': 'session/update', 'params': {{'sessionId': 'sess-1', 'update': {{
+    'sessionUpdate': 'agent_message_chunk', 'content': {{'type': 'text', 'text': {plan[:12]!r}}}
+}}}}}})
+send({{'jsonrpc': '2.0', 'method': 'session/update', 'params': {{'sessionId': 'sess-1', 'update': {{
+    'sessionUpdate': 'agent_message_chunk', 'content': {{'type': 'text', 'text': {plan[12:] + chr(10)!r}}}
+}}}}}})
+send({{'jsonrpc': '2.0', 'id': req['id'], 'result': {{'stopReason': 'end_turn'}}}})
+# Stay alive until EOF (like a real long-lived ACP server).
+while sys.stdin.readline():
+    pass
+""")
         prompt = 'Review "index"\n' + 'ä' * 70000
-        actions = []
-        self.assertEqual(await run_cli(provider, prompt, self.root, activity=actions.append), plan)
-        self.assertEqual(actions, ["✓ Run command"])
-        self.assertEqual(json.loads((self.root / "request.json").read_text()),
-                         {"event": "user", "message": {"content": prompt}})
+        actions, models = [], []
+        reply = await run_cli(provider, prompt, self.root, activity=actions.append, model=models.append)
+        self.assertEqual(plan, reply)
+        self.assertEqual(["› Run · git", "✓ Run · git"], actions)
+        self.assertEqual(["models/gemini-2.5-pro"], models)
+        self.assertEqual(prompt, (self.root / "prompt.txt").read_text())
+        self.assertEqual(str(self.root), (self.root / "cwd.txt").read_text())
 
-    async def test_agy_failed_or_truncated_result_never_returns_partial_text(self):
-        partial = {"event": "step_update", "step_update": {"step_type": "agent_response", "text_delta": "draft"}}
+    async def test_agy_acp_permission_relay_allow_decline_and_default(self):
+        script = """
+init = recv()
+send({'jsonrpc': '2.0', 'id': init['id'], 'result': {'protocolVersion': 1}})
+sess = recv()
+send({'jsonrpc': '2.0', 'id': sess['id'], 'result': {'sessionId': 'sess-perm'}})
+req = recv()
+send({'jsonrpc': '2.0', 'id': 7, 'method': 'session/request_permission', 'params': {
+    'sessionId': 'sess-perm',
+    'toolCall': {
+        'toolCallId': 'call-push',
+        'title': 'Run command',
+        'kind': 'execute',
+        'rawInput': {'CommandLine': 'git push origin main'},
+    },
+    'options': [
+        {'optionId': 'allow_once', 'kind': 'allow_once', 'name': 'Allow once'},
+        {'optionId': 'allow_always', 'kind': 'allow_always', 'name': 'Always allow'},
+        {'optionId': 'reject_once', 'kind': 'reject_once', 'name': 'Deny'},
+    ],
+}})
+perm = recv()
+assert perm['id'] == 7
+outcome = perm['result']['outcome']
+text = 'PUSHED:' + outcome['optionId'] if outcome['outcome'] == 'selected' else 'CANCELLED'
+send({'jsonrpc': '2.0', 'method': 'session/update', 'params': {'sessionId': 'sess-perm', 'update': {
+    'sessionUpdate': 'agent_message_chunk', 'content': {'type': 'text', 'text': text}
+}}})
+send({'jsonrpc': '2.0', 'id': req['id'], 'result': {'stopReason': 'end_turn'}})
+"""
+        provider = self.agy(script)
+        seen: list[PermissionRequest] = []
+
+        async def allow(req: PermissionRequest) -> bool:
+            seen.append(req)
+            return True
+
+        async def deny(req: PermissionRequest) -> bool:
+            seen.append(req)
+            return False
+
+        self.assertEqual("PUSHED:allow_once", await run_cli(provider, "push", self.root, permit=allow))
+        self.assertEqual("Run command", seen[0].title)
+        self.assertEqual("execute", seen[0].kind)
+        self.assertIn("git push origin main", seen[0].detail)
+
+        self.assertEqual("PUSHED:reject_once", await run_cli(provider, "push", self.root, permit=deny))
+        # Default headless mode (permit=None) cleanly declines.
+        self.assertEqual("PUSHED:reject_once", await run_cli(provider, "push", self.root))
+
+        # No reject option falls back to cancelled outcome.
+        self.assertEqual(
+            {"outcome": {"outcome": "cancelled"}},
+            choose_permission_outcome(({"optionId": "allow_once", "kind": "allow_once"},), False),
+        )
+
+    async def test_agy_acp_errors_and_quota_never_return_partial_text(self):
+        truncated = self.agy("""
+init = recv()
+send({'jsonrpc': '2.0', 'id': init['id'], 'result': {'protocolVersion': 1}})
+sess = recv()
+send({'jsonrpc': '2.0', 'id': sess['id'], 'result': {'sessionId': 'sess-1'}})
+req = recv()
+send({'jsonrpc': '2.0', 'method': 'session/update', 'params': {'sessionId': 'sess-1', 'update': {
+    'sessionUpdate': 'agent_message_chunk', 'content': {'type': 'text', 'text': 'draft'}
+}}})
+""")
         with self.assertRaisesRegex(ProviderError, "No final response"):
-            await run_cli(self.agy(partial), "check", self.root)
+            await run_cli(truncated, "check", self.root)
+
         for error, kind, hint in [
             ("Authentication required", ProviderError, "agy login"),
             ("Failed to initialize sandbox", ProviderError, "agy --sandbox"),
             ("Individual quota reached", QuotaExceeded, "usage limit"),
         ]:
-            result = {"event": "result", "result": {"status": "ERROR", "response": "partial", "error": error}}
+            failing = self.agy(f"""
+init = recv()
+send({{'jsonrpc': '2.0', 'id': init['id'], 'result': {{'protocolVersion': 1}}}})
+sess = recv()
+send({{'jsonrpc': '2.0', 'id': sess['id'], 'result': {{'sessionId': 'sess-1'}}}})
+req = recv()
+send({{'jsonrpc': '2.0', 'method': 'session/update', 'params': {{'sessionId': 'sess-1', 'update': {{
+    'sessionUpdate': 'agent_message_chunk', 'content': {{'type': 'text', 'text': 'partial'}}
+}}}}}})
+send({{'jsonrpc': '2.0', 'id': req['id'], 'error': {{'code': -32000, 'message': {error!r}}}}})
+""")
             with self.subTest(error=error), self.assertRaisesRegex(kind, hint):
-                await run_cli(self.agy(partial, result), "check", self.root)
+                await run_cli(failing, "check", self.root)
+
+    async def test_agy_acp_cancel_during_permission_stops_server(self):
+        provider = self.agy("""
+import os
+Path('acp.pid').write_text(str(os.getpid()))
+init = recv()
+send({'jsonrpc': '2.0', 'id': init['id'], 'result': {'protocolVersion': 1}})
+sess = recv()
+send({'jsonrpc': '2.0', 'id': sess['id'], 'result': {'sessionId': 'sess-c'}})
+req = recv()
+send({'jsonrpc': '2.0', 'id': 11, 'method': 'session/request_permission', 'params': {
+    'sessionId': 'sess-c',
+    'toolCall': {'toolCallId': 'c1', 'title': 'Edit file', 'kind': 'edit'},
+    'options': [{'optionId': 'allow_once', 'kind': 'allow_once'}],
+}})
+recv()
+""")
+        reached = asyncio.Event()
+
+        async def wait_forever(_req):
+            reached.set()
+            await asyncio.sleep(30)
+            return True
+
+        task = asyncio.create_task(run_cli(provider, "edit", self.root, permit=wait_forever))
+        async with asyncio.timeout(5):
+            await reached.wait()
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+        with self.assertRaises(ProcessLookupError):
+            os.kill(int((self.root / "acp.pid").read_text()), 0)
+
+    def test_acp_model_and_permission_helpers(self):
+        self.assertEqual(
+            "Gemini Neon (High)",
+            extract_acp_model({
+                "configOptions": [{
+                    "id": "model",
+                    "category": "model",
+                    "currentValue": "MODEL_NEON_HIGH",
+                    "options": [{"value": "MODEL_NEON_HIGH", "name": "Gemini Neon (High)"}],
+                }]
+            }),
+        )
+        self.assertEqual(
+            "gemini-2.5-pro",
+            extract_acp_model({"models": {"currentModelId": "gemini-2.5-pro"}}),
+        )
+        req = parse_permission_request({
+            "toolCall": {
+                "title": "Write file",
+                "kind": "edit",
+                "locations": [{"path": "/tmp/a.py"}],
+                "content": [{"type": "text", "text": "Update config"}],
+            },
+            "options": [],
+        })
+        self.assertEqual("Write file", req.title)
+        self.assertIn("/tmp/a.py", req.detail)
+        self.assertIn("Update config", req.detail)
 
     def test_extract_command_model_and_short_model(self):
         self.assertEqual("gpt-5.3-codex", extract_command_model(["codex", "-m", "gpt-5.3-codex"]))
@@ -168,13 +347,26 @@ model = 123
                 discover(bad)
 
     async def test_stream_and_run_cli_model_extraction_deduplicates(self):
-        # Agy via run_cli
+        # Agy via run_cli (ACP)
         models = []
-        provider = self.agy(
-            {"event": "init", "init": {"model_name": "models/gemini-2.5-pro"}},
-            {"event": "step_update", "step_update": {"step_type": "agent_response", "model": "models/gemini-2.5-pro"}},
-            {"event": "result", "result": {"status": "SUCCESS", "model": "models/gemini-2.5-pro", "response": "done"}},
-        )
+        provider = self.agy("""
+init = recv()
+send({'jsonrpc': '2.0', 'id': init['id'], 'result': {'protocolVersion': 1}})
+sess = recv()
+send({'jsonrpc': '2.0', 'id': sess['id'], 'result': {
+    'sessionId': 's1',
+    'configOptions': [{'id': 'model', 'category': 'model', 'currentValue': 'models/gemini-2.5-pro'}],
+}})
+req = recv()
+send({'jsonrpc': '2.0', 'method': 'session/update', 'params': {'sessionId': 's1', 'update': {
+    'sessionUpdate': 'config_option_update',
+    'configOptions': [{'id': 'model', 'category': 'model', 'currentValue': 'models/gemini-2.5-pro'}],
+}}})
+send({'jsonrpc': '2.0', 'method': 'session/update', 'params': {'sessionId': 's1', 'update': {
+    'sessionUpdate': 'agent_message_chunk', 'content': {'type': 'text', 'text': 'done'}
+}}})
+send({'jsonrpc': '2.0', 'id': req['id'], 'result': {'stopReason': 'end_turn'}})
+""")
         self.assertEqual("done", await run_cli(provider, "hi", self.root, model=models.append))
         self.assertEqual(["models/gemini-2.5-pro"], models)
 

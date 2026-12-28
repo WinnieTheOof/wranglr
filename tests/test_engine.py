@@ -246,6 +246,69 @@ print(json.dumps({"type": "item.completed", "item": {"type": "agent_message", "t
         self.assertEqual([Todo("Check auth", True), Todo("Add auth test", False)], self.project.todos)
         self.assertEqual(2, len(project_updates))
 
+    async def test_engine_relays_acp_tool_permission_and_restores_status(self):
+        script = """
+import json, sys
+def send(o): print(json.dumps(o), flush=True)
+def recv(): return json.loads(sys.stdin.readline())
+init = recv()
+send({'jsonrpc': '2.0', 'id': init['id'], 'result': {'protocolVersion': 1}})
+sess = recv()
+send({'jsonrpc': '2.0', 'id': sess['id'], 'result': {
+    'sessionId': 's-perm',
+    'models': {'currentModelId': 'models/gemini-2.5-pro'},
+}})
+req = recv()
+send({'jsonrpc': '2.0', 'id': 5, 'method': 'session/request_permission', 'params': {
+    'sessionId': 's-perm',
+    'toolCall': {
+        'toolCallId': 'call-1',
+        'title': 'Run command',
+        'kind': 'execute',
+        'rawInput': {'CommandLine': 'git push'},
+    },
+    'options': [
+        {'optionId': 'allow_once', 'kind': 'allow_once', 'name': 'Allow once'},
+        {'optionId': 'reject_once', 'kind': 'reject_once', 'name': 'Deny'},
+    ],
+}})
+perm = recv()
+choice = perm['result']['outcome']['optionId']
+send({'jsonrpc': '2.0', 'method': 'session/update', 'params': {'sessionId': 's-perm', 'update': {
+    'sessionUpdate': 'agent_message_chunk', 'content': {'type': 'text', 'text': 'Result: ' + choice}
+}}})
+send({'jsonrpc': '2.0', 'id': req['id'], 'result': {'stopReason': 'end_turn'}})
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            agy = Path(tmp) / "agy"
+            agy.write_text(f"#!{sys.executable}\n" + script)
+            agy.chmod(0o700)
+            providers = {"agy": Provider("Agy", (str(agy), "acp", "--sandbox", "--stdio"), streaming=True)}
+            statuses = []
+            seen_requests = []
+
+            async def permit(project, key, req):
+                seen_requests.append((project.path, key, req.title, req.detail, project.turns[-1].status))
+                return True
+
+            self.project = Project(Path(tmp), "agy")
+            self.engine = Engine(
+                providers,
+                lambda p, t: statuses.append(t.status),
+                self.approve,
+                permit=permit,
+            )
+            turn = Turn("Push changes", "agy")
+            self.project.turns.append(turn)
+            await self.engine.execute(self.project, turn)
+            self.assertEqual("Result: allow_once", turn.reply)
+            self.assertEqual("done", turn.status)
+            self.assertEqual("models/gemini-2.5-pro", turn.model)
+            self.assertEqual([(Path(tmp), "agy", "Run command", "Command: git push", "approval")], seen_requests)
+            self.assertIn("approval", statuses)
+            self.assertTrue(any("Permission · Run command" in line for line in turn.activity))
+            self.assertTrue(any("Allowed · Run command" in line for line in turn.activity))
+
     def test_demo_data_seeds_models_and_global_todos(self):
         store, providers, _ = demo_data()
         try:

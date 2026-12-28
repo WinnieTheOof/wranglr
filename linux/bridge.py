@@ -29,7 +29,7 @@ class Session:
         self.dirty = asyncio.Event()
         self.engine = Engine(providers, self.changed, self.approve,
                              simulate if self.demo else run_cli, self.handoff, self.dirty.set,
-                             project_changed=self.project_changed)
+                             project_changed=self.project_changed, permit=self.permit_tool)
         self.engine.usage.update(usage or {})
         self.projects = store.projects()
         self.pending = {}
@@ -172,6 +172,17 @@ class Session:
     async def handoff(self, project, source, target, reason):
         return await self.confirm(project, f"Allow @{source} → @{target} for this turn?\n{reason}\n\n"
                                   "The backup gets the assignment, brief context and project access.")
+
+    async def permit_tool(self, project, provider_key, request):
+        provider = self.engine.providers.get(provider_key)
+        label = provider.label if provider else provider_key
+        heading = request.title or "Tool action"
+        if request.kind and request.kind.lower() not in heading.lower():
+            heading = f"{heading} [{request.kind}]"
+        parts = [f"@{provider_key} ({label}) requests tool permission:", heading]
+        if request.detail:
+            parts.append(request.detail)
+        return await self.confirm(project, "\n\n".join(parts))
 
     async def work(self, key, project, turn, job=None, question=None):
         try:
