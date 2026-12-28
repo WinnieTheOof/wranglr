@@ -133,6 +133,7 @@ class Session:
         # Wake on provider events or input. Only quota expiry needs an idle timer.
         while True:
             self.dirty.clear()
+            self.controller.check_stalls(self.projects)
             self.publish()
             await asyncio.sleep(.04)  # coalesce bursts of concurrent tool activity
             try:

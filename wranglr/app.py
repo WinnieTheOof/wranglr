@@ -604,6 +604,7 @@ class Wranglr(App):
             self.refresh_project_todos()
 
     def tick(self):
+        self.controller.check_stalls(self.projects)
         if not self.current.active:
             return
         self.badge.update(status_line(self.current.current_turn))

@@ -318,6 +318,45 @@ output_price = 6.0
         self.assertEqual(100, t1.calls[0]["input_tokens"])
         self.assertIn("estimated_cost_usd", t1.calls[0])
 
+    async def test_search_export_and_stall_alerts(self):
+        self.controller.submit(self.project, "/remember Postgres pool max is 12")
+        self.runner.return_value = "Migrated authentication middleware to JWT."
+        self.controller.submit(self.project, "Upgrade auth layer")
+        await self.wait_idle()
+
+        self.controller.submit(self.project, "/search jwt auth")
+        self.assertIn("Upgrade auth layer", self.panels[-1][1])
+        self.assertIn("JWT", self.panels[-1][1])
+
+        self.controller.submit(self.project, "/search postgres pool")
+        self.assertIn("Memory #1", self.panels[-1][1])
+
+        self.controller.submit(self.project, "/export devlog")
+        exported = self.project.path / ".wranglr/devlog.md"
+        self.assertTrue(exported.exists())
+        text = exported.read_text()
+        self.assertIn("Postgres pool max is 12", text)
+        self.assertIn("Upgrade auth layer", text)
+
+        self.controller.submit(self.project, "/export stats")
+        self.assertTrue((self.project.path / ".wranglr/stats.md").exists())
+
+        # Stall detection alerts once per stalled run, ignores pending clarification questions.
+        stalled = Turn("Slow build", "codex", status="working", started=100.0, last_event=100.0)
+        self.store.save(self.project, stalled)
+        self.project.turns.append(stalled)
+        before = len(self.notices)
+        found = self.controller.check_stalls([self.project], threshold=60.0)
+        self.assertEqual(1, len(found))
+        self.assertEqual(before + 1, len(self.notices))
+        self.assertIn("idle for", self.notices[-1])
+        # Second check does not spam duplicate notices.
+        self.controller.check_stalls([self.project], threshold=60.0)
+        self.assertEqual(before + 1, len(self.notices))
+        # Clarification question is not considered a stall.
+        stalled.question = "Continue?"
+        self.assertEqual([], self.controller.check_stalls([self.project], threshold=60.0))
+
 
 class WorkflowUITests(unittest.IsolatedAsyncioTestCase):
     async def test_textual_commands_question_bar_and_parallel_runs(self):

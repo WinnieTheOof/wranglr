@@ -2,6 +2,7 @@
 
 from datetime import datetime
 from heapq import nlargest
+from pathlib import Path
 
 from . import repo_config
 from .state import Project, Turn
@@ -130,3 +131,99 @@ def devlog(project: Project) -> str:
     if not entries:
         entries.append("Project work will appear here automatically.")
     return "\n\n".join([*reversed(entries), tail]).rstrip()
+
+
+def search(project: Project, query: str, limit: int = 25) -> str:
+    """Case-insensitive multi-term search across memory, turns, steering, reviews, and reports."""
+    terms = [part.lower() for part in query.split() if part.strip()]
+    if not terms:
+        raise ValueError("Usage: /search query")
+
+    def matches(text: str) -> bool:
+        low = text.lower()
+        return all(term in low for term in terms)
+
+    def snippet(text: str) -> str:
+        clean = _line(text, 240)
+        low = clean.lower()
+        pos = min((low.find(t) for t in terms if t in low), default=0)
+        if pos > 60:
+            clean = "…" + clean[pos - 40:]
+        return _short(clean, 180)
+
+    hits: list[str] = []
+    for idx, note in enumerate(repo_config.effective_memory(project), 1):
+        if matches(note):
+            hits.append(f"Memory #{idx}  ·  {snippet(note)}")
+
+    for turn in reversed(project.turns):
+        if len(hits) >= limit:
+            break
+        blob_parts = [
+            turn.request,
+            turn.reply,
+            turn.question,
+            turn.review_report,
+            *turn.steering,
+            *(f"{c.get('question', '')} {c.get('answer', '')}" for c in turn.clarifications),
+            *(f"{j.title} {j.task} {j.result}" for j in turn.assignments),
+        ]
+        combined = "\n".join(p for p in blob_parts if p)
+        if not matches(combined):
+            continue
+        stamp = datetime.fromtimestamp(turn.started).strftime("%Y-%m-%d %H:%M")
+        status = "interrupted" if turn.interrupted else turn.status
+        lines = [f"#{turn.id}  {stamp}  ·  @{turn.lead}  ·  {status}  ·  {_line(turn.request, 80)}"]
+        for label, field in (
+            ("Reply", turn.reply),
+            ("Review", turn.review_report),
+            ("Steering", " ; ".join(turn.steering)),
+        ):
+            if field and any(t in field.lower() for t in terms):
+                lines.append(f"    {label}: {snippet(field)}")
+        for job in turn.assignments:
+            jtext = f"{job.title} {job.result}"
+            if any(t in jtext.lower() for t in terms):
+                lines.append(f"    @{job.provider} ({_line(job.title, 40)}): {snippet(job.result or job.task)}")
+        hits.append("\n".join(lines))
+
+    if not hits:
+        return f"No matches for {query!r} in {project.name}."
+    return f"Search results for {query!r} ({len(hits)})\n\n" + "\n\n".join(hits)
+
+
+def export_markdown(project: Project, kind: str = "devlog", *,
+                    stats_text: str = "", team_text: str = "") -> Path:
+    """Export project devlog, memory, or stats to <project>/.wranglr/<kind>.md."""
+    kind = (kind or "devlog").strip().lower()
+    if kind not in ("devlog", "memory", "stats"):
+        raise ValueError("Usage: /export [devlog|memory|stats]")
+    root = project.path.resolve()
+    if not root.is_dir():
+        raise ValueError("Project directory does not exist.")
+    out_dir = root / ".wranglr"
+    if out_dir.is_symlink():
+        raise ValueError("Refusing to write through symlinked .wranglr directory.")
+    out_dir.mkdir(exist_ok=True)
+    out_path = out_dir / f"{kind}.md"
+    if out_path.is_symlink():
+        raise ValueError(f"Refusing to write through symlinked {out_path.name}.")
+
+    stamp = datetime.now().strftime("%Y-%m-%d %H:%M")
+    if kind == "memory":
+        body = f"# {project.name} — Project Memory\n\n_Exported {stamp}_\n\n```text\n{memory(project)}\n```\n"
+    elif kind == "stats":
+        body = f"# {project.name} — Agent Usage\n\n_Exported {stamp}_\n\n```text\n{stats_text}\n```\n"
+    else:
+        sections = [
+            f"# {project.name} — Wranglr Devlog\n\n_Exported {stamp}_",
+            f"## Memory\n\n```text\n{memory(project)}\n```",
+        ]
+        if team_text:
+            sections.append(f"## Specialists\n\n```text\n{team_text}\n```")
+        if stats_text:
+            sections.append(f"## Agent Usage\n\n```text\n{stats_text}\n```")
+        sections.append(f"## Timeline\n\n```text\n{devlog(project)}\n```")
+        body = "\n\n".join(sections) + "\n"
+    out_path.write_text(body, encoding="utf-8")
+    return out_path

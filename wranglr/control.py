@@ -25,6 +25,8 @@ COMMANDS: tuple[tuple[str, str, str, bool], ...] = (
     ("/remember", "/remember note", "Pin a fact or architectural decision", True),
     ("/forget", "/forget N", "Remove a numbered project memory pin", True),
     ("/devlog", "/devlog", "Inspect the project timeline and next steps", False),
+    ("/search", "/search query", "Search past runs, reports, steering and memory", True),
+    ("/export", "/export [devlog|memory|stats]", "Export project records to .wranglr/*.md", False),
     ("/team", "/team", "List persistent project specialists", False),
     ("/hire", "/hire name provider role", "Hire a persistent domain specialist", True),
     ("/fire", "/fire name", "Remove a hired specialist", True),
@@ -62,6 +64,8 @@ PROJECT
 /remember note       Pin a fact or decision
 /forget N            Remove a numbered pin
 /devlog              Inspect the project timeline
+/search query        Search runs, reports, steering notes and memory
+/export [kind]       Export devlog, memory or stats to .wranglr/*.md
 /team                List persistent specialists
 /hire name provider role
 /fire name           Remove a specialist
@@ -196,6 +200,13 @@ def suggest_commands(text: str, project: Project, available: dict | None = None,
         for n in range(1, min(MAX_AUTO, open_count) + 1):
             add(f"/auto {n}", str(n), f"Run first {n} open project to-do{'s' if n != 1 else ''}", immediate=True)
         add("/auto off", "off", "Stop autonomy after the current item", immediate=True)
+    elif cmd == "/export":
+        for kind, desc in (
+            ("devlog", "Full devlog, memory, team and stats Markdown"),
+            ("memory", "Pinned project memory and milestones Markdown"),
+            ("stats", "Measured usage, duration and cost Markdown"),
+        ):
+            add(f"/export {kind}", kind, desc, immediate=True)
     elif cmd == "/forget":
         for idx, note in enumerate(project.memory, 1):
             add(f"/forget {idx}", str(idx), " ".join(note.split())[:60], immediate=True)
@@ -245,7 +256,34 @@ class Controller:
         self.auto = {}
         self.paused = set()
         self.redirects = {}
+        self._stall_notified: set[tuple[Path, int]] = set()
         self.closing = False
+
+    def check_stalls(self, projects: list[Project], *, threshold: float = 300.0) -> list[tuple[Project, Turn]]:
+        """Notify once when an active non-waiting run has had no activity for >= threshold seconds."""
+        now = time.time()
+        stalled: list[tuple[Project, Turn]] = []
+        active_keys: set[tuple[Path, int]] = set()
+        for project in projects:
+            for turn in project.active_turns:
+                if turn.id is None:
+                    continue
+                key = (project.path, turn.id)
+                active_keys.add(key)
+                if turn.question or turn.status == "approval":
+                    self._stall_notified.discard(key)
+                    continue
+                idle = now - (turn.last_event or turn.started)
+                if idle >= threshold:
+                    stalled.append((project, turn))
+                    if key not in self._stall_notified:
+                        self._stall_notified.add(key)
+                        mins = max(1, int(idle // 60))
+                        self.notify(f"{project.name} · #{turn.id} idle for {mins}m · check /runs or /steer!")
+                else:
+                    self._stall_notified.discard(key)
+        self._stall_notified &= active_keys
+        return stalled
 
     def busy(self, project):
         return project.active or any(path == project.path for path, _ in self.tasks)
@@ -536,6 +574,19 @@ class Controller:
                 idx = int(arg)
             msg = checkpoints.rollback(project.path, idx)
             self.notify(msg)
+        elif cmd == "/search":
+            self.panel(f"Search · {arg[:40]}", journal.search(project, require(arg, "/search query")))
+        elif cmd == "/export":
+            if self.demo:
+                raise ValueError("Export requires a real project directory.")
+            out_path = journal.export_markdown(
+                project,
+                arg or "devlog",
+                stats_text=economics.stats(project, self.engine.providers),
+                team_text=specialists.describe(project),
+            )
+            rel = out_path.relative_to(project.path.resolve())
+            self.notify(f"Exported Markdown to {rel}")
         elif cmd == "/help":
             self.panel("Wranglr commands", HELP)
         elif cmd in ("/runs", "/memory", "/devlog", "/team", "/stats", "/config", "/worktrees", "/checkpoints"):
