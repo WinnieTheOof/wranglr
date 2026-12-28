@@ -19,7 +19,9 @@ python3 -m venv .venv
 
 The demo uses scripted responses and in-memory projects. Press **Tab**, **↓**,
 then **Enter** to inspect the indexing lead. Ask a question there, or press
-**Esc** twice to get back to the main chat.
+**Esc** twice to get back to the main chat. Press **F5** once to simulate
+low Codex quota, then send `@codex: Check the index` and approve a handoff to
+Agy with **Ctrl+Y**. In the demo F5 cycles between 4%, 0% and 18% remaining.
 
 For real work, install and sign in to at least one provider CLI separately.
 The doctor command lists the executables Rookery found. It does not check login
@@ -78,7 +80,8 @@ question. Click a past task count to reopen that turn.
 | ← → or h l | Collapse or expand the selected branch. |
 | Space | Toggle a branch or provider. |
 | F2 / F3 | Show or hide projects / swarm independently. |
-| F4 | Toggle optional project XP. Each successful delegated turn earns 10 XP, with 50 XP per level. |
+| F4 | Set quota handoffs or toggle optional XP. Each successful delegated turn earns 10 XP, with 50 XP per level. |
+| F5 | Refresh usage. In the offline demo, simulate low or exhausted quota. |
 | Ctrl+N / Ctrl+O | Open a directory / switch project. Active runs continue in the background. |
 | Ctrl+P / Ctrl+R | Choose orchestrator / adjust provider slots. |
 | Ctrl+G / Ctrl+B | Inspect the latest swarm / toggle both sidebars. |
@@ -86,6 +89,50 @@ question. Click a past task count to reopen that turn.
 | PgUp / PgDn | Scroll conversation history or activity. |
 | Ctrl+X / Ctrl+Q | Stop this project run / stop all and quit. |
 | F1 | Show keyboard help. |
+
+## Remaining usage and handoffs
+
+The provider list shows **remaining** percentages for the rolling five-hour
+and seven-day windows. Running providers move to the top, then the configured
+lead and enabled workers. A dash means no current reading. Hover a row to see
+the source. Rookery refreshes in the background every three minutes and drops
+readings after ten minutes or when their window resets. No model calls are
+needed to poll usage.
+
+1. Press **Ctrl+R** and enable a backup with Space. A one-turn mention alone
+   does not put a provider in the backup pool.
+2. Open **F4 → Quota handoffs**. The default asks once per route per turn.
+   **Ctrl+Y** permits that route, and **Esc** declines. To allow automatic
+   switches for this project, select **Automatic → Agy** or let Rookery
+   choose among enabled providers. **Off** disables transfers.
+3. At 5% or less in either window, Rookery can move the main orchestrator,
+   domain leads, high-priority assignments and explicit `@provider:` jobs.
+   Other work stays put until quota is exhausted. An explicit quota rejection
+   can trigger one retry on another provider. Ordinary errors stay on the
+   original provider. Running calls are never killed to force a transfer.
+
+Automatic selection prefers providers with measured capacity above 5% and
+favors Agy for Codex work. A provider with unknown capacity is a last resort.
+The backup inherits the project directory, original assignment, bounded
+reports and recent tool labels. For a lead switch the history is reduced
+to the preceding exchange, up to 500 characters per field. A handoff starts
+a fresh call, so the backup must check for partial work before continuing.
+The swarm records the route. The configured project lead stays unchanged.
+
+### Quota sources
+
+- Codex uses [the app server's account rate-limit read](https://developers.openai.com/codex/app-server/).
+  Only 300- and 10,080-minute counters populate the two columns.
+- Agy uses the Gemini model group's remaining fractions from `agy usage --json`.
+  Third-party model pools are separate.
+- Claude uses supported rate-limit events when provided. An existing
+  [Claude Code status line](https://code.claude.com/docs/en/statusline) can
+  also pipe its input JSON to `/absolute/path/to/rookery/bin/rookery --claude-status`
+  before rendering its usual output. The helper keeps only usage figures
+  and reset times in the local state directory. Rookery does not change
+  Claude's configuration.
+- Custom provider commands have no built-in quota feed. A failed call with
+  an explicit quota error can still trigger a handoff.
 
 ## Execution and storage
 
@@ -132,7 +179,8 @@ An orchestrator must follow the supplied prompt and return either plain text
 or a JSON object like this when delegating. Rookery validates the whole
 batch before starting it. Append `"lead"` as a fourth value to give a
 domain lead permission to coordinate workers. Object-form assignments
-with `provider`, `title`, `task` and optional `role` are also accepted.
+with `provider`, `title`, `task` and optional `role` and `priority` are also
+accepted. Mark critical work with a fifth value of `"high"` after the role.
 
 ```json
 {"tasks":[["local","Review tests","Check deletion coverage without editing files."]]}

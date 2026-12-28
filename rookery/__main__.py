@@ -1,11 +1,14 @@
 import argparse
+import json
 import os
+import sys
 from pathlib import Path
 
 from .app import Rookery
 from .demo import demo_app
 from .providers import discover
 from .state import Store
+from .usage import save_claude_status
 
 
 def main():
@@ -14,14 +17,18 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--demo", action="store_true", help="open a simulated offline workspace")
     mode.add_argument("--doctor", action="store_true", help="show detected provider executables")
+    mode.add_argument("--claude-status", action="store_true", help="read Claude status-line quota JSON from stdin")
     args = parser.parse_args()
+    state = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state")) / "rookery"
+    if args.claude_status:
+        save_claude_status(state, json.load(sys.stdin))
+        return
     if args.demo:
         if args.project:
             parser.error("--demo uses simulated projects")
         app = demo_app()
     else:
         config = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "rookery"
-        state = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state")) / "rookery"
         try:
             providers = discover(config / "providers.toml")
         except (ValueError, OSError) as exc:

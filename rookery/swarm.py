@@ -8,7 +8,8 @@ from textual.containers import VerticalScroll
 from textual.widgets import Static
 
 from .engine import MAX_BATCH
-from .widgets import COLORS, DIM, ICE, MINT, MUTED, PAPER, PEACH, JobView, Link, shorten
+from .usage import LOW, Usage, percent
+from .widgets import COLORS, DIM, ICE, MINT, MUTED, PAPER, PEACH, RED, JobView, Link, shorten
 
 
 class Column(VerticalScroll):
@@ -89,28 +90,37 @@ class ProviderRow(Link):
         self.key = key
         super().__init__("", lambda: self.app.adjust(key), classes="provider-row")
 
-    def sync(self):
+    def sync(self, running=False):
         provider = self.app.providers[self.key]
         n = self.app.current.slots.get(self.key, 0) if provider.command else 0
+        usage = self.app.engine.usage.get(self.key, Usage())
         color = COLORS.get(self.key, ICE)
-        row = Text.assemble(("● " if n else "○ ", color if n else DIM),
-                            (provider.label, PAPER if n else MUTED))
-        row.truncate(18, overflow="ellipsis", pad=True)
+        marker = "▶ " if running else "● " if n else "○ "
+        if usage.capacity == 0:
+            marker, color = "× ", RED
+        row = Text.assemble((marker, color if running or n or usage.capacity == 0 else DIM),
+                            (provider.label, PAPER if n or running else MUTED))
+        row.truncate(9, overflow="ellipsis", pad=True)
         if provider.command:
-            row.append("− ", MUTED if n else DIM)
+            for left in usage.remaining():
+                style = DIM if left is None else RED if left <= LOW else PEACH if left <= 20 else MINT
+                row.append(percent(left).rjust(5), style)
+            row.append(" − ", MUTED if n else DIM)
             row.append(str(n), "bold " + color if n else DIM)
             row.append(" +", MUTED if n < MAX_BATCH else DIM)
-            self.tooltip = f"@{self.key} · Toggle worker access. Use −/+ for parallel slots."
+            label = usage.source or provider.label
+            self.tooltip = (f"{label} · 5h / 7d remaining. — unavailable. F5 refresh.\n"
+                            f"@{self.key} · Click to toggle. −/+ set parallel slots.")
         else:
-            row.append("missing", DIM)
+            row.append("  CLI missing", DIM)
         self.update(row)
 
     def on_click(self, event: events.Click):
         event.prevent_default()
         event.stop()
         pos = event.get_content_offset(self)
-        if pos and pos.x >= 18:
-            self.app.adjust(self.key, -1 if pos.x < 20 else 1)
+        if pos and pos.x >= 20:
+            self.app.adjust(self.key, -1 if pos.x < 22 else 1)
         else:
             self.click()
 
@@ -131,7 +141,8 @@ class Swarm(Column):
 
     def compose(self):
         project = self.app.current
-        yield Link(Text.assemble(("◆ ", PEACH), (self.app.label(project.lead), "bold " + PAPER)),
+        lead = project.turns[-1].lead if project.active else project.lead
+        yield Link(Text.assemble(("◆ ", PEACH), (self.app.label(lead), "bold " + PAPER)),
                    self.app.action_swarm, id="root-agent")
         yield Static("  Orchestrator", id="root-role")
         turn = project.turns[-1] if project.turns else None
@@ -139,7 +150,7 @@ class Swarm(Column):
             message = "Waiting for assignments" if project.active else "No delegated tasks"
             yield Static(Text.assemble(("╰─ ", DIM), (message, MUTED)), id="idle")
         else:
-            if turn.lead != project.lead:
+            if turn.lead != lead:
                 yield Static(Text(f"Last run · {self.app.label(turn.lead)}", MUTED))
             for index, job in enumerate(turn.jobs):
                 last = index == len(turn.jobs) - 1

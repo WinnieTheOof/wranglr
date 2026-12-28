@@ -9,9 +9,12 @@ from pathlib import Path
 from .app import Rookery
 from .providers import BUILTINS, Provider
 from .state import Job, Project, Store, Turn
+from .usage import Usage, Window
 
 
 async def simulate(provider: Provider, prompt: str, cwd: Path) -> str:
+    if prompt.startswith("Handoff from @"):
+        prompt = prompt.split("\n", 1)[1]
     if prompt.startswith("You are a worker"):
         await asyncio.sleep({"Codex": 1.8, "Claude": 3.2, "Agy": 4.5}[provider.label])
         return f"{provider.label} finished the simulated assignment. No files were accessed."
@@ -48,6 +51,11 @@ def demo_app() -> Rookery:
     for name, lead in [("field-notes", "agy"), ("beacon", "claude"), ("atlas", "codex")]:
         store.visit(Project(root / name, lead))
     app = Rookery(store, providers, runner=simulate, demo=True)
+    app.engine.usage.update({
+        "codex": Usage(Window(18), Window(62), "Simulated Codex"),
+        "claude": Usage(Window(76), Window(48), "Simulated Claude"),
+        "agy": Usage(Window(93), Window(85), "Simulated Agy"),
+    })
     start = time.time() - 150
     project = app.current
     project.turns = [

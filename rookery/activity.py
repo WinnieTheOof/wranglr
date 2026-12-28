@@ -21,14 +21,33 @@ def tool_label(name: str, inputs: dict) -> str:
     return label
 
 
+def quota_error(text: str) -> bool:
+    # Only use on failed CLI results, never on a successful assistant message.
+    return bool(re.search(
+        r"usage[_ ]?limit[_ ]?(?:reached|exceeded)|(?:hit|reached|exceeded) (?:your |the )?"
+        r"(?:weekly |five.hour |5.hour )?(?:usage |subscription |plan |claude )?limit\b|"
+        r"quota[_ ]?(?:exceeded|exhausted)|insufficient_quota|credits_depleted|"
+        r"(?:weekly|5h|five.hour) (?:rate )?limit (?:reached|exceeded)", text, re.I))
+
+
 class Stream:
-    def __init__(self, activity: Callable[[str], None]):
+    def __init__(self, activity: Callable[[str], None], usage: Callable = lambda _: None):
         self.emit = activity
+        self.usage = usage
+        self.limited = False
         self.text = ""
         self.error = ""
 
     def process(self, event: dict) -> None:
         kind = event.get("type")
+        if "rate_limits" in event or kind == "rate_limit_event":
+            self.usage(event)
+        if kind == "rate_limit_event":
+            info = event.get("rate_limit_info") or {}
+            if info.get("status") == "rejected":
+                self.limited = True
+        if kind == "assistant" and event.get("error") == "rate_limit":
+            self.limited = True
         if kind in ("item.started", "item.completed"):
             item = event.get("item") or {}
             action = item.get("type")
@@ -59,10 +78,13 @@ class Stream:
             if event.get("is_error"):
                 self.error = str(result or "Provider reported failure")
             elif isinstance(result, str) and result:
+                # A CLI can recover internally. Do not retry a successful task.
+                self.limited = False
                 self.text = result
         elif kind == "turn.failed":
             error = event.get("error", {})
             self.error = str(error.get("message") if isinstance(error, dict) else error)
+            self.limited |= quota_error(str(error))
 
     async def read(self, stream: asyncio.StreamReader) -> str:
         while line := await stream.readline():
@@ -71,6 +93,8 @@ class Stream:
             event = json.loads(line)
             if isinstance(event, dict):
                 self.process(event)
+        if self.limited or quota_error(self.error):
+            raise ValueError("Usage limit reached")
         if self.error:
             raise ValueError(self.error[:600])
         return self.text.strip()

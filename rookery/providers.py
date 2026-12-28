@@ -11,7 +11,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
-from .activity import Stream
+from .activity import Stream, quota_error
 
 BUILTINS = {
     "codex": ("Codex", "exec", "--json", "--ephemeral", "--color", "never",
@@ -25,6 +25,10 @@ MAX_OUTPUT = 2 * 1024 * 1024
 
 class ProviderError(Exception):
     pass
+
+
+class QuotaExceeded(ProviderError):
+    """The CLI explicitly rejected a call because its quota ran out."""
 
 
 @dataclass(frozen=True)
@@ -99,7 +103,8 @@ async def _stop(proc: asyncio.subprocess.Process) -> None:
 
 
 async def run_cli(provider: Provider, prompt: str, cwd: Path, *,
-                  activity: Callable[[str], None] = lambda _: None) -> str:
+                  activity: Callable[[str], None] = lambda _: None,
+                  usage: Callable[[dict], None] = lambda _: None) -> str:
     if not provider.command:
         raise ProviderError(f"{provider.label} is unavailable. Check your PATH or switch with Ctrl+P.")
     argv = [prompt if arg == "{prompt}" else arg for arg in provider.command]
@@ -127,8 +132,10 @@ async def run_cli(provider: Provider, prompt: str, cwd: Path, *,
         if not provider.streaming:
             return await _read(proc.stdout)
         try:
-            return await Stream(activity).read(proc.stdout)
+            return await Stream(activity, usage).read(proc.stdout)
         except (ValueError, TypeError, AttributeError) as exc:
+            if quota_error(str(exc)):
+                raise QuotaExceeded(f"{provider.label} usage limit reached.") from exc
             raise ProviderError(f"{provider.label} stream error: {exc}") from exc
 
     tasks = [asyncio.create_task(op) for op in (
@@ -148,6 +155,8 @@ async def run_cli(provider: Provider, prompt: str, cwd: Path, *,
 
     if code != 0 or not stdout:
         reason = f"exited {code}" if code else "returned no text"
+        if quota_error(stderr) or (code and quota_error(stdout)):
+            raise QuotaExceeded(f"{provider.label} usage limit reached.")
         detail = (stderr or stdout)[-600:]
         raise ProviderError(f"{provider.label} {reason}. {detail}".strip())
     return stdout

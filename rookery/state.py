@@ -17,6 +17,8 @@ class Job:
     started: float = 0
     ended: float = 0
     role: str = "worker"
+    priority: str = "normal"
+    handoff_from: str = ""
     children: list["Job"] = field(default_factory=list)
     activity: list[str] = field(default_factory=list)
     messages: list[dict[str, str]] = field(default_factory=list)
@@ -37,6 +39,7 @@ class Turn:
     reply: str = ""
     jobs: list[Job] = field(default_factory=list)
     id: int | None = None
+    handoff_from: str = ""
     activity: list[str] = field(default_factory=list)
 
     @property
@@ -67,6 +70,7 @@ class Project:
     turns: list[Turn] = field(default_factory=list)
     draft: str = ""
     roster: dict[str, int] | None = None
+    handoff: str = "ask"
 
     @property
     def slots(self) -> dict[str, int]:
@@ -84,6 +88,7 @@ class Project:
 
 class Store:
     def __init__(self, directory: Path | None = None):
+        self.directory = directory
         if directory is not None:
             directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.db = sqlite3.connect(directory / "chat.sqlite3" if directory else ":memory:")
@@ -111,6 +116,8 @@ class Store:
     def visit(self, project: Project) -> None:
         with self.db:
             self.db.execute("INSERT OR REPLACE INTO settings VALUES (?,?)",
+                            ("handoff:" + str(project.path), json.dumps(project.handoff)))
+            self.db.execute("INSERT OR REPLACE INTO settings VALUES (?,?)",
                             ("roster:" + str(project.path), json.dumps(project.roster)))
             self.db.execute("""
                 INSERT INTO projects VALUES (?, ?, ?)
@@ -132,7 +139,8 @@ class Store:
         for path, lead in self.db.execute("SELECT path,lead FROM projects ORDER BY visited DESC"):
             rows = self.db.execute("SELECT id,data FROM turns WHERE project=? ORDER BY id", (path,))
             projects.append(Project(Path(path), lead, [Turn.load(data, key) for key, data in rows],
-                                    roster=self.setting("roster:" + path)))
+                                    roster=self.setting("roster:" + path),
+                                    handoff=self.setting("handoff:" + path, "ask")))
         return projects
 
     def close(self) -> None:

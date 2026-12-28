@@ -15,9 +15,10 @@ from .engine import Engine, MAX_BATCH, SKILL, Runner
 from .providers import Provider, run_cli
 from .state import Job, Project, Store, Turn
 from .swarm import Projects, ProviderRow, Swarm
+from .usage import LOW, Usage, Window, read_usage
 from .widgets import (
     COLORS, DIM, ICE, MINT, MUTED, PAPER, PEACH, RED, AddProject, Approval, Composer,
-    Activity, Details, JobView, Link, Picker, Transcript, shorten, status_line,
+    Activity, Details, Handoff, JobView, Link, Picker, Transcript, shorten, status_line,
 )
 
 
@@ -35,6 +36,7 @@ class Rookery(App):
         ("f2", "toggle('left')", "Projects pane"),
         ("f3", "toggle('right')", "Swarm pane"),
         ("f4", "settings", "Settings"),
+        ("f5", "usage", "Refresh usage"),
         ("ctrl+r", "roster", "Worker roster"),
         Binding("tab", "cycle(1)", "Next column", priority=True),
         Binding("shift+tab", "cycle(-1)", "Previous column", priority=True),
@@ -49,7 +51,8 @@ class Rookery(App):
         self.store = store
         self.providers = providers
         self.demo = demo
-        self.engine = Engine(providers, self.changed, self.approve, runner)
+        self.engine = Engine(providers, self.changed, self.approve, runner, self.authorize)
+        self.polling = False
         self.projects = self.store.projects()
         self.current = self.project(path or (self.projects[0].path if self.projects else Path.cwd()))
         self.store.visit(self.current)
@@ -107,7 +110,7 @@ class Rookery(App):
                 yield self.team
                 yield Static("", id="xp")
                 with VerticalGroup(id="roster"):
-                    yield Link("PROVIDERS   ^R", self.action_roster, classes="section")
+                    yield Link("PROVIDERS   5h   7d    ^R", self.action_roster, classes="section")
                     for key in self.providers:
                         yield ProviderRow(key)
         with Horizontal(id="bar"):
@@ -131,6 +134,70 @@ class Rookery(App):
         self.update_header()
         self.chat.anchor()
         self.set_interval(0.15, self.tick)
+        if not self.demo and self.store.directory:
+            self.action_usage()
+            self.set_interval(180, self.action_usage)
+            self.set_interval(15, self.sync_roster)
+
+    def action_usage(self):
+        if self.demo:
+            remaining = self.engine.usage["codex"].remaining()[0]
+            value = {18: 4, 4: 0}.get(remaining, 18)
+            self.engine.usage["codex"] = Usage(Window(value), Window(62), "Simulated Codex")
+            self.sync_roster()
+            return
+        if self.polling or self.store.directory is None:
+            return
+        self.polling = True
+        self.run_worker(self.poll_usage())
+
+    async def poll_usage(self):
+        async def poll(key: str, provider: Provider):
+            if not provider.command or not provider.streaming:
+                return
+            try:
+                snapshot = await read_usage(key, provider.command[0], self.store.directory)
+            except (OSError, EOFError, ValueError, TypeError, KeyError, AttributeError):
+                return
+            old = self.engine.usage.get(key)
+            if snapshot and (not old or snapshot.checked >= old.checked):
+                self.engine.usage[key] = snapshot
+                self.sync_roster()
+
+        try:
+            await asyncio.gather(*(poll(k, p) for k, p in self.providers.items()))
+        finally:
+            self.polling = False
+
+    def sync_roster(self):
+        project = self.current
+        running = set()
+        if project.active:
+            turn = project.turns[-1]
+            if turn.status in ("planning", "synthesizing"):
+                running.add(turn.lead)
+            running.update(job.provider for job in turn.assignments
+                           if job.started and not job.ended and job.status != "working")
+
+        def rank(row):
+            if not isinstance(row, ProviderRow):
+                return (-1, 0)
+            key = row.key
+            group = (0 if key in running else 1 if key == project.lead else
+                     2 if key in project.slots else 3 if key in self.engine.available else 4)
+            return group, list(self.providers).index(key)
+
+        roster = self.query_one("#roster")
+        rows = list(roster.children)
+        if rows != sorted(rows, key=rank):
+            choices = self.team.rows()
+            cursor = choices[self.team.cursor] if self.team.cursor < len(choices) else None
+            roster.sort_children(key=rank)
+            if isinstance(cursor, ProviderRow):
+                self.team.highlight(self.team.rows().index(cursor))
+        for row in roster.query(ProviderRow):
+            row.sync(row.key in running)
+
 
     def check_action(self, action, parameters):
         if len(self.screen_stack) > 1 and action not in ("quit", "help_quit"):
@@ -201,10 +268,39 @@ class Rookery(App):
                 self.gamify = not self.gamify
                 self.store.configure("xp", self.gamify)
                 self.update_header()
+            elif index == 1:
+                self.configure_handoffs()
+            elif index == 2:
+                self.action_usage()
         state = "On" if self.gamify else "Off"
-        self.push_screen(Picker("Settings", [Option(f"Swarm XP     {state}")], note=(
-            "Earn 10 XP for each successful delegated turn. A level takes 50 XP. "
-            "Scores stay local and never affect routing.")), choose)
+        mode = self.current.handoff.replace("to:", "auto → ")
+        refresh = "Simulate Codex usage" if self.demo else "Refresh usage"
+        items = [Option(f"Swarm XP            {state}"), Option(f"Quota handoffs      {mode}"),
+                 Option(f"{refresh}    F5")]
+        self.push_screen(Picker("Settings", items, note=(
+            "Each successful delegated turn earns 10 XP. A level takes 50 XP. "
+            "Handoff permission is saved for this project.")), choose)
+
+    def configure_handoffs(self):
+        project = self.current
+        if project.active:
+            self.notify("Wait for this turn to finish before changing handoffs.")
+            return
+        modes = {"ask": "Ask once per route each turn", "off": "Off",
+                 "auto": "Automatic · enabled providers"}
+        for key in project.slots:
+            if key in self.engine.available:
+                modes["to:" + key] = "Automatic → " + self.label(key)
+        def choose(index):
+            if index is not None:
+                project.handoff = list(modes)[index]
+                self.store.visit(project)
+                self.notify(modes[project.handoff])
+        start = list(modes).index(project.handoff) if project.handoff in modes else 0
+        note = (f"At {LOW}% remaining, move leads and critical work. At zero, move any task. "
+                "Automatic mode shares assignments, brief context and project access with "
+                "enabled backups without asking. Ctrl+R selects providers.")
+        self.push_screen(Picker("Quota handoffs", [Option(v) for v in modes.values()], start, note), choose)
 
     def action_scroll(self, direction: int):
         if direction == -1:
@@ -240,9 +336,10 @@ class Rookery(App):
         project = self.current
         self.location.update(Text.assemble((project.name + "  ▾", "bold " + PAPER),
                                            ("\n" + shorten(project.path), MUTED)))
-        color = COLORS.get(project.lead, ICE)
+        lead = project.turns[-1].lead if project.active else project.lead
+        color = COLORS.get(lead, ICE)
         self.provider_button.update(Text.assemble(("◆ ", color),
-                                                  (self.label(project.lead) + " ▾", PAPER)))
+                                                  (self.label(lead) + " ▾", PAPER)))
         if project.active:
             self.send_button.update(Text(" ■  Stop  ^X ", "bold " + RED))
         else:
@@ -254,8 +351,7 @@ class Rookery(App):
             self.badge.update(Text("● Ready", MINT))
         else:
             self.badge.update(Text("○ Missing CLI", RED))
-        for row in self.query(ProviderRow):
-            row.sync()
+        self.sync_roster()
         xp = self.query_one("#xp")
         xp.display = self.gamify
         if self.gamify:
@@ -286,6 +382,8 @@ class Rookery(App):
             if turn.ended:
                 self.redraw()
             else:
+                if turn.handoff_from and turn.status == "queued":
+                    self.chat.refresh(recompose=True)
                 self.update_header()
                 self.team.refresh(recompose=True)
                 self.tick()
@@ -356,7 +454,8 @@ class Rookery(App):
             ("Tab / Shift+Tab", "Cycle columns"), ("Esc", "Return to chat"),
             ("↑↓ / k j", "Move through a sidebar"), ("Enter", "Open selected item or send"),
             ("← → / h l", "Fold or expand a branch"), ("Space", "Toggle branch or worker"),
-            ("F2 / F3", "Projects / swarm sidebar"), ("F4", "Settings"),
+            ("F2 / F3", "Projects / swarm sidebar"), ("F4", "Settings and quota handoffs"),
+            ("F5", "Refresh 5h / 7d remaining. — means unknown."),
             ("Ctrl+O / N", "Switch / open project"), ("Ctrl+P", "Choose orchestrator"),
             ("Ctrl+R", "Worker roster"), ("Ctrl+G", "Activity. Tab through agents to ask a lead."),
             ("Ctrl+B", "Toggle both sidebars"), ("PgUp / Dn", "Scroll chat"),
@@ -397,12 +496,18 @@ class Rookery(App):
         self.editor.styles.height = min(5, max(2, self.editor.wrapped_document.height))
 
     async def approve(self, project: Project, jobs: list[Job]) -> bool:
+        return await self.confirm_turn(Approval(project, jobs))
+
+    async def authorize(self, project, source, target, reason):
+        return await self.confirm_turn(Handoff(project, source, target, reason))
+
+    async def confirm_turn(self, dialog):
         async with self.approvals:
             result = asyncio.get_running_loop().create_future()
             def resolve(choice):
                 if not result.done():
                     result.set_result(bool(choice))
-            await self.push_screen(Approval(project, jobs), resolve)
+            await self.push_screen(dialog, resolve)
             return await result
 
     def send_or_stop(self):

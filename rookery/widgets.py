@@ -188,6 +188,29 @@ class Approval(Dialog):
         self.dismiss(True)
 
 
+class Handoff(Dialog):
+    BINDINGS = [("ctrl+y", "allow", "Allow")]
+
+    def __init__(self, project, source, target, reason):
+        super().__init__()
+        self.project, self.source, self.target, self.reason = project, source, target, reason
+
+    def compose(self):
+        with Vertical(classes="dialog"):
+            yield Static("Allow a quota handoff?", classes="heading")
+            yield Static(Text.assemble((shorten(self.project.path) + "\n\n", MUTED),
+                                       (f"@{self.source} → @{self.target}", PEACH),
+                                       (f"   {self.reason}\n\n", MUTED),
+                                       "Allow this route for the rest of the turn? The backup receives "
+                                       "the assignment, brief context and project access."))
+            with Horizontal(classes="keys"):
+                yield Link(" ^Y  Allow turn ", self.action_allow)
+                yield Link(" Esc  Decline ", self.action_close)
+
+    def action_allow(self):
+        self.dismiss(True)
+
+
 class Transcript(VerticalScroll, can_focus=False):
     def compose(self) -> ComposeResult:
         project = self.app.current
@@ -202,8 +225,9 @@ class Transcript(VerticalScroll, can_focus=False):
                 yield Static(Text(turn.request), classes="prose")
             with VerticalGroup(classes="message answer"):
                 label = self.app.label(turn.lead)
+                route = f"   from {self.app.label(turn.handoff_from)}" if turn.handoff_from else ""
                 yield Static(Text.assemble(("◆ ", PEACH), (label, "bold " + PAPER),
-                                           ("   Orchestrator", DIM)))
+                                           ("   Orchestrator", DIM), (route, MUTED)))
                 if turn.ended:
                     color = RED if turn.status == "failed" else PAPER
                     yield Static(Text(turn.reply, color), classes="prose")
@@ -272,6 +296,8 @@ class JobView(Link):
                              ("@" + key, "bold " + COLORS.get(key, ICE)))
         if lead:
             line.append(f"  Lead ({len(self.job.children)})", PEACH)
+        if self.job.handoff_from:
+            line.append(indent, DIM).append("↳ from @" + self.job.handoff_from, PEACH)
         line.append(indent, DIM).append(self.job.title, PAPER)
         line.append(indent, DIM).append_text(status_line(self.job))
         if self.expanded:
