@@ -98,18 +98,22 @@ def list_models(endpoint: str, *, api_key: str = "", timeout: float = 4.0) -> li
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
     last_err: Exception | None = None
+    succeeded = False
     for url in dict.fromkeys((models_url, tags_url)):
         req = urllib.request.Request(url, headers=headers, method="GET")
         try:
             with urllib.request.urlopen(req, timeout=timeout) as resp:
                 raw = resp.read(256 * 1024)
             data = json.loads(raw.decode("utf-8", errors="replace"))
+            succeeded = True
             models = _extract_models_payload(data)
             if models:
                 return models
         except (urllib.error.URLError, http.client.HTTPException, OSError, ValueError) as exc:
             last_err = exc
             continue
+    if succeeded:
+        return []
     if last_err is not None:
         raise last_err
     return []

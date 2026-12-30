@@ -33,6 +33,13 @@ class _MockInferenceHandler(http.server.BaseHTTPRequestHandler):
             self.send_response(401)
             self.end_headers()
             return
+        if self.path == "/v1/models" and self.mode == "empty_models":
+            body = json.dumps({"object": "list", "data": []}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(body)
+            return
         if self.path == "/v1/models" and self.mode != "ollama_tags":
             body = json.dumps({"data": [{"id": "qwen2.5-coder:32b"}]}).encode()
             self.send_response(200)
@@ -40,7 +47,7 @@ class _MockInferenceHandler(http.server.BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(body)
             return
-        if self.path == "/api/tags":
+        if self.path == "/api/tags" and self.mode != "empty_models":
             body = json.dumps({"models": [{"name": "llama3.3:70b"}]}).encode()
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
@@ -154,6 +161,12 @@ api_key_env = "NALLE_KEY"
         self.assertIn("GPU[llama3.3:70b]:1:Hello", reply)
         self.assertEqual(120, seen_metrics[0]["input_tokens"])
         self.assertEqual(40, seen_metrics[0]["cached_tokens"])
+
+        _MockInferenceHandler.mode = "empty_models"
+        self.assertEqual([], openai_http.list_models(self.endpoint))
+        empty_prov = Provider("Nalle", (), "openai", "", endpoint=self.endpoint)
+        with self.assertRaisesRegex(ProviderError, "no model is currently loaded"):
+            await run_cli(empty_prov, "Hello", self.root)
 
         _MockInferenceHandler.mode = "502"
         with self.assertRaisesRegex(ProviderError, "HTTP 502 Bad Gateway"):
