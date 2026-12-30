@@ -10,7 +10,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
-from wranglr import openai_http, tailnet
+from wranglr import auth, openai_http, tailnet
 from wranglr.control import Controller
 from wranglr.engine import Engine
 from wranglr.providers import Provider, ProviderError, Session, discover, run_cli
@@ -51,12 +51,14 @@ class _MockInferenceHandler(http.server.BaseHTTPRequestHandler):
         self.end_headers()
 
     def do_POST(self):
+        length = int(self.headers.get("Content-Length", "0"))
+        raw_body = self.rfile.read(length) if length else b"{}"
         if self.mode == "502":
             self.send_response(502)
+            self.send_header("Content-Length", "0")
             self.end_headers()
             return
-        length = int(self.headers.get("Content-Length", "0"))
-        payload = json.loads(self.rfile.read(length).decode())
+        payload = json.loads(raw_body.decode())
         self.__class__.log.append({"path": self.path, "auth": self.headers.get("Authorization"), "payload": payload})
         messages = payload.get("messages", [])
         last_user = messages[-1]["content"] if messages else ""
@@ -223,7 +225,8 @@ else:
 
         text = tailnet.describe_scan([peer], [hit, auth, down])
         self.assertIn("Ready inference servers:", text)
-        self.assertIn("STRATA_API_KEY", text)
+        self.assertIn("/connect nalle", text)
+        self.assertIn("<API_KEY_OR_ENV>", text)
         self.assertIn("qwen2.5-coder:32b", text)
         self.assertIn("HTTP 502", text)
 
@@ -231,6 +234,44 @@ else:
         for bad in ("file:///etc/passwd", "ftp://host/v1", "http://user:pass@host/v1", "not-a-url", ""):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 openai_http.validate_endpoint(bad)
+
+    async def test_connect_disconnect_and_private_auth_store(self):
+        store = Store(self.root / "state")
+        self.addCleanup(store.close)
+        repo = self.root / "repo2"
+        repo.mkdir()
+        config_path = self.root / "providers.toml"
+        auth_path = self.root / "auth.json"
+        providers = {"codex": Provider("Codex", ("fake",), "plain")}
+        engine = Engine(providers, lambda p, t: store.save(p, t), AsyncMock(return_value=True))
+        project = Project(repo, "codex")
+        store.visit(project)
+        panels, notices = [], []
+        ctrl = Controller(engine, store, panel=lambda t, b: panels.append((t, b)),
+                          notify=notices.append, config_path=config_path, auth_path=auth_path)
+        self.addAsyncCleanup(ctrl.close)
+
+        ctrl.submit(project, "/connect")
+        self.assertEqual("Connect inference", panels[-1][0])
+        self.assertIn("openrouter", panels[-1][1])
+
+        secret = "sk-test-never-in-providers-toml"
+        ctrl.submit(project, f"/connect nalle {self.endpoint} - {secret}")
+        self.assertIn("nalle", engine.available)
+        self.assertNotIn(secret, config_path.read_text())
+        self.assertEqual(secret, auth.get_key("nalle", auth_path=auth_path))
+        self.assertEqual(0o600, auth_path.stat().st_mode & 0o777)
+
+        # Using the saved key works automatically through run_cli with patched default_auth_path.
+        with patch("wranglr.auth.default_auth_path", return_value=auth_path):
+            reply = await run_cli(engine.providers["nalle"], "Ping Strata", repo)
+        self.assertIn("GPU[qwen2.5-coder:32b]", reply)
+        self.assertEqual(f"Bearer {secret}", _MockInferenceHandler.log[-1]["auth"])
+
+        ctrl.submit(project, "/disconnect nalle")
+        self.assertNotIn("nalle", engine.available)
+        self.assertFalse(auth.has_key("nalle", auth_path=auth_path))
+        self.assertNotIn("[providers.nalle]", config_path.read_text())
 
 
 if __name__ == "__main__":

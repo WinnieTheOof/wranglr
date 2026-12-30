@@ -14,6 +14,7 @@ import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
 
+from . import auth
 from .openai_http import _extract_models_payload, validate_endpoint
 
 TAILSCALE_PATHS = (
@@ -24,6 +25,7 @@ TAILSCALE_PATHS = (
 
 # Common inference ports/schemes exposed on local tailnet machines (direct or via Tailscale Serve).
 CANDIDATE_ROUTES: tuple[tuple[str, int | None, str], ...] = (
+    ("http", 47832, "strata-sharing"),
     ("http", 8080, "strata"),
     ("http", 8081, "strata"),
     ("https", None, "https-serve"),
@@ -32,6 +34,18 @@ CANDIDATE_ROUTES: tuple[tuple[str, int | None, str], ...] = (
     ("http", 8000, "vllm"),
     ("http", 11434, "ollama"),
 )
+
+CONNECT_PRESETS: dict[str, tuple[str, str, str]] = {
+    "strata": ("http://127.0.0.1:47832/v1", "Strata", "Strata local sharing"),
+    "ollama": ("http://127.0.0.1:11434/v1", "Ollama", "Local Ollama"),
+    "lmstudio": ("http://127.0.0.1:1234/v1", "LM Studio", "Local LM Studio"),
+    "llamacpp": ("http://127.0.0.1:8080/v1", "llama.cpp", "Local llama-server"),
+    "openrouter": ("https://openrouter.ai/api/v1", "OpenRouter", "OpenRouter API"),
+    "groq": ("https://api.groq.com/openai/v1", "Groq", "Groq API"),
+    "together": ("https://api.together.xyz/v1", "Together", "Together AI"),
+    "fireworks": ("https://api.fireworks.ai/inference/v1", "Fireworks", "Fireworks AI"),
+    "openai": ("https://api.openai.com/v1", "OpenAI", "OpenAI API"),
+}
 
 
 @dataclass(frozen=True)
@@ -129,6 +143,9 @@ def probe_route(peer: TailnetPeer, scheme: str, port: int | None, kind: str, *,
         urls.append(f"{scheme}://{netloc}/api/tags")
 
     headers = {"Accept": "application/json", "User-Agent": "wranglr/0.1"}
+    saved_key = auth.get_key(peer.slug)
+    if saved_key:
+        headers["Authorization"] = f"Bearer {saved_key}"
     saw_502 = False
     saw_auth = False
     for url in urls:
@@ -216,30 +233,30 @@ def describe_scan(peers: list[TailnetPeer], endpoints: list[DiscoveredEndpoint])
         lines.append("Online peers: " + ", ".join(f"{p.hostname} ({p.os or 'unknown'})" for p in online))
 
     ready = [e for e in endpoints if e.status == "ready"]
-    auth = [e for e in endpoints if e.status == "auth_required"]
+    auth_hits = [e for e in endpoints if e.status == "auth_required"]
     down = [e for e in endpoints if e.status == "backend_down"]
 
     lines.append("")
     if ready:
         lines.append("Ready inference servers:")
         for item in ready:
-            model_list = ", ".join(item.models[:4]) if item.models else "auto-detect"
+            model_list = ", ".join(item.models[:4]) if item.models else "none loaded yet"
             if len(item.models) > 4:
                 model_list += f" (+{len(item.models) - 4} more)"
             lines.append(f"  ● {item.peer.hostname}  ·  {item.endpoint}")
             lines.append(f"    Models: {model_list}")
             default_model = f" {item.models[0]}" if item.models else ""
-            lines.append(f"    Add now: /tailnet add {item.peer.slug} {item.endpoint}{default_model}")
-    elif not auth:
+            lines.append(f"    Connect: /connect {item.peer.slug} {item.endpoint}{default_model}")
+    elif not auth_hits:
         lines.append("No live inference servers responded right now.")
 
-    if auth:
+    if auth_hits:
         if ready:
             lines.append("")
         lines.append("Inference servers requiring a Bearer API key (HTTP 401/403):")
-        for item in auth:
+        for item in auth_hits:
             lines.append(f"  ◆ {item.peer.hostname}  ·  {item.endpoint}")
-            lines.append(f"    Add with env var: /tailnet add {item.peer.slug} {item.endpoint} - STRATA_API_KEY")
+            lines.append(f"    Connect privately: /connect {item.peer.slug} {item.endpoint} - <API_KEY_OR_ENV>")
 
     if down:
         lines.append("")
@@ -299,9 +316,25 @@ def save_provider(config_path: Path, key: str, endpoint: str, *,
     block_lines.append("input_price = 0.0")
     block_lines.append("output_price = 0.0")
     block = "\n".join(block_lines) + "\n"
-
     updated = (stripped + "\n\n" + block) if stripped else block
-    # Validate resulting TOML before writing.
     tomllib.loads(updated)
     config_path.write_text(updated, encoding="utf-8")
     return config_path
+
+
+def remove_provider(config_path: Path, key: str) -> bool:
+    """Remove a [providers.<key>] section from providers.toml if present."""
+    if not config_path.exists():
+        return False
+    existing = config_path.read_text(encoding="utf-8")
+    section_re = re.compile(rf"(?ms)^\[providers\.{re.escape(key)}\]\s*\n.*?(?=^\[|\Z)")
+    updated, removed = section_re.subn("", existing)
+    if not removed:
+        return False
+    cleaned = re.sub(r"\n{3,}", "\n\n", updated).strip()
+    if cleaned:
+        tomllib.loads(cleaned)
+        config_path.write_text(cleaned + "\n", encoding="utf-8")
+    else:
+        config_path.write_text("", encoding="utf-8")
+    return True

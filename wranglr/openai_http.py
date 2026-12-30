@@ -16,6 +16,8 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+from . import auth
+
 MAX_MESSAGES = 24
 MAX_HISTORY_CHARS = 64_000
 
@@ -182,7 +184,10 @@ def _post_chat(
         status = resp.status
         content_type = (resp.getheader("Content-Type") or "").lower()
         if status >= 400:
-            detail = resp.read(32 * 1024).decode("utf-8", errors="replace")
+            try:
+                detail = resp.read(32 * 1024).decode("utf-8", errors="replace")
+            except OSError:
+                detail = ""
             raise _RemoteHTTPError(status, detail)
 
         if "text/event-stream" not in content_type and not payload.get("stream"):
@@ -290,6 +295,7 @@ async def run_openai(
     prompt: str,
     cwd: Path,
     *,
+    provider_key: str = "",
     activity: Callable[[str], None] = lambda _: None,
     model: Callable[[str], None] = lambda _: None,
     metrics: Callable[[dict], None] | None = None,
@@ -298,13 +304,14 @@ async def run_openai(
     max_output: int = 2 * 1024 * 1024,
     error_cls: type[Exception] = RuntimeError,
 ) -> str:
-    """Send a prompt to an OpenAI-compatible HTTP/HTTPS endpoint (local or tailnet)."""
+    """Send a prompt to an OpenAI-compatible HTTP/HTTPS endpoint (local, tailnet, or cloud)."""
     if not provider.endpoint:
         raise error_cls(f"{provider.label} has no endpoint configured.")
     endpoint = validate_endpoint(provider.endpoint)
     parsed = urllib.parse.urlsplit(endpoint)
     host = parsed.netloc
-    api_key = os.environ.get(provider.api_key_env, "") if provider.api_key_env else ""
+    lookup_key = provider_key or provider.key or provider.label.lower()
+    api_key = auth.get_key(lookup_key, api_key_env=provider.api_key_env)
     chat_url, _, _ = _api_urls(endpoint)
 
     chosen_model = provider.model
@@ -322,7 +329,10 @@ async def run_openai(
         except (OSError, urllib.error.URLError, http.client.HTTPException, ValueError) as exc:
             raise error_cls(f"Could not reach {provider.label} at {host}: {exc}") from exc
         if not models:
-            raise error_cls(f"{provider.label} at {host} reported no loaded models. Load a model or set model in providers.toml.")
+            raise error_cls(
+                f"{provider.label} at {host} is reachable, but no model is currently loaded. "
+                "Load a model on the server or set model in providers.toml and retry."
+            )
         chosen_model = models[0]
         model(chosen_model)
 

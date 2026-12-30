@@ -18,7 +18,7 @@ install: build/wranglr
 	install -Dm755 build/wranglr $(LIBDIR)/linux/wranglr
 	install -Dm644 linux/bridge.py $(LIBDIR)/linux/bridge.py
 	install -d $(LIBDIR)/wranglr $(DESTDIR)$(PREFIX)/bin
-	install -m644 $(addprefix wranglr/,__init__.py __main__.py acp.py activity.py checkpoints.py control.py demo.py diffview.py economics.py engine.py herdr.py journal.py openai_http.py projects.py providers.py repo_config.py sessions.py specialists.py state.py tailnet.py usage.py worktrees.py) $(LIBDIR)/wranglr/
+	install -m644 $(addprefix wranglr/,__init__.py __main__.py acp.py activity.py auth.py checkpoints.py control.py demo.py diffview.py economics.py engine.py herdr.py journal.py openai_http.py projects.py providers.py repo_config.py sessions.py specialists.py state.py tailnet.py usage.py worktrees.py) $(LIBDIR)/wranglr/
 	install -Dm644 wranglr/skills/brief-replies/SKILL.md $(LIBDIR)/wranglr/skills/brief-replies/SKILL.md
 	ln -sfn ../lib/wranglr/linux/wranglr $(DESTDIR)$(PREFIX)/bin/wranglr
 

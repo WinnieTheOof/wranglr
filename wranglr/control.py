@@ -6,7 +6,7 @@ import re
 import time
 from pathlib import Path
 
-from . import checkpoints, diffview, economics, journal, repo_config, specialists, tailnet, worktrees
+from . import auth, checkpoints, diffview, economics, journal, repo_config, specialists, tailnet, worktrees
 from .providers import Provider
 from .state import Project, Turn
 
@@ -34,7 +34,9 @@ COMMANDS: tuple[tuple[str, str, str, bool], ...] = (
     ("/fire", "/fire name", "Remove a hired specialist", True),
     ("/stats", "/stats", "Inspect measured usage, duration and USD costs", False),
     ("/config", "/config", "Show active .wranglr.toml and provider config", False),
-    ("/tailnet", "/tailnet [add name url [model]]", "Discover or add local Tailscale inference servers", False),
+    ("/connect", "/connect name url|preset [model|-] [key|ENV]", "Connect any OpenAI-compatible inference server privately", False),
+    ("/disconnect", "/disconnect name", "Remove a connected inference endpoint and its saved key", True),
+    ("/tailnet", "/tailnet [scan | add name url [model]]", "Discover or add local Tailscale inference servers", False),
     ("/review", "/review on|off|task", "Toggle peer review or run a reviewed task", True),
     ("/auto", "/auto N|off", "Work through the first N open to-dos (max 6)", True),
     ("/diff", "/diff [#id N]", "View project or worker worktree Git diff", False),
@@ -74,8 +76,9 @@ PROJECT
 /fire name           Remove a specialist
 /stats               Inspect measured usage, time and costs
 /config              Show active .wranglr.toml and provider config
+/connect [name url|preset [model|-] [key|ENV]]  Connect any inference server
+/disconnect name     Remove a connected inference server and saved API key
 /tailnet             Scan Tailscale peers for local inference servers
-/tailnet add name url [model]  Save and enable a tailnet GPU endpoint
 /review task         Run with an independent review
 /review on|off       Set the default for this project
 /auto N              Work through the first N open project to-dos (max 6)
@@ -205,6 +208,17 @@ def suggest_commands(text: str, project: Project, available: dict | None = None,
         for n in range(1, min(MAX_AUTO, open_count) + 1):
             add(f"/auto {n}", str(n), f"Run first {n} open project to-do{'s' if n != 1 else ''}", immediate=True)
         add("/auto off", "off", "Stop autonomy after the current item", immediate=True)
+    elif cmd == "/connect":
+        parts = arg.split()
+        if len(parts) <= 1 and not rest.endswith(" "):
+            for preset, (url, label, desc) in tailnet.CONNECT_PRESETS.items():
+                add(f"/connect {preset} {preset} ", f"{preset} ({label})", f"{desc} · {url}")
+        elif len(parts) == 1 and rest.endswith(" "):
+            for preset, (url, label, desc) in tailnet.CONNECT_PRESETS.items():
+                add(f"/connect {parts[0]} {preset} ", preset, f"{desc} · {url}")
+    elif cmd == "/disconnect":
+        for key in sorted(available or ()):
+            add(f"/disconnect {key}", key, "Disconnect provider and delete saved API key", immediate=True)
     elif cmd == "/tailnet":
         for opt, desc in (
             ("scan", "Scan online Tailscale peers for inference endpoints"),
@@ -260,12 +274,14 @@ def runs(project):
 
 class Controller:
     def __init__(self, engine, store, *, demo=False, refresh=lambda _: None, notify=lambda _: None,
-                 panel=lambda *_: None, nvim=lambda _: None, config_path: Path | None = None):
+                 panel=lambda *_: None, nvim=lambda _: None, config_path: Path | None = None,
+                 auth_path: Path | None = None):
         self.engine, self.store, self.demo = engine, store, demo
         self.refresh, self.notify, self.panel, self.nvim = refresh, notify, panel, nvim
         self.config_path = config_path or (
             Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "wranglr/providers.toml"
         )
+        self.auth_path = auth_path
         self.tasks = {}
         self._bg_tasks: set[asyncio.Task] = set()
         self.auto = {}
@@ -273,6 +289,88 @@ class Controller:
         self.redirects = {}
         self._stall_notified: set[tuple[Path, int]] = set()
         self.closing = False
+
+    def _connect_provider(self, project: Project, raw_arg: str) -> None:
+        if not raw_arg:
+            lines = ["Connect any OpenAI-compatible inference server (local, Tailscale, or cloud)", ""]
+            http_provs = [(k, p) for k, p in self.engine.providers.items() if p.protocol == "openai"]
+            if http_provs:
+                lines.append("Connected endpoints:")
+                for key, prov in http_provs:
+                    key_status = (f"env:{prov.api_key_env}" if prov.api_key_env
+                                  else "saved key" if auth.has_key(key, auth_path=self.auth_path)
+                                  else "no key")
+                    model_str = f" · {prov.model}" if prov.model else " · auto-detect model"
+                    lines.append(f"  ● @{key}  {prov.endpoint}{model_str} ({key_status})")
+                lines.append("")
+            lines.append("Presets:")
+            for preset, (url, label, desc) in tailnet.CONNECT_PRESETS.items():
+                lines.append(f"  {preset.ljust(12)} {desc} ({url})")
+            lines.extend([
+                "",
+                "Usage:",
+                "  /connect name url|preset [model|-] [API_KEY_or_ENV_VAR]",
+                "  /disconnect name",
+                "",
+                "API keys are saved privately to ~/.local/state/wranglr/auth.json (0600),",
+                "never to providers.toml, SQLite chat history, or any project repo.",
+            ])
+            self.panel("Connect inference", "\n".join(lines))
+            return
+
+        parts = raw_arg.split()
+        if len(parts) < 2 or len(parts) > 4:
+            raise ValueError("Usage: /connect name url|preset [model|-] [API_KEY_or_ENV_VAR]")
+        name = parts[0].lower().lstrip("@")
+        target_spec = parts[1]
+        preset = tailnet.CONNECT_PRESETS.get(target_spec.lower())
+        url = preset[0] if preset else target_spec
+        label = preset[1] if preset and name == target_spec.lower() else name.capitalize()
+        model_name = "" if len(parts) < 3 or parts[2] == "-" else parts[2]
+        cred = parts[3] if len(parts) >= 4 else ""
+
+        api_key_env = ""
+        saved_secret = False
+        if cred:
+            if re.fullmatch(r"[A-Z][A-Z0-9_]{2,}", cred) and not cred.startswith(("SK_", "OR_")):
+                api_key_env = cred
+            else:
+                auth.set_key(name, cred, auth_path=self.auth_path)
+                saved_secret = True
+
+        tailnet.save_provider(self.config_path, name, url, label=label, model=model_name, api_key_env=api_key_env)
+        prov = Provider(
+            label, (), "openai", model_name,
+            input_price=0.0, output_price=0.0, endpoint=url.rstrip("/"),
+            api_key_env=api_key_env, key=name,
+        )
+        self.engine.register_provider(name, prov)
+        slots = project.slots.copy()
+        slots.setdefault(name, 1)
+        project.roster = slots
+        self.store.visit(project)
+        auth_note = " · key saved in auth.json (0600)" if saved_secret else (
+            f" · using ${api_key_env}" if api_key_env else ""
+        )
+        self.notify(f"Connected @{name} ({prov.endpoint}){auth_note}")
+
+    def _disconnect_provider(self, project: Project, name: str) -> None:
+        if self.busy(project):
+            raise ValueError("Stop active runs before disconnecting a provider.")
+        key = require(name, "/disconnect name").lower().lstrip("@")
+        removed_cfg = tailnet.remove_provider(self.config_path, key)
+        removed_key = auth.delete_key(key, auth_path=self.auth_path)
+        prov = self.engine.providers.get(key)
+        if prov and prov.protocol == "openai":
+            self.engine.unregister_provider(key)
+            if project.roster is not None and key in project.roster:
+                slots = project.roster.copy()
+                slots.pop(key, None)
+                project.roster = slots
+                self.store.visit(project)
+        if not (removed_cfg or removed_key or (prov and prov.protocol == "openai")):
+            raise ValueError(f"No connected inference provider named @{key}.")
+        self.notify(f"Disconnected @{key} and removed saved credentials.")
 
     def _scan_tailnet(self, peer_filter: str = "") -> None:
         async def run():
@@ -617,32 +715,18 @@ class Controller:
             )
             rel = out_path.relative_to(project.path.resolve())
             self.notify(f"Exported Markdown to {rel}")
+        elif cmd == "/connect":
+            self._connect_provider(project, arg)
+        elif cmd == "/disconnect":
+            self._disconnect_provider(project, arg)
         elif cmd == "/tailnet":
             if not arg or arg.lower() == "scan" or arg.lower().startswith("scan "):
                 _, _, filt = arg.partition(" ")
                 self._scan_tailnet(filt.strip())
             elif arg.lower().startswith("add "):
-                parts = arg.split()
-                if len(parts) < 3 or len(parts) > 5:
-                    raise ValueError("Usage: /tailnet add name http://host:port/v1 [model|-] [API_KEY_ENV]")
-                _, name, url, *rest = parts
-                name = name.lower().lstrip("@")
-                model_name = "" if not rest or rest[0] == "-" else rest[0]
-                api_key_env = rest[1] if len(rest) >= 2 else ""
-                tailnet.save_provider(self.config_path, name, url, model=model_name, api_key_env=api_key_env)
-                prov = Provider(
-                    name.capitalize(), (), "openai", model_name,
-                    input_price=0.0, output_price=0.0, endpoint=url.rstrip("/"),
-                    api_key_env=api_key_env,
-                )
-                self.engine.register_provider(name, prov)
-                slots = project.slots.copy()
-                slots.setdefault(name, 1)
-                project.roster = slots
-                self.store.visit(project)
-                self.notify(f"Added @{name} ({prov.endpoint}) and enabled 1 worker slot.")
+                self._connect_provider(project, arg[4:].strip())
             else:
-                raise ValueError("Usage: /tailnet [scan [peer] | add name url [model]]")
+                raise ValueError("Usage: /tailnet [scan [peer] | add name url [model|-] [key|ENV]]")
         elif cmd == "/help":
             self.panel("Wranglr commands", HELP)
         elif cmd in ("/runs", "/memory", "/devlog", "/team", "/stats", "/config", "/worktrees", "/checkpoints"):

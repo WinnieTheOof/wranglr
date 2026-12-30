@@ -362,14 +362,14 @@ output_price = 15.0
 [providers.nalle]
 label = "Nalle GPU"
 protocol = "openai"
-endpoint = "http://nalle.tail404b37.ts.net:8080/v1"
+endpoint = "http://nalle.tail404b37.ts.net:47832/v1"
 # Optional: model = "qwen3-coder" (omit to auto-detect from /v1/models)
-# Optional: api_key_env = "STRATA_API_KEY"
+# Optional: api_key_env = "STRATA_API_KEY" (or store privately via /connect)
 ```
 
-### Local and Tailscale tailnet inference
+### Connect any inference server (`/connect` and `/tailnet`)
 
-Wranglr supports OpenAI-compatible HTTP/HTTPS inference servers (`protocol = "openai"`), including Strata (`:8080` / `:8081`), `llama-server` (llama.cpp), LM Studio, vLLM and Ollama running locally or on another machine over Tailscale. Run `wranglr --tailnet` from the shell or `/tailnet` inside chat to scan online Tailscale peers for inference endpoints, Bearer-auth-protected servers and Tailscale Serve proxies, then run `/tailnet add name http://host:port/v1 [model|-] [API_KEY_ENV]` to save and hot-enable the machine immediately without restarting Wranglr. Remote HTTP endpoints default to `$0.00` token pricing for cost-aware routing, keep in-memory multi-turn conversation sessions while idle, auto-detect loaded models when `model` is omitted, and are automatically flagged as inference-only in orchestrator prompts so leads supply self-contained context.
+Wranglr supports any OpenAI-compatible HTTP/HTTPS inference server (`protocol = "openai"`) from anywhere — Strata Desktop Local Sharing (`:47832`), Strata CLI (`:8080` / `:8081`), `llama-server`, LM Studio, vLLM, Ollama, or cloud providers like OpenRouter, Groq, Together, and Fireworks. Run `/connect` in chat to view presets and connected endpoints, or run `/connect name url|preset [model|-] [API_KEY_or_ENV_VAR]` to connect and hot-enable a server immediately without restarting Wranglr. Raw API keys are stored privately in `~/.local/state/wranglr/auth.json` (`0600`) and are never written to `providers.toml`, SQLite chat history, or any project repository. Use `/disconnect name` to remove an endpoint and delete its saved key. Run `wranglr --tailnet` or `/tailnet` inside chat to scan online Tailscale peers for inference endpoints, Bearer-auth-protected servers, and Tailscale Serve proxies. Remote HTTP endpoints default to `$0.00` token pricing for cost-aware routing, keep in-memory multi-turn conversation sessions while idle, auto-detect loaded models when `model` is omitted, and are automatically flagged as inference-only in orchestrator prompts so leads supply self-contained context.
 
 The JSON Lines adapter accepts a final event like
 `{"type":"result","session_id":"abc","result":"All checks passed"}`.

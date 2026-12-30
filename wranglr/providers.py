@@ -43,6 +43,7 @@ class Provider:
     output_price: float | None = None
     endpoint: str = ""
     api_key_env: str = ""
+    key: str = ""
 
     @property
     def installed(self) -> bool:
@@ -258,7 +259,7 @@ def discover(config: Path) -> dict[str, Provider]:
                 providers[key] = Provider(
                     label.strip(), (), "openai", model.strip(),
                     usage_command=tuple(usage), input_price=in_price, output_price=out_price,
-                    endpoint=endpoint, api_key_env=api_key_env.strip(),
+                    endpoint=endpoint, api_key_env=api_key_env.strip(), key=key,
                 )
                 continue
             argv = entry.get("command")
@@ -335,6 +336,7 @@ async def run_cli(provider: Provider, prompt: str, cwd: Path, *,
     if provider.protocol == "openai":
         return await run_openai(
             provider, prompt, cwd,
+            provider_key=provider.key,
             activity=activity, model=model, metrics=metrics,
             session=session, timeout=TIMEOUT, max_output=MAX_OUTPUT,
             error_cls=ProviderError,

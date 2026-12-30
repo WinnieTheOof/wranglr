@@ -432,6 +432,14 @@ class Engine:
         else:
             self.models.pop(key, None)
 
+    def unregister_provider(self, key: str) -> None:
+        self.providers.pop(key, None)
+        self.available.pop(key, None)
+        self.models.pop(key, None)
+        self.usage.pop(key, None)
+        if self.default_lead == key:
+            self.default_lead = next(iter(self.available or self.providers), "")
+
     def answer(self, turn: Turn, text: str) -> None:
         cleaned = text.strip()
         if not cleaned:
