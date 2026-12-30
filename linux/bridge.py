@@ -114,7 +114,7 @@ class Session:
             quota = self.engine.usage.get(key, Usage())
             five, week = quota.remaining()
             model = short_model(self.engine.models.get(key) or provider.model)
-            providers.append(dict(key=key, label=provider.label, installed=bool(provider.command),
+            providers.append(dict(key=key, label=provider.label, installed=provider.installed,
                                   model=model, slots=p.slots.get(key, 0), five=five, week=week,
                                   blocked=quota.capacity == 0))
         projects = [dict(name=x.name, path=str(x.path), display=shorten_path(x.path),

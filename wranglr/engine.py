@@ -70,7 +70,8 @@ def reports(jobs: list[Job]) -> list[dict]:
 
 
 def routing(slots: dict[str, int], limit: int, *, domain=False, isolate=False,
-            reusable: tuple[str, ...] = (), team: dict[str, dict[str, str]] | None = None) -> str:
+            reusable: tuple[str, ...] = (), team: dict[str, dict[str, str]] | None = None,
+            inference_only: tuple[str, ...] = ()) -> str:
     if not limit or not slots:
         return "Finish directly. No further delegation."
     instruction = (
@@ -82,6 +83,11 @@ def routing(slots: dict[str, int], limit: int, *, domain=False, isolate=False,
     instruction += (" Each worker starts from HEAD in its own worktree. Keep edits independent."
                     if isolate else " Shared directory, disjoint edits.")
     instruction += ' For critical path work use [id,title,task,role,"high"], role defaults to "worker".'
+    if inference_only:
+        instruction += (
+            f" Inference-only remote endpoints (no shell/file tools; include full relevant code/context in task): "
+            f"{compact(inference_only)}."
+        )
     if domain:
         return instruction + " Workers only. No further leads."
     if len(slots) > 1:
@@ -398,7 +404,7 @@ class Engine:
                  project_changed: Callable[[Project], None] | None = None,
                  permit: ToolPermission | None = None):
         self.providers = providers
-        self.available = {k: v.label for k, v in providers.items() if v.command}
+        self.available = {k: v.label for k, v in providers.items() if v.installed}
         self.default_lead = next(iter(self.available or providers), "")
         self.changed = changed
         self.approve = approve
@@ -413,6 +419,19 @@ class Engine:
         self.models: dict[str, str] = {k: v.model for k, v in providers.items() if v.model}
         self._questions: dict[int, asyncio.Future[str]] = {}
 
+    def register_provider(self, key: str, provider: Provider) -> None:
+        self.providers[key] = provider
+        if provider.installed:
+            self.available[key] = provider.label
+            if not self.default_lead:
+                self.default_lead = key
+        else:
+            self.available.pop(key, None)
+        if provider.model:
+            self.models[key] = provider.model
+        else:
+            self.models.pop(key, None)
+
     def answer(self, turn: Turn, text: str) -> None:
         cleaned = text.strip()
         if not cleaned:
@@ -424,10 +443,11 @@ class Engine:
 
     async def poll_usage(self, directory: Path, changed: Callable[[], None]):
         async def poll(key: str, provider: Provider):
-            if not provider.command or not (provider.usage_source or provider.usage_command):
+            if not provider.installed or not (provider.usage_source or provider.usage_command):
                 return
             try:
-                data = await read_usage(provider.usage_source, provider.command[0], directory,
+                binary = provider.command[0] if provider.command else ""
+                data = await read_usage(provider.usage_source, binary, directory,
                                         command=provider.usage_command)
             except (OSError, EOFError, ValueError, TypeError, KeyError, AttributeError):
                 return
@@ -755,9 +775,11 @@ class Engine:
                         limit = 0
                     reusable = tuple(k for k in pool.slots if not turn.handoff_from
                                      and self.providers[k].reusable(project.session_mode))
+                    inference_only = tuple(k for k in pool.slots if self.providers[k].protocol == "openai")
                     active_team = repo_config.effective_team(project)
                     route = routing(pool.slots, limit, isolate=project.isolate,
-                                    reusable=reusable, team=active_team or None)
+                                    reusable=reusable, team=active_team or None,
+                                    inference_only=inference_only)
                     prompt = lead_prompt(project, turn, route)
                     pre_steering = len(turn.steering)
                     pre_clarifications = len(turn.clarifications)

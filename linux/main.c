@@ -313,7 +313,7 @@ static bool pump(App *a, int fd, GString *buf) {
 int main(int argc, char **argv) {
     setlocale(LC_ALL, "");
     for (int i=1; i<argc; ++i)
-        if (eq(argv[i],"--doctor") || eq(argv[i],"--claude-status") || eq(argv[i],"--herdr") ||
+        if (eq(argv[i],"--doctor") || eq(argv[i],"--tailnet") || eq(argv[i],"--claude-status") || eq(argv[i],"--herdr") ||
             eq(argv[i],"--help") || eq(argv[i],"-h") || eq(argv[i],"--list") || eq(argv[i],"-l"))
             start_engine(argv);
     if (!isatty(0) || !isatty(1)) {

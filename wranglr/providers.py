@@ -9,11 +9,12 @@ import signal
 import subprocess
 import tomllib
 from collections.abc import Callable
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from .acp import ACPConnection, PermissionHandler
 from .activity import Stream, quota_error
+from .openai_http import run_openai, validate_endpoint
 
 TIMEOUT = 15 * 60
 MAX_OUTPUT = 2 * 1024 * 1024
@@ -40,11 +41,17 @@ class Provider:
     disk_args: tuple[str, ...] = ()
     input_price: float | None = None
     output_price: float | None = None
+    endpoint: str = ""
+    api_key_env: str = ""
+
+    @property
+    def installed(self) -> bool:
+        return bool(self.command or self.endpoint)
 
     def reusable(self, mode: str) -> bool:
         if mode == "off" or (self.disk_args and mode != "disk"):
             return False
-        return self.protocol == "acp" or bool(self.resume_args)
+        return self.protocol in ("acp", "openai") or bool(self.resume_args)
 
 
 _CODEX = ("exec", "--json", "--color", "never", "--skip-git-repo-check", "--sandbox", "workspace-write")
@@ -60,20 +67,22 @@ BUILTINS = {
 
 @dataclass
 class Session:
-    """An ACP process or an exact CLI session handle. Never written to Wranglr's store."""
+    """An ACP process, exact CLI session handle, or in-memory HTTP conversation."""
 
     connection: ACPConnection | None = None
     session_id: str = ""
+    messages: list[dict[str, str]] = field(default_factory=list)
 
     @property
     def alive(self) -> bool:
-        return self.connection.alive if self.connection else bool(self.session_id)
+        return self.connection.alive if self.connection else bool(self.session_id or self.messages)
 
     async def close(self):
         if self.connection:
             await self.connection.close()
         self.connection = None
         self.session_id = ""
+        self.messages.clear()
 
 
 def extract_command_model(command) -> str:
@@ -225,6 +234,33 @@ def discover(config: Path) -> dict[str, Provider]:
                     disk_args=disk_args, input_price=in_price, output_price=out_price,
                 )
                 continue
+            protocol = entry.get("protocol", "openai" if "endpoint" in entry and "command" not in entry else "plain")
+            if protocol not in ("plain", "jsonl", "acp", "openai"):
+                raise ValueError(f"Expected protocol plain, jsonl, acp or openai for {key}")
+            if protocol == "openai":
+                label = entry.get("label", key.capitalize())
+                if not isinstance(label, str) or not label.strip():
+                    raise ValueError(f"Expected a non-empty label for {key}")
+                endpoint = validate_endpoint(entry.get("endpoint", ""))
+                model = entry.get("model", "")
+                if not isinstance(model, str):
+                    raise ValueError(f"Expected a string model for {key}")
+                api_key_env = entry.get("api_key_env", "")
+                if not isinstance(api_key_env, str) or (api_key_env and not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", api_key_env)):
+                    raise ValueError(f"Expected a valid environment variable name for api_key_env in {key}")
+                usage = entry.get("usage_command", [])
+                if not isinstance(usage, list) or not all(isinstance(s, str) and s for s in usage):
+                    raise ValueError(f"Expected a usage_command array for {key}")
+                if usage:
+                    probe = shutil.which(os.path.expanduser(usage[0]))
+                    usage = [os.path.abspath(probe), *usage[1:]] if probe else []
+                in_price, out_price = _parse_prices(entry, key, (0.0, 0.0))
+                providers[key] = Provider(
+                    label.strip(), (), "openai", model.strip(),
+                    usage_command=tuple(usage), input_price=in_price, output_price=out_price,
+                    endpoint=endpoint, api_key_env=api_key_env.strip(),
+                )
+                continue
             argv = entry.get("command")
             label = entry.get("label", key.capitalize())
             if (not isinstance(label, str) or not label.strip() or not isinstance(argv, list)
@@ -235,9 +271,6 @@ def discover(config: Path) -> dict[str, Provider]:
             if not isinstance(model, str):
                 raise ValueError(f"Expected a string model for {key}")
             model = model.strip() or extract_command_model(argv)
-            protocol = entry.get("protocol", "plain")
-            if protocol not in ("plain", "jsonl", "acp"):
-                raise ValueError(f"Expected protocol plain, jsonl or acp for {key}")
             if protocol == "acp" and "{prompt}" in argv:
                 raise ValueError(f"ACP uses stdio. Remove {{prompt}} from {key}")
             resume = entry.get("resume_args", [])
@@ -299,6 +332,13 @@ async def run_cli(provider: Provider, prompt: str, cwd: Path, *,
                   metrics: Callable[[dict], None] | None = None,
                   permit: PermissionHandler | None = None,
                   isolated: bool = False, session: Session | None = None) -> str:
+    if provider.protocol == "openai":
+        return await run_openai(
+            provider, prompt, cwd,
+            activity=activity, model=model, metrics=metrics,
+            session=session, timeout=TIMEOUT, max_output=MAX_OUTPUT,
+            error_cls=ProviderError,
+        )
     if not provider.command:
         raise ProviderError(f"{provider.label} is unavailable. Check your PATH or switch with Ctrl+P.")
     command = provider.command

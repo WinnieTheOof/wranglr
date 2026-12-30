@@ -358,7 +358,17 @@ command = ["my-agent", "--json"]
 resume_args = ["--json", "--resume", "{session}"]
 input_price = 3.0
 output_price = 15.0
+
+[providers.nalle]
+label = "Nalle GPU"
+protocol = "openai"
+endpoint = "http://nalle.tail404b37.ts.net:11434/v1"
+model = "qwen2.5-coder:32b"
 ```
+
+### Local and Tailscale tailnet inference
+
+Wranglr supports OpenAI-compatible HTTP/HTTPS inference servers (`protocol = "openai"`), including Ollama, `llama-server` (llama.cpp), LM Studio and vLLM running locally or on another machine over Tailscale. Run `wranglr --tailnet` from the shell or `/tailnet` inside chat to scan online Tailscale peers for inference endpoints and Tailscale Serve proxies, then run `/tailnet add name http://host:port/v1 [model]` to save and hot-enable the machine immediately without restarting Wranglr. Remote HTTP endpoints default to `$0.00` token pricing for cost-aware routing, keep in-memory multi-turn conversation sessions while idle, auto-detect loaded models when `model` is omitted, and are automatically flagged as inference-only in orchestrator prompts so leads supply self-contained context.
 
 The JSON Lines adapter accepts a final event like
 `{"type":"result","session_id":"abc","result":"All checks passed"}`.

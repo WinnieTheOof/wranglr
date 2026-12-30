@@ -1,0 +1,227 @@
+"""Tests for OpenAI-compatible HTTP/HTTPS inference adapter and Tailscale tailnet discovery."""
+
+import asyncio
+import http.server
+import json
+import os
+import threading
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import AsyncMock, patch
+
+from wranglr import openai_http, tailnet
+from wranglr.control import Controller
+from wranglr.engine import Engine
+from wranglr.providers import Provider, ProviderError, Session, discover, run_cli
+from wranglr.state import Project, Store, Turn
+
+
+class _MockInferenceHandler(http.server.BaseHTTPRequestHandler):
+    log: list[dict] = []
+    mode: str = "stream"  # "stream", "json", "502", "ollama_tags"
+
+    def log_message(self, format, *args):
+        return
+
+    def do_GET(self):
+        if self.mode == "502":
+            self.send_response(502)
+            self.end_headers()
+            return
+        if self.path == "/v1/models" and self.mode != "ollama_tags":
+            body = json.dumps({"data": [{"id": "qwen2.5-coder:32b"}]}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        if self.path == "/api/tags":
+            body = json.dumps({"models": [{"name": "llama3.3:70b"}]}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        self.send_response(404)
+        self.end_headers()
+
+    def do_POST(self):
+        if self.mode == "502":
+            self.send_response(502)
+            self.end_headers()
+            return
+        length = int(self.headers.get("Content-Length", "0"))
+        payload = json.loads(self.rfile.read(length).decode())
+        self.__class__.log.append({"path": self.path, "auth": self.headers.get("Authorization"), "payload": payload})
+        messages = payload.get("messages", [])
+        last_user = messages[-1]["content"] if messages else ""
+        reply_text = f"GPU[{payload.get('model')}]:{len(messages)}:{last_user[:40]}"
+
+        if self.mode == "json":
+            body = json.dumps({
+                "model": payload.get("model", "gpu-model"),
+                "choices": [{"message": {"role": "assistant", "content": reply_text}}],
+                "usage": {"prompt_tokens": 120, "completion_tokens": 35,
+                          "prompt_tokens_details": {"cached_tokens": 40}},
+            }).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(body)
+            return
+
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.end_headers()
+        half = len(reply_text) // 2
+        events = [
+            {"model": payload.get("model", "gpu-model"), "choices": [{"delta": {"content": reply_text[:half]}}]},
+            {"model": payload.get("model", "gpu-model"), "choices": [{"delta": {"content": reply_text[half:]}}]},
+            {"model": payload.get("model", "gpu-model"), "choices": [],
+             "usage": {"prompt_tokens": 200, "completion_tokens": 50,
+                       "prompt_tokens_details": {"cached_tokens": 80}}},
+        ]
+        for ev in events:
+            self.wfile.write(f"data: {json.dumps(ev)}\n\n".encode())
+            self.wfile.flush()
+        self.wfile.write(b"data: [DONE]\n\n")
+        self.wfile.flush()
+
+
+class TailnetInferenceTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        _MockInferenceHandler.log = []
+        _MockInferenceHandler.mode = "stream"
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _MockInferenceHandler)
+        self.port = self.server.server_address[1]
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.thread.join, 2.0)
+        self.addCleanup(self.server.shutdown)
+        self.endpoint = f"http://127.0.0.1:{self.port}/v1"
+
+    async def test_openai_streaming_model_autodetect_metrics_and_session_reuse(self):
+        cfg = self.root / "providers.toml"
+        cfg.write_text(f'''builtins = false
+[providers.nalle]
+label = "Nalle GPU"
+protocol = "openai"
+endpoint = "{self.endpoint}"
+api_key_env = "NALLE_KEY"
+''')
+        with patch.dict(os.environ, {"NALLE_KEY": "secret-token"}):
+            providers = discover(cfg)
+            prov = providers["nalle"]
+            self.assertTrue(prov.installed)
+            self.assertEqual(0.0, prov.input_price)
+            self.assertEqual(0.0, prov.output_price)
+            self.assertTrue(prov.reusable("auto"))
+
+            seen_models, seen_metrics, acts = [], [], []
+            sess = Session()
+            r1 = await run_cli(prov, "First check", self.root, activity=acts.append,
+                               model=seen_models.append, metrics=seen_metrics.append, session=sess)
+            self.assertIn("GPU[qwen2.5-coder:32b]:1:First check", r1)
+            self.assertEqual(["qwen2.5-coder:32b"], seen_models)
+            self.assertEqual([{"input_tokens": 200, "output_tokens": 50, "cached_tokens": 80}], seen_metrics)
+            self.assertEqual("Bearer secret-token", _MockInferenceHandler.log[-1]["auth"])
+            self.assertTrue(sess.alive)
+
+            # Second turn on the same session retains prior user+assistant messages (3 messages total).
+            r2 = await run_cli(prov, "Follow up", self.root, session=sess)
+            self.assertIn("GPU[qwen2.5-coder:32b]:3:Follow up", r2)
+            await sess.close()
+            self.assertFalse(sess.alive)
+
+    async def test_non_streaming_json_ollama_tags_and_502_hint(self):
+        _MockInferenceHandler.mode = "ollama_tags"
+        models = openai_http.list_models(self.endpoint)
+        self.assertEqual(["llama3.3:70b"], models)
+
+        _MockInferenceHandler.mode = "json"
+        prov = Provider("Nalle", (), "openai", "llama3.3:70b", endpoint=self.endpoint)
+        seen_metrics = []
+        reply = await run_cli(prov, "Hello", self.root, metrics=seen_metrics.append)
+        self.assertIn("GPU[llama3.3:70b]:1:Hello", reply)
+        self.assertEqual(120, seen_metrics[0]["input_tokens"])
+        self.assertEqual(40, seen_metrics[0]["cached_tokens"])
+
+        _MockInferenceHandler.mode = "502"
+        with self.assertRaisesRegex(ProviderError, "HTTP 502 Bad Gateway"):
+            await run_cli(prov, "Hello", self.root)
+
+    async def test_orchestrator_delegates_to_tailnet_gpu_worker_and_hot_add(self):
+        store = Store(self.root / "state")
+        self.addCleanup(store.close)
+        repo = self.root / "repo"
+        repo.mkdir()
+        config_path = self.root / "providers.toml"
+
+        # Lead is a local fake script that delegates to @nalle!
+        lead_script = self.root / "lead_cli"
+        lead_script.write_text("""#!/usr/bin/env python3
+import json, sys
+prompt = sys.stdin.read()
+data = json.loads(prompt.splitlines()[-1])
+if not data.get("workers"):
+    assert "Inference-only remote endpoints" in prompt and "nalle" in prompt
+    print(json.dumps({"tasks": [["nalle", "GPU analysis", "Analyze this function: def add(a,b): return a+b"]]}))
+else:
+    print("Orchestrated result: " + data["workers"][0]["report"])
+""")
+        lead_script.chmod(0o700)
+        providers = {"lead": Provider("Lead", (str(lead_script),), "plain")}
+        engine = Engine(providers, lambda p, t: store.save(p, t), AsyncMock(return_value=True))
+        project = Project(repo, "lead")
+        store.visit(project)
+        notices = []
+        ctrl = Controller(engine, store, notify=notices.append, config_path=config_path)
+        self.addAsyncCleanup(ctrl.close)
+
+        # Hot-add @nalle via /tailnet add without restarting Wranglr.
+        ctrl.submit(project, f"/tailnet add nalle {self.endpoint} qwen2.5-coder:32b")
+        self.assertIn("nalle", engine.available)
+        self.assertIn("nalle", project.slots)
+        self.assertIn("[providers.nalle]", config_path.read_text())
+
+        # Orchestrate a task to @nalle!
+        ctrl.submit(project, "Have @nalle analyze add()")
+        async with asyncio.timeout(5):
+            while ctrl.tasks:
+                await asyncio.sleep(0.01)
+
+        turn = project.turns[-1]
+        self.assertEqual("done", turn.status, turn.reply)
+        self.assertEqual("nalle", turn.jobs[0].provider)
+        self.assertIn("GPU[qwen2.5-coder:32b]", turn.reply)
+        self.assertTrue(turn.jobs[0].calls)
+        self.assertEqual(200, turn.jobs[0].calls[0]["input_tokens"])
+
+    def test_tailnet_probe_and_describe_scan(self):
+        peer = tailnet.TailnetPeer("Nalle", "127.0.0.1", ("127.0.0.1",), "windows", True)
+        hit = tailnet.probe_route(peer, "http", self.port, "ollama", timeout=2.0)
+        self.assertIsNotNone(hit)
+        self.assertEqual("ready", hit.status)
+        self.assertEqual(("qwen2.5-coder:32b",), hit.models)
+
+        _MockInferenceHandler.mode = "502"
+        down = tailnet.probe_route(peer, "http", self.port, "ollama", timeout=2.0)
+        self.assertIsNotNone(down)
+        self.assertEqual("backend_down", down.status)
+
+        text = tailnet.describe_scan([peer], [hit, down])
+        self.assertIn("Ready inference servers:", text)
+        self.assertIn("qwen2.5-coder:32b", text)
+        self.assertIn("HTTP 502", text)
+
+    def test_endpoint_validation_rejects_unsafe_urls(self):
+        for bad in ("file:///etc/passwd", "ftp://host/v1", "http://user:pass@host/v1", "not-a-url", ""):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                openai_http.validate_endpoint(bad)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -850,10 +850,10 @@ class Wranglr(App):
             suffix = "  ✓" if self.current.lead == key else ""
             model = self.model_for(key)
             tag = f"@{key} · {model}" if model else f"@{key}"
-            detail = tag if provider.command else f"{tag} · CLI unavailable"
+            detail = tag if provider.installed else f"{tag} · CLI unavailable"
             line = Text.assemble(("◆  ", color), (provider.label, "bold " + PAPER),
                                  ("   " + detail, MUTED), (suffix, MINT))
-            options.append(Option(line, disabled=not provider.command))
+            options.append(Option(line, disabled=not provider.installed))
         def choose(index):
             if index is not None:
                 if keys[index] != self.current.lead:

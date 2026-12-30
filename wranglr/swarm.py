@@ -232,7 +232,7 @@ class ProviderRow(Link):
 
     def sync(self, running=False):
         provider = self.app.providers[self.key]
-        n = self.app.current.slots.get(self.key, 0) if provider.command else 0
+        n = self.app.current.slots.get(self.key, 0) if provider.installed else 0
         usage = self.app.engine.usage.get(self.key, Usage())
         color = COLORS.get(self.key, ICE)
         marker = "▶ " if running else "● " if n else "○ "
@@ -241,7 +241,7 @@ class ProviderRow(Link):
         row = Text.assemble((marker, color if running or n or usage.capacity == 0 else DIM),
                             (provider.label, PAPER if n or running else MUTED))
         row.truncate(9, overflow="ellipsis", pad=True)
-        if provider.command:
+        if provider.installed:
             for left in usage.remaining():
                 style = DIM if left is None else RED if left <= LOW else PEACH if left <= 20 else MINT
                 row.append(percent(left).rjust(5), style)

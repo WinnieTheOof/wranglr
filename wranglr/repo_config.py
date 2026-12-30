@@ -145,7 +145,7 @@ def describe(project: Project, providers: dict[str, Any] | None = None) -> str:
     if providers:
         lines.extend(["", "Providers:"])
         for key, prov in providers.items():
-            state = "installed" if prov.command else "unavailable"
+            state = prov.endpoint if prov.endpoint else ("installed" if prov.command else "unavailable")
             model = f" · {prov.model}" if prov.model else ""
             rates = []
             if prov.input_price is not None:

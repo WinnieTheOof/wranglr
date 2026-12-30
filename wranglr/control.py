@@ -1,11 +1,13 @@
 """One set of chat commands and run lifecycle rules for both terminal clients."""
 
 import asyncio
+import os
 import re
 import time
 from pathlib import Path
 
-from . import checkpoints, diffview, economics, journal, repo_config, specialists, worktrees
+from . import checkpoints, diffview, economics, journal, repo_config, specialists, tailnet, worktrees
+from .providers import Provider
 from .state import Project, Turn
 
 MAX_ACTIVE = 4
@@ -32,6 +34,7 @@ COMMANDS: tuple[tuple[str, str, str, bool], ...] = (
     ("/fire", "/fire name", "Remove a hired specialist", True),
     ("/stats", "/stats", "Inspect measured usage, duration and USD costs", False),
     ("/config", "/config", "Show active .wranglr.toml and provider config", False),
+    ("/tailnet", "/tailnet [add name url [model]]", "Discover or add local Tailscale inference servers", False),
     ("/review", "/review on|off|task", "Toggle peer review or run a reviewed task", True),
     ("/auto", "/auto N|off", "Work through the first N open to-dos (max 6)", True),
     ("/diff", "/diff [#id N]", "View project or worker worktree Git diff", False),
@@ -71,6 +74,8 @@ PROJECT
 /fire name           Remove a specialist
 /stats               Inspect measured usage, time and costs
 /config              Show active .wranglr.toml and provider config
+/tailnet             Scan Tailscale peers for local inference servers
+/tailnet add name url [model]  Save and enable a tailnet GPU endpoint
 /review task         Run with an independent review
 /review on|off       Set the default for this project
 /auto N              Work through the first N open project to-dos (max 6)
@@ -200,6 +205,12 @@ def suggest_commands(text: str, project: Project, available: dict | None = None,
         for n in range(1, min(MAX_AUTO, open_count) + 1):
             add(f"/auto {n}", str(n), f"Run first {n} open project to-do{'s' if n != 1 else ''}", immediate=True)
         add("/auto off", "off", "Stop autonomy after the current item", immediate=True)
+    elif cmd == "/tailnet":
+        for opt, desc in (
+            ("scan", "Scan online Tailscale peers for inference endpoints"),
+            ("add ", "Save and enable an OpenAI/Ollama endpoint: /tailnet add name url [model]"),
+        ):
+            add(f"/tailnet {opt}", opt.strip(), desc, immediate=opt == "scan")
     elif cmd == "/export":
         for kind, desc in (
             ("devlog", "Full devlog, memory, team and stats Markdown"),
@@ -249,15 +260,34 @@ def runs(project):
 
 class Controller:
     def __init__(self, engine, store, *, demo=False, refresh=lambda _: None, notify=lambda _: None,
-                 panel=lambda *_: None, nvim=lambda _: None):
+                 panel=lambda *_: None, nvim=lambda _: None, config_path: Path | None = None):
         self.engine, self.store, self.demo = engine, store, demo
         self.refresh, self.notify, self.panel, self.nvim = refresh, notify, panel, nvim
+        self.config_path = config_path or (
+            Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "wranglr/providers.toml"
+        )
         self.tasks = {}
+        self._bg_tasks: set[asyncio.Task] = set()
         self.auto = {}
         self.paused = set()
         self.redirects = {}
         self._stall_notified: set[tuple[Path, int]] = set()
         self.closing = False
+
+    def _scan_tailnet(self, peer_filter: str = "") -> None:
+        async def run():
+            try:
+                peers, endpoints = await asyncio.to_thread(tailnet.scan, peer_filter)
+            except ValueError as exc:
+                self.notify(str(exc))
+                return
+            if not self.closing:
+                self.panel("Tailnet inference", tailnet.describe_scan(peers, endpoints))
+
+        self.notify("Scanning tailnet for inference servers…")
+        task = asyncio.create_task(run())
+        self._bg_tasks.add(task)
+        task.add_done_callback(self._bg_tasks.discard)
 
     def check_stalls(self, projects: list[Project], *, threshold: float = 300.0) -> list[tuple[Project, Turn]]:
         """Notify once when an active non-waiting run has had no activity for >= threshold seconds."""
@@ -587,6 +617,30 @@ class Controller:
             )
             rel = out_path.relative_to(project.path.resolve())
             self.notify(f"Exported Markdown to {rel}")
+        elif cmd == "/tailnet":
+            if not arg or arg.lower() == "scan" or arg.lower().startswith("scan "):
+                _, _, filt = arg.partition(" ")
+                self._scan_tailnet(filt.strip())
+            elif arg.lower().startswith("add "):
+                parts = arg.split()
+                if len(parts) < 3 or len(parts) > 4:
+                    raise ValueError("Usage: /tailnet add name http://host:port/v1 [model]")
+                _, name, url, *rest = parts
+                name = name.lower().lstrip("@")
+                model_name = rest[0] if rest else ""
+                tailnet.save_provider(self.config_path, name, url, model=model_name)
+                prov = Provider(
+                    name.capitalize(), (), "openai", model_name,
+                    input_price=0.0, output_price=0.0, endpoint=url.rstrip("/"),
+                )
+                self.engine.register_provider(name, prov)
+                slots = project.slots.copy()
+                slots.setdefault(name, 1)
+                project.roster = slots
+                self.store.visit(project)
+                self.notify(f"Added @{name} ({prov.endpoint}) and enabled 1 worker slot.")
+            else:
+                raise ValueError("Usage: /tailnet [scan [peer] | add name url [model]]")
         elif cmd == "/help":
             self.panel("Wranglr commands", HELP)
         elif cmd in ("/runs", "/memory", "/devlog", "/team", "/stats", "/config", "/worktrees", "/checkpoints"):
@@ -607,7 +661,7 @@ class Controller:
 
     async def close(self):
         self.closing = True
-        tasks = list(self.tasks.values())
+        tasks = [*self.tasks.values(), *self._bg_tasks]
         for task in tasks:
             if not task.cancelling():
                 task.cancel()
