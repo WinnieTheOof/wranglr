@@ -24,13 +24,13 @@ TAILSCALE_PATHS = (
 
 # Common inference ports/schemes exposed on local tailnet machines (direct or via Tailscale Serve).
 CANDIDATE_ROUTES: tuple[tuple[str, int | None, str], ...] = (
+    ("http", 8080, "strata"),
+    ("http", 8081, "strata"),
     ("https", None, "https-serve"),
     ("https", 8443, "https-8443"),
-    ("http", 11434, "ollama"),
-    ("http", 8080, "llamacpp"),
-    ("http", 8081, "llamacpp"),
     ("http", 1234, "lmstudio"),
     ("http", 8000, "vllm"),
+    ("http", 11434, "ollama"),
 )
 
 
@@ -59,7 +59,7 @@ class TailnetPeer:
 class DiscoveredEndpoint:
     peer: TailnetPeer
     endpoint: str
-    status: str  # "ready" or "backend_down"
+    status: str  # "ready", "auth_required", or "backend_down"
     kind: str
     models: tuple[str, ...] = ()
     detail: str = ""
@@ -130,6 +130,7 @@ def probe_route(peer: TailnetPeer, scheme: str, port: int | None, kind: str, *,
 
     headers = {"Accept": "application/json", "User-Agent": "wranglr/0.1"}
     saw_502 = False
+    saw_auth = False
     for url in urls:
         req = urllib.request.Request(url, headers=headers, method="GET")
         try:
@@ -148,10 +149,20 @@ def probe_route(peer: TailnetPeer, scheme: str, port: int | None, kind: str, *,
         except urllib.error.HTTPError as exc:
             if exc.code == 502:
                 saw_502 = True
+            elif exc.code in (401, 403):
+                saw_auth = True
             continue
         except (urllib.error.URLError, OSError, ValueError):
             continue
 
+    if saw_auth:
+        return DiscoveredEndpoint(
+            peer=peer,
+            endpoint=base_v1,
+            status="auth_required",
+            kind=kind,
+            detail="Inference server is up (HTTP 401/403) and requires a Bearer API key (set api_key_env).",
+        )
     if saw_502:
         return DiscoveredEndpoint(
             peer=peer,
@@ -190,7 +201,8 @@ def scan(peer_filter: str = "", *, timeout: float = 1.5, include_self: bool = Fa
             if hit is not None:
                 found.append(hit)
 
-    found.sort(key=lambda item: (0 if item.status == "ready" else 1, item.peer.hostname.lower(), item.endpoint))
+    order = {"ready": 0, "auth_required": 1, "backend_down": 2}
+    found.sort(key=lambda item: (order.get(item.status, 3), item.peer.hostname.lower(), item.endpoint))
     return all_peers, found
 
 
@@ -204,6 +216,7 @@ def describe_scan(peers: list[TailnetPeer], endpoints: list[DiscoveredEndpoint])
         lines.append("Online peers: " + ", ".join(f"{p.hostname} ({p.os or 'unknown'})" for p in online))
 
     ready = [e for e in endpoints if e.status == "ready"]
+    auth = [e for e in endpoints if e.status == "auth_required"]
     down = [e for e in endpoints if e.status == "backend_down"]
 
     lines.append("")
@@ -217,22 +230,30 @@ def describe_scan(peers: list[TailnetPeer], endpoints: list[DiscoveredEndpoint])
             lines.append(f"    Models: {model_list}")
             default_model = f" {item.models[0]}" if item.models else ""
             lines.append(f"    Add now: /tailnet add {item.peer.slug} {item.endpoint}{default_model}")
-    else:
+    elif not auth:
         lines.append("No live inference servers responded right now.")
+
+    if auth:
+        if ready:
+            lines.append("")
+        lines.append("Inference servers requiring a Bearer API key (HTTP 401/403):")
+        for item in auth:
+            lines.append(f"  ◆ {item.peer.hostname}  ·  {item.endpoint}")
+            lines.append(f"    Add with env var: /tailnet add {item.peer.slug} {item.endpoint} - STRATA_API_KEY")
 
     if down:
         lines.append("")
         lines.append("Configured Tailscale Serve routes with stopped backend (HTTP 502):")
         for item in down:
             lines.append(f"  ○ {item.peer.hostname}  ·  {item.endpoint}")
-            lines.append(f"    Start Ollama / llama-server on {item.peer.hostname}, or add now:")
+            lines.append(f"    Start Strata (or your local server) on {item.peer.hostname}, or add now:")
             lines.append(f"    /tailnet add {item.peer.slug} {item.endpoint}")
 
     lines.extend([
         "",
         "Commands:",
-        "  /tailnet                       Rescan online tailnet machines",
-        "  /tailnet add name url [model]  Save and enable an OpenAI/Ollama endpoint",
+        "  /tailnet                                   Rescan online tailnet machines",
+        "  /tailnet add name url [model] [ENV_KEY]    Save and enable a Strata/OpenAI endpoint",
     ])
     return "\n".join(lines)
 

@@ -362,13 +362,14 @@ output_price = 15.0
 [providers.nalle]
 label = "Nalle GPU"
 protocol = "openai"
-endpoint = "http://nalle.tail404b37.ts.net:11434/v1"
-model = "qwen2.5-coder:32b"
+endpoint = "http://nalle.tail404b37.ts.net:8080/v1"
+# Optional: model = "qwen3-coder" (omit to auto-detect from /v1/models)
+# Optional: api_key_env = "STRATA_API_KEY"
 ```
 
 ### Local and Tailscale tailnet inference
 
-Wranglr supports OpenAI-compatible HTTP/HTTPS inference servers (`protocol = "openai"`), including Ollama, `llama-server` (llama.cpp), LM Studio and vLLM running locally or on another machine over Tailscale. Run `wranglr --tailnet` from the shell or `/tailnet` inside chat to scan online Tailscale peers for inference endpoints and Tailscale Serve proxies, then run `/tailnet add name http://host:port/v1 [model]` to save and hot-enable the machine immediately without restarting Wranglr. Remote HTTP endpoints default to `$0.00` token pricing for cost-aware routing, keep in-memory multi-turn conversation sessions while idle, auto-detect loaded models when `model` is omitted, and are automatically flagged as inference-only in orchestrator prompts so leads supply self-contained context.
+Wranglr supports OpenAI-compatible HTTP/HTTPS inference servers (`protocol = "openai"`), including Strata (`:8080` / `:8081`), `llama-server` (llama.cpp), LM Studio, vLLM and Ollama running locally or on another machine over Tailscale. Run `wranglr --tailnet` from the shell or `/tailnet` inside chat to scan online Tailscale peers for inference endpoints, Bearer-auth-protected servers and Tailscale Serve proxies, then run `/tailnet add name http://host:port/v1 [model|-] [API_KEY_ENV]` to save and hot-enable the machine immediately without restarting Wranglr. Remote HTTP endpoints default to `$0.00` token pricing for cost-aware routing, keep in-memory multi-turn conversation sessions while idle, auto-detect loaded models when `model` is omitted, and are automatically flagged as inference-only in orchestrator prompts so leads supply self-contained context.
 
 The JSON Lines adapter accepts a final event like
 `{"type":"result","session_id":"abc","result":"All checks passed"}`.

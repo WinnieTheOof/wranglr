@@ -623,15 +623,17 @@ class Controller:
                 self._scan_tailnet(filt.strip())
             elif arg.lower().startswith("add "):
                 parts = arg.split()
-                if len(parts) < 3 or len(parts) > 4:
-                    raise ValueError("Usage: /tailnet add name http://host:port/v1 [model]")
+                if len(parts) < 3 or len(parts) > 5:
+                    raise ValueError("Usage: /tailnet add name http://host:port/v1 [model|-] [API_KEY_ENV]")
                 _, name, url, *rest = parts
                 name = name.lower().lstrip("@")
-                model_name = rest[0] if rest else ""
-                tailnet.save_provider(self.config_path, name, url, model=model_name)
+                model_name = "" if not rest or rest[0] == "-" else rest[0]
+                api_key_env = rest[1] if len(rest) >= 2 else ""
+                tailnet.save_provider(self.config_path, name, url, model=model_name, api_key_env=api_key_env)
                 prov = Provider(
                     name.capitalize(), (), "openai", model_name,
                     input_price=0.0, output_price=0.0, endpoint=url.rstrip("/"),
+                    api_key_env=api_key_env,
                 )
                 self.engine.register_provider(name, prov)
                 slots = project.slots.copy()

@@ -29,6 +29,10 @@ class _MockInferenceHandler(http.server.BaseHTTPRequestHandler):
             self.send_response(502)
             self.end_headers()
             return
+        if self.mode == "401":
+            self.send_response(401)
+            self.end_headers()
+            return
         if self.path == "/v1/models" and self.mode != "ollama_tags":
             body = json.dumps({"data": [{"id": "qwen2.5-coder:32b"}]}).encode()
             self.send_response(200)
@@ -207,13 +211,19 @@ else:
         self.assertEqual("ready", hit.status)
         self.assertEqual(("qwen2.5-coder:32b",), hit.models)
 
+        _MockInferenceHandler.mode = "401"
+        auth = tailnet.probe_route(peer, "http", self.port, "strata", timeout=2.0)
+        self.assertIsNotNone(auth)
+        self.assertEqual("auth_required", auth.status)
+
         _MockInferenceHandler.mode = "502"
-        down = tailnet.probe_route(peer, "http", self.port, "ollama", timeout=2.0)
+        down = tailnet.probe_route(peer, "http", self.port, "strata", timeout=2.0)
         self.assertIsNotNone(down)
         self.assertEqual("backend_down", down.status)
 
-        text = tailnet.describe_scan([peer], [hit, down])
+        text = tailnet.describe_scan([peer], [hit, auth, down])
         self.assertIn("Ready inference servers:", text)
+        self.assertIn("STRATA_API_KEY", text)
         self.assertIn("qwen2.5-coder:32b", text)
         self.assertIn("HTTP 502", text)
 
