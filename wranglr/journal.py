@@ -66,14 +66,13 @@ def memory(project: Project) -> str:
 def recovery(turn: Turn) -> dict:
     """Snapshot outcomes for an explicit recovery, without inheriting approvals."""
     data = dict(id=turn.id, request=_short(turn.request, 2400), status=turn.status,
-                reply=_short(turn.reply, 600), completed=[], failed=[], pending=[],
+                reply=_short(turn.reply, 600), goal=turn.goal, completed=[], failed=[], pending=[],
                 steering=[_short(text, 400) for text in turn.steering[-6:]],
                 clarifications=[{key: _short(msg.get(key, ""), 400) for key in ("question", "answer")}
                                 for msg in turn.clarifications[-4:]],
                 question=_short(turn.question, 500), review_report=_short(turn.review_report, 600))
-    # The engine allows six assignments per turn. Side conversations and raw
-    # tool events never enter a new provider's prompt.
-    for job in turn.assignments[:6]:
+    # Limit stored assignments to keep recovery payloads compact.
+    for job in turn.assignments[:12]:
         item = dict(title=_line(job.title, 80), provider=_line(job.provider, 24), role=job.role,
                     status=job.status, task=_short(job.task, 360), report=_short(job.result, 600))
         if job.worktree:
@@ -88,7 +87,8 @@ def recovery(turn: Turn) -> dict:
 def _entry(turn: Turn) -> str:
     stamp = datetime.fromtimestamp(turn.started).strftime("%Y-%m-%d %H:%M")
     status = "interrupted" if turn.interrupted else turn.status
-    lines = [f"#{turn.id}  {stamp}  ·  @{turn.lead}  ·  {status}", _line(turn.request, 500)]
+    tag = "  ·  goal" if turn.goal else ""
+    lines = [f"#{turn.id}  {stamp}  ·  @{turn.lead}  ·  {status}{tag}", _line(turn.request, 500)]
     if turn.recovery.get("id"):
         lines.append(f"  Recovery of #{turn.recovery['id']}")
     for note in turn.steering[-6:]:

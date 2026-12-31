@@ -3,11 +3,54 @@
 import json
 import sqlite3
 import time
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 
 SESSION_MODES = ("auto", "off", "disk")
-PROJECT_SETTINGS = ("handoff", "roster", "isolate", "queue", "memory", "team", "review", "history_start")
+PERMISSION_MODES = ("ask", "workspace", "auto")
+PROJECT_SETTINGS = ("handoff", "roster", "isolate", "queue", "memory", "team", "review", "permissions", "history_start")
+DEFAULT_ALLOW_KEY = "enter"
+ALLOW_KEYS: tuple[tuple[str, str, str, str], ...] = (
+    ("enter", "Enter", "Enter", "Fast default · press Enter to approve"),
+    ("space", "Space", "Space", "Approve with the Space bar"),
+    ("y", "y", "y", "Single-key approve (y)"),
+    ("a", "a", "a", "Single-key approve (a)"),
+    ("ctrl+y", "Ctrl+Y", "^Y", "Chorded · avoids accidental typing approvals"),
+)
+_ALLOW_KEY_ALIASES = {
+    "enter": "enter", "return": "enter", "ret": "enter", "cr": "enter", "↵": "enter",
+    "space": "space", "spc": "space", " ": "space",
+    "y": "y",
+    "a": "a",
+    "ctrl+y": "ctrl+y", "ctrl-y": "ctrl+y", "^y": "ctrl+y", "c-y": "ctrl+y",
+}
+
+
+def normalize_allow_key(value: str | None, *, strict: bool = False) -> str:
+    if isinstance(value, str):
+        raw = " " if value == " " else value.strip().lower()
+        if raw in _ALLOW_KEY_ALIASES:
+            return _ALLOW_KEY_ALIASES[raw]
+    if strict:
+        choices = ", ".join(key for key, *_ in ALLOW_KEYS)
+        raise ValueError(f"Choose an allow key: {choices}")
+    return DEFAULT_ALLOW_KEY
+
+
+def allow_key_label(value: str | None, *, short: bool = False) -> str:
+    key = normalize_allow_key(value)
+    for item_key, label, hint, _ in ALLOW_KEYS:
+        if item_key == key:
+            return hint if short else label
+    return "Enter"
+
+
+def matches_allow_key(configured: str | None, pressed: str) -> bool:
+    key = normalize_allow_key(configured)
+    got = (pressed or "").lower()
+    if key == "enter":
+        return got in ("enter", "return")
+    return got == key
 
 
 @dataclass
@@ -33,7 +76,8 @@ class Job:
 
     @classmethod
     def load(cls, data: dict) -> "Job":
-        values = dict(data)
+        allowed = {f.name for f in fields(cls)}
+        values = {k: v for k, v in data.items() if k in allowed}
         values["children"] = [cls.load(child) for child in values.get("children", [])]
         values["model"] = values.get("model") or ""
         return cls(**values)
@@ -61,6 +105,10 @@ class Turn:
     review: bool = False
     auto_item: str = ""
     review_report: str = ""
+    goal: bool = False
+    goal_round: int = 0
+    goal_audits: int = 0
+    goal_stop: bool = False
     last_event: float = 0
     interrupted: bool = False
 
@@ -79,7 +127,8 @@ class Turn:
 
     @classmethod
     def load(cls, data: str, row_id: int) -> "Turn":
-        values = json.loads(data)
+        allowed = {f.name for f in fields(cls)}
+        values = {k: v for k, v in json.loads(data).items() if k in allowed}
         values["jobs"] = [Job.load(j) for j in values.get("jobs", [])]
         values["id"] = row_id
         values["model"] = values.get("model") or ""
@@ -137,11 +186,19 @@ class Project:
     focus: int | None = None
     memory: list[str] = field(default_factory=list)
     team: dict[str, dict[str, str]] = field(default_factory=dict)
-    review: bool = False
+    review: bool | None = None
+    permissions: str | None = None
     history_start: int = 0
 
     def cycle_sessions(self) -> None:
         self.session_mode = SESSION_MODES[(SESSION_MODES.index(self.session_mode) + 1) % len(SESSION_MODES)]
+
+    def cycle_permissions(self, current: str | None = None) -> str:
+        active = current if current in PERMISSION_MODES else (
+            self.permissions if self.permissions in PERMISSION_MODES else PERMISSION_MODES[0]
+        )
+        self.permissions = PERMISSION_MODES[(PERMISSION_MODES.index(active) + 1) % len(PERMISSION_MODES)]
+        return self.permissions
 
     def update_todo(self, action: str, index: int = -1, text: str = "") -> None:
         update_todo_list(self.todos, action, index, text)
@@ -276,13 +333,16 @@ class Store:
             projects.append(Project(Path(path), lead, [Turn.load(data, key) for key, data in rows],
                                     roster=self.setting("roster:" + path),
                                     handoff=self.setting("handoff:" + path, "ask"),
-                                    todos=[Todo(**t) for t in self.setting("todos:" + path, [])],
+                                    todos=[Todo(t["text"], bool(t.get("done", False)))
+                                           for t in self.setting("todos:" + path, [])
+                                           if isinstance(t, dict) and isinstance(t.get("text"), str)],
                                     isolate=self.setting("isolate:" + path, False),
                                     session_mode=self.setting("sessions:" + path, "auto"),
                                     queue=self.setting("queue:" + path, []),
                                     memory=self.setting("memory:" + path, []),
                                     team=self.setting("team:" + path, {}),
-                                    review=self.setting("review:" + path, False),
+                                    review=self.setting("review:" + path),
+                                    permissions=self.setting("permissions:" + path),
                                     history_start=self.setting("history_start:" + path, 0)))
         return projects
 

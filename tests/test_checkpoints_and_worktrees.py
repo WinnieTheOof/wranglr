@@ -150,6 +150,48 @@ class CheckpointAndWorktreeTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(any("Saved safety checkpoint" in n for n in notices))
         self.assertTrue(any("before-auto-1" in c.label for c in checkpoints.list_checkpoints(self.repo)))
 
+    def test_rollback_preserves_symlink_target_and_handles_oldest_checkpoint(self):
+        (self.repo / "app.txt").write_text("target-v0\n")
+        checkpoints.create(self.repo, "oldest")
+        # Create a symlink pointing to an existing repo file and a dangling symlink after checkpoint.
+        (self.repo / "alias.txt").symlink_to("app.txt")
+        (self.repo / "dangling.txt").symlink_to(self.root / "missing-file")
+
+        checkpoints.rollback(self.repo, 1)
+        self.assertTrue((self.repo / "app.txt").exists())
+        self.assertEqual("target-v0\n", (self.repo / "app.txt").read_text())
+        self.assertFalse((self.repo / "alias.txt").is_symlink())
+        self.assertFalse((self.repo / "dangling.txt").is_symlink())
+
+        # Fill checkpoints up to MAX_CHECKPOINTS and roll back to the oldest (#MAX_CHECKPOINTS).
+        (self.repo / "app.txt").write_text("oldest-state\n")
+        checkpoints.create(self.repo, "slot-oldest")
+        for i in range(checkpoints.MAX_CHECKPOINTS - 1):
+            (self.repo / "app.txt").write_text(f"state-{i}\n")
+            checkpoints.create(self.repo, f"slot-{i}")
+        all_cps = checkpoints.list_checkpoints(self.repo)
+        self.assertEqual(checkpoints.MAX_CHECKPOINTS, len(all_cps))
+
+        msg = checkpoints.rollback(self.repo, checkpoints.MAX_CHECKPOINTS)
+        self.assertIn(f"Restored checkpoint #{checkpoints.MAX_CHECKPOINTS}", msg)
+        self.assertEqual("oldest-state\n", (self.repo / "app.txt").read_text())
+
+    async def test_apply_rejects_untracked_nested_repo_before_modifying_main_repo(self):
+        with patch.dict(os.environ, {"XDG_STATE_HOME": str(self.state)}):
+            tree = await worktrees.prepare(self.repo)
+            (tree.path / "app.txt").write_text("v1\nmodified\n")
+            nested = tree.path / "nested"
+            nested.mkdir()
+            _git(nested, "init", "-b", "main")
+            (nested / "sub.txt").write_text("nested\n")
+            await worktrees.finish(tree)
+
+            with self.assertRaisesRegex(ValueError, "non-file untracked path"):
+                worktrees.apply_worktree(self.repo, tree.path)
+            # Main repo remained completely unmodified.
+            self.assertEqual("v1\n", (self.repo / "app.txt").read_text())
+            self.assertFalse((self.repo / "nested").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

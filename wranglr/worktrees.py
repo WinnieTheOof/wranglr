@@ -238,6 +238,8 @@ def apply_worktree(project: Path, worktree_path: Path) -> str:
         src = wt_root / rel
         if src.is_symlink():
             raise ValueError(f"Refusing to copy symlinked untracked file: {rel}")
+        if not src.is_file():
+            raise ValueError(f"Refusing to copy non-file untracked path: {rel}")
         if not src.resolve().is_relative_to(wt_root):
             raise ValueError(f"Refusing to copy path outside worktree: {rel}")
         dest = repo / rel

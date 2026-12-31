@@ -6,7 +6,7 @@ import time
 from pathlib import Path
 
 from . import checkpoints, diffview, economics, journal, repo_config, specialists, worktrees
-from .state import Project, Turn
+from .state import ALLOW_KEYS, PERMISSION_MODES, Project, Turn, allow_key_label, normalize_allow_key
 
 MAX_ACTIVE = 4
 MAX_AUTO = 6
@@ -33,6 +33,9 @@ COMMANDS: tuple[tuple[str, str, str, bool], ...] = (
     ("/stats", "/stats", "Inspect measured usage, duration and USD costs", False),
     ("/config", "/config", "Show active .wranglr.toml and provider config", False),
     ("/review", "/review on|off|task", "Toggle peer review or run a reviewed task", True),
+    ("/goal", "/goal task|off", "Run autonomously until verified complete", True),
+    ("/permissions", "/permissions ask|workspace|auto", "Set tool permission policy for this project", True),
+    ("/allowkey", "/allowkey [key]", "Set the key used to allow permission prompts", True),
     ("/auto", "/auto N|off", "Work through the first N open to-dos (max 6)", True),
     ("/diff", "/diff [#id N]", "View project or worker worktree Git diff", False),
     ("/nvim", "/nvim [#id N]", "Open read-only diff in Neovim", False),
@@ -73,6 +76,10 @@ PROJECT
 /config              Show active .wranglr.toml and provider config
 /review task         Run with an independent review
 /review on|off       Set the default for this project
+/goal task           Run autonomously until verified complete (auto-checkpoints)
+/goal off            Wrap up an active /goal at its next checkpoint
+/permissions [mode]  Set tool permissions: ask, workspace, or auto
+/allowkey [key]      Set approval key: enter, space, y, a, or ctrl+y
 /auto N              Work through the first N open project to-dos (max 6)
 /auto off            Stop after the current item
 /diff or /nvim       View project changes, or add #id N for a worker tree
@@ -195,6 +202,18 @@ def suggest_commands(text: str, project: Project, available: dict | None = None,
     elif cmd == "/review":
         for opt, desc in (("on", "Enable peer review by default"), ("off", "Disable default peer review")):
             add(f"/review {opt}", opt, desc, immediate=True)
+    elif cmd == "/goal":
+        add("/goal off", "off", "Wrap up active /goal at its next checkpoint", immediate=True)
+    elif cmd == "/permissions":
+        for opt, desc in (
+            ("ask", "Prompt for every tool permission request"),
+            ("workspace", "Auto-allow reads, workspace edits and safe local commands"),
+            ("auto", "Auto-allow all tool requests (unattended / sandboxed)"),
+        ):
+            add(f"/permissions {opt}", opt, desc, immediate=True)
+    elif cmd == "/allowkey":
+        for key, label, _, desc in ALLOW_KEYS:
+            add(f"/allowkey {key}", key, f"{label} · {desc}", immediate=True)
     elif cmd == "/auto":
         open_count = sum(1 for t in project.todos if not t.done)
         for n in range(1, min(MAX_AUTO, open_count) + 1):
@@ -238,7 +257,8 @@ def runs(project):
     rows = []
     for t in [*project.active_turns, *(t for t in reversed(project.turns) if t.ended)][:30]:
         status = "interrupted" if t.interrupted else t.status
-        rows.append(f"#{t.id}  {status}  @{t.lead}  {' '.join(t.request.split())[:100]}")
+        goal_tag = f"  [goal r{t.goal_round or 1}]" if t.goal else ""
+        rows.append(f"#{t.id}  {status}{goal_tag}  @{t.lead}  {' '.join(t.request.split())[:100]}")
         if t.question:
             rows.append(f"    {t.question}")
         if not t.ended and not t.question:
@@ -294,7 +314,7 @@ class Controller:
         if not self.demo and not project.path.is_dir():
             raise ValueError("Project directory missing. Open another with Ctrl+N.")
 
-    def start(self, project, text, *, parallel=False, previous=None, review=False, item=""):
+    def start(self, project, text, *, parallel=False, previous=None, review=False, item="", goal=False):
         self.check(project)
         if self.closing or (project.active and not parallel):
             raise ValueError("Use /also for independent work or /steer for the current run.")
@@ -304,7 +324,7 @@ class Controller:
             self.paused.discard(project.path)
         turn = Turn(require(text.strip(), "Enter a task"), project.lead, parallel=parallel,
                     review=review or repo_config.effective_review(project), auto_item=item,
-                    recovery=journal.recovery(previous) if previous else {})
+                    goal=goal, recovery=journal.recovery(previous) if previous else {})
         self.store.save(project, turn)
         project.turns.append(turn)
         project.focus = turn.id
@@ -334,7 +354,8 @@ class Controller:
             return
         try:
             if redirect:
-                self.start(project, turn.request, previous=turn, parallel=bool(project.active), review=turn.review)
+                self.start(project, turn.request, previous=turn, parallel=bool(project.active),
+                           review=turn.review, goal=turn.goal)
                 return
             if turn.auto_item:
                 done = any(t.text == turn.auto_item and t.done for t in project.todos)
@@ -454,14 +475,84 @@ class Controller:
             if rest or not previous or previous.status not in ("failed", "partial", "stopped"):
                 raise ValueError("Choose a stopped, partial or failed run from /runs.")
             self.engine.sessions.reset(project.path)
-            self.start(project, previous.request, previous=previous, review=previous.review)
+            self.start(project, previous.request, previous=previous, review=previous.review, goal=previous.goal)
         elif cmd == "/restart":
             if self.busy(project):
                 raise ValueError("Stop active runs before restarting, or use /steer! to replan.")
             self.engine.sessions.reset(project.path)
+            self.engine.clear_session_allows(project.path)
             project.history_start = max((t.id or 0 for t in project.turns), default=0)
             self.store.visit(project)
             self.notify("Fresh orchestrator. Project memory, team and devlog retained.")
+        elif cmd == "/goal":
+            if not arg:
+                active_goals = [t for t in project.active_turns if t.goal]
+                eff = repo_config.effective_permissions(project)
+                goal_perm = "workspace" if eff == "ask" else eff
+                lines = [
+                    "Autonomous /goal mode runs across multiple rounds and audits completion "
+                    "before stopping (up to 12 rounds / 24 assignments).",
+                    f"Effective tool permissions during /goal: {goal_perm} (project: {eff})",
+                    "",
+                    "Usage:",
+                    "  /goal <task>    Start an autonomous goal (auto-saves Git checkpoint)",
+                    "  /goal off       Ask active goal to wrap up at the next checkpoint",
+                    "  /permissions    Set ask, workspace, or auto tool permissions",
+                ]
+                if active_goals:
+                    lines.append("")
+                    lines.append("Active goals:")
+                    for t in active_goals:
+                        lines.append(
+                            f"  #{t.id}  round {t.goal_round or 1}  audits {t.goal_audits}  "
+                            f"{'wrapping up' if t.goal_stop else t.status}  ·  {' '.join(t.request.split())[:80]}"
+                        )
+                self.panel("Goal mode", "\n".join(lines))
+            elif arg.lower() == "off":
+                active_goals = [t for t in project.active_turns if t.goal]
+                if not active_goals:
+                    raise ValueError("No active /goal run. See /runs.")
+                for t in active_goals:
+                    t.goal_stop = True
+                    self.engine.changed(project, t)
+                self.notify("Goal will wrap up at the next checkpoint · Ctrl+X stops immediately.")
+            else:
+                self.check(project)
+                if project.active:
+                    raise ValueError("Finish or stop the active run before starting /goal.")
+                cp_note = ""
+                if not self.demo:
+                    try:
+                        cp = checkpoints.create(project.path, "before-goal")
+                        cp_note = f" · checkpoint {cp.oid}"
+                    except ValueError:
+                        pass
+                turn = self.start(project, arg, goal=True)
+                eff = repo_config.effective_permissions(project)
+                goal_perm = "workspace" if eff == "ask" else eff
+                self.notify(f"Goal #{turn.id} started · {goal_perm} permissions{cp_note}")
+        elif cmd == "/permissions":
+            eff = repo_config.effective_permissions(project)
+            if not arg:
+                self.notify(f"Tool permissions: {eff} · /permissions ask|workspace|auto")
+            elif arg.lower() in PERMISSION_MODES:
+                mode = arg.lower()
+                project.permissions = mode
+                if mode == "ask":
+                    self.engine.clear_session_allows(project.path)
+                self.store.visit(project)
+                self.notify(f"Tool permissions: {mode}")
+            else:
+                raise ValueError("Usage: /permissions ask|workspace|auto")
+        elif cmd == "/allowkey":
+            if not arg:
+                current = normalize_allow_key(self.store.setting("allow_key"))
+                choices = ", ".join(k for k, *_ in ALLOW_KEYS)
+                self.notify(f"Allow key: {allow_key_label(current)} · /allowkey <{choices}> or F4")
+            else:
+                key = normalize_allow_key(arg, strict=True)
+                self.store.configure("allow_key", key)
+                self.notify(f"Allow key · {allow_key_label(key)}")
         elif cmd == "/auto":
             if arg == "off":
                 self.auto.pop(project.path, None)

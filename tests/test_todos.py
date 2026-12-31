@@ -129,6 +129,43 @@ class ProjectStateTests(unittest.TestCase):
             self.assertEqual("gpt-5.3-codex", restored.model)
             self.assertEqual("claude-sonnet-4", restored.jobs[0].model)
 
+    def test_turn_job_and_todos_ignore_unknown_fields_from_other_versions(self):
+        payload = json.dumps({
+            "request": "Forward compat",
+            "lead": "codex",
+            "started": 1.0,
+            "ended": 2.0,
+            "status": "done",
+            "reply": "ok",
+            "future_turn_field": {"nested": True},
+            "jobs": [{
+                "provider": "claude",
+                "title": "Review",
+                "task": "Check",
+                "status": "done",
+                "requested_model": "claude-sonnet-4",
+                "children": [{
+                    "provider": "agy",
+                    "title": "Sub",
+                    "task": "Verify",
+                    "requested_model": "gemini-3",
+                }],
+            }],
+        })
+        loaded = Turn.load(payload, 9)
+        self.assertEqual(9, loaded.id)
+        self.assertEqual("Review", loaded.jobs[0].title)
+        self.assertEqual("Sub", loaded.jobs[0].children[0].title)
+
+        with tempfile.TemporaryDirectory() as root:
+            store = Store(Path(root))
+            project = Project(Path(root) / "p", "codex")
+            store.visit(project)
+            store.configure(f"todos:{project.path}", [{"text": "Keep", "done": True, "extra": 1}])
+            restored = store.projects()[0]
+            store.close()
+            self.assertEqual([Todo("Keep", True)], restored.todos)
+
 
 class TodoUITests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):

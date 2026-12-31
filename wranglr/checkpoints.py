@@ -72,7 +72,7 @@ def _slug(label: str) -> str:
     return cleaned[:24] or "snapshot"
 
 
-def create(project_path: Path, label: str = "manual") -> Checkpoint:
+def create(project_path: Path, label: str = "manual", *, prune: bool = True) -> Checkpoint:
     """Save a snapshot of tracked and untracked non-ignored files without touching HEAD or stash."""
     root = _repo_root(project_path)
     head = _git(root, "rev-parse", "--verify", "HEAD^{commit}").decode().strip()
@@ -85,10 +85,11 @@ def create(project_path: Path, label: str = "manual") -> Checkpoint:
         tree = _git(root, "write-tree", env=env).decode().strip()
     oid = _git(root, "commit-tree", tree, "-p", head, "-m", clean_label).decode().strip()
     stamp = time.strftime("%Y%m%d-%H%M%S")
-    uniq = f"{int(time.time() * 1000) % 100000:05d}"
+    uniq = f"{time.time_ns() % 1_000_000_000:09d}"
     ref = f"{REF_PREFIX}{stamp}-{uniq}-{_slug(clean_label)}"
     _git(root, "update-ref", ref, oid)
-    _prune(root)
+    if prune:
+        _prune(root)
     return Checkpoint(1, ref, oid[:10], time.strftime("%Y-%m-%d %H:%M"), clean_label)
 
 
@@ -133,6 +134,20 @@ def describe(project_path: Path) -> str:
     return "\n".join(lines)
 
 
+def _safe_target(root: Path, rel: str) -> Path | None:
+    rel_path = Path(rel)
+    if rel_path.is_absolute() or ".." in rel_path.parts or not rel_path.parts:
+        return None
+    cur = root
+    for part in rel_path.parts[:-1]:
+        cur = cur / part
+        if cur.is_symlink():
+            return None
+    if not cur.resolve().is_relative_to(root):
+        return None
+    return cur / rel_path.parts[-1]
+
+
 def rollback(project_path: Path, index: int = 1) -> str:
     """Restore working tree files to checkpoint N while preserving HEAD and gitignored files."""
     root = _repo_root(project_path)
@@ -140,12 +155,13 @@ def rollback(project_path: Path, index: int = 1) -> str:
     if not items or not 1 <= index <= len(items):
         raise ValueError("Choose a checkpoint number from /checkpoints.")
     target = items[index - 1]
+    target_oid = _git(root, "rev-parse", "--verify", f"{target.ref}^{{commit}}").decode().strip()
     # Always save current state before rolling back so rollback itself is reversible.
-    backup = create(root, f"pre-rollback-{target.oid}")
+    backup = create(root, f"pre-rollback-{target.oid}", prune=False)
 
     # Collect paths present in the target snapshot tree.
     cp_files = {
-        p for p in _git(root, "ls-tree", "-r", "--name-only", "-z", target.ref).decode("utf-8", "surrogateescape").split("\0")
+        p for p in _git(root, "ls-tree", "-r", "--name-only", "-z", target_oid).decode("utf-8", "surrogateescape").split("\0")
         if p
     }
     # Current non-ignored files (tracked + untracked).
@@ -161,16 +177,16 @@ def rollback(project_path: Path, index: int = 1) -> str:
 
     # Restore all files from the checkpoint tree into the working tree.
     if cp_files:
-        _git(root, "checkout", target.ref, "--", ".")
+        _git(root, "checkout", target_oid, "--", ".")
     # Remove tracked/untracked non-ignored files that did not exist at the checkpoint.
     for rel in sorted(to_remove, reverse=True):
-        candidate = (root / rel).resolve()
-        if not candidate.is_relative_to(root):
+        candidate = _safe_target(root, rel)
+        if candidate is None:
             continue
-        if candidate.is_file() or candidate.is_symlink():
+        if candidate.is_symlink() or candidate.is_file():
             candidate.unlink(missing_ok=True)
             parent = candidate.parent
-            while parent != root:
+            while parent != root and parent.is_relative_to(root):
                 try:
                     parent.rmdir()
                 except OSError:
@@ -178,4 +194,5 @@ def rollback(project_path: Path, index: int = 1) -> str:
                 parent = parent.parent
     # Keep HEAD and leave the index cleanly aligned with HEAD so /diff shows exact changes vs HEAD.
     _git(root, "reset", "--mixed", "HEAD", "--quiet")
+    _prune(root)
     return f"Restored checkpoint #{index} ({target.label}, {target.oid}). Saved {backup.oid} before rollback."

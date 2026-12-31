@@ -20,7 +20,9 @@ from .projects import (
     discover_projects, fuzzy_score, resolve_directory, search_projects, shorten_path,
 )
 from .providers import ProviderError, short_model
-from .state import Job, Project, Turn
+from .state import (
+    DEFAULT_ALLOW_KEY, Job, Project, Turn, allow_key_label, matches_allow_key, normalize_allow_key,
+)
 
 PEACH = "#ffb186"
 MINT = "#81dbbf"
@@ -685,12 +687,28 @@ class Details(Dialog):
             yield Link("Esc  Close", self.action_close, classes="keys")
 
 
-class Approval(Dialog):
-    # A dialog can arrive while the user is typing in another project.
-    BINDINGS = [("ctrl+y", "allow", "Allow")]
-
-    def __init__(self, project, jobs: list[Job]):
+class ConfirmDialog(Dialog):
+    def __init__(self, allow_key: str = DEFAULT_ALLOW_KEY):
         super().__init__()
+        self.allow_key = normalize_allow_key(allow_key)
+
+    @property
+    def allow_hint(self) -> str:
+        return allow_key_label(self.allow_key, short=True)
+
+    def on_key(self, event: events.Key) -> None:
+        if matches_allow_key(self.allow_key, event.key):
+            event.prevent_default()
+            event.stop()
+            self.action_allow()
+
+    def action_allow(self):
+        self.dismiss(True)
+
+
+class Approval(ConfirmDialog):
+    def __init__(self, project, jobs: list[Job], allow_key: str = DEFAULT_ALLOW_KEY):
+        super().__init__(allow_key)
         self.project, self.jobs = project, jobs
 
     def compose(self):
@@ -702,18 +720,13 @@ class Approval(Dialog):
                 for job in self.jobs:
                     yield Static(Text.assemble((f"\n@{job.provider}   {job.title}\n", PEACH), job.task))
             with Horizontal(classes="keys"):
-                yield Link(" ^Y  Allow turn ", self.action_allow)
+                yield Link(f" {self.allow_hint}  Allow turn ", self.action_allow)
                 yield Link(" Esc  Decline batch ", self.action_close)
 
-    def action_allow(self):
-        self.dismiss(True)
 
-
-class Handoff(Dialog):
-    BINDINGS = [("ctrl+y", "allow", "Allow")]
-
-    def __init__(self, project, source, target, reason):
-        super().__init__()
+class Handoff(ConfirmDialog):
+    def __init__(self, project, source, target, reason, allow_key: str = DEFAULT_ALLOW_KEY):
+        super().__init__(allow_key)
         self.project, self.source, self.target, self.reason = project, source, target, reason
 
     def compose(self):
@@ -725,18 +738,16 @@ class Handoff(Dialog):
                                        "Allow this route for the rest of the turn? The backup receives "
                                        "the assignment, brief context and project access."))
             with Horizontal(classes="keys"):
-                yield Link(" ^Y  Allow turn ", self.action_allow)
+                yield Link(f" {self.allow_hint}  Allow turn ", self.action_allow)
                 yield Link(" Esc  Decline ", self.action_close)
 
-    def action_allow(self):
-        self.dismiss(True)
 
+class ToolPermission(ConfirmDialog):
+    BINDINGS = [("ctrl+a", "allow_always", "Allow session")]
 
-class ToolPermission(Dialog):
-    BINDINGS = [("ctrl+y", "allow", "Allow")]
-
-    def __init__(self, project, provider_key: str, label: str, request: PermissionRequest):
-        super().__init__()
+    def __init__(self, project, provider_key: str, label: str, request: PermissionRequest,
+                 allow_key: str = DEFAULT_ALLOW_KEY):
+        super().__init__(allow_key)
         self.project = project
         self.provider_key = provider_key
         self.label = label
@@ -759,11 +770,18 @@ class ToolPermission(Dialog):
                     body.append("\n\n" + self.request.detail, MUTED)
                 yield Static(body)
             with Horizontal(classes="keys"):
-                yield Link(" ^Y  Allow ", self.action_allow)
+                yield Link(f" {self.allow_hint}  Allow once ", self.action_allow)
+                yield Link(" ^A  Allow session ", self.action_allow_always)
                 yield Link(" Esc  Decline ", self.action_close)
 
     def action_allow(self):
-        self.dismiss(True)
+        self.dismiss("once")
+
+    def action_allow_always(self):
+        self.dismiss("always")
+
+    def action_close(self):
+        self.dismiss("deny")
 
 
 def run_notes(turn: Turn, *, compact: bool) -> Text:
@@ -821,8 +839,12 @@ class Transcript(VerticalScroll, can_focus=False):
             with VerticalGroup(classes="message answer"):
                 label = self.app.label(turn.lead)
                 route = f"   from {self.app.label(turn.handoff_from)}" if turn.handoff_from else ""
+                role_label = (
+                    f"   ◎ Goal r{turn.goal_round}" if turn.goal and not turn.ended and turn.goal_round
+                    else ("   ◎ Goal" if turn.goal else "   Orchestrator")
+                )
                 yield Static(Text.assemble(("◆ ", PEACH), (label, "bold " + PAPER),
-                                           ("   Orchestrator", DIM), (route, MUTED)))
+                                           (role_label, PEACH if turn.goal else DIM), (route, MUTED)))
                 if turn.ended:
                     if notes := run_notes(turn, compact=True):
                         yield Static(notes, classes="prose")

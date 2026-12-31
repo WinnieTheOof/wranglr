@@ -20,9 +20,41 @@ class PermissionRequest:
     kind: str = ""
     detail: str = ""
     options: tuple[dict, ...] = ()
+    command: str = ""
+    paths: tuple[str, ...] = ()
 
 
-PermissionHandler = Callable[[PermissionRequest], Awaitable[bool]]
+PermissionDecision = bool | str
+PermissionHandler = Callable[[PermissionRequest], Awaitable[PermissionDecision]]
+
+_SENSITIVE_PATH_RE = re.compile(
+    r"(?:^|[\\/])(?:\.ssh|\.aws|\.gnupg|\.netrc|\.kube|\.docker|\.config[\\/]gh|"
+    r"\.gemini[\\/]antigravity-cli[\\/]settings\.json)(?:$|[\\/])",
+    re.I,
+)
+_DANGEROUS_CMD_RE = re.compile(
+    r"(?:^|[;&|]\s*|\$\(|`)(?:"
+    r"sudo|doas|pkexec|su\b|systemctl|service\b|shutdown|reboot|poweroff|halt\b|"
+    r"mount\b|umount\b|mkfs\S*|fdisk\b|parted\b|dd\b|passwd\b|useradd\b|usermod\b|visudo\b|"
+    r"ssh\b|scp\b|sftp\b|rsync\b|"
+    r"git\s+(?:push|rebase)\b|"
+    r"git\s+reset\s+--hard\b|"
+    r"git\s+clean\s+[^\n;|&]*-[a-zA-Z]*f|"
+    r"git\s+branch\s+-D\b|"
+    r"git\s+checkout\s+--\s+\.|"
+    r"gh\s+(?:pr|issue|release|repo|auth|api)\b|"
+    r"(?:npm|pnpm|yarn|cargo|gem|poetry)\s+publish\b|"
+    r"twine\s+upload\b|"
+    r"chmod\s+[^\n;|&]*-R\s+777\b|"
+    r"chown\s+[^\n;|&]*-R\b|"
+    r"rm\s+[^\n;|&]*-[a-zA-Z]*r[a-zA-Z]*f[^\n;|&]*(?:\s+(?:/|~|\$HOME|\.\.|/\*))|"
+    r"rm\s+[^\n;|&]*-[a-zA-Z]*f[a-zA-Z]*r[^\n;|&]*(?:\s+(?:/|~|\$HOME|\.\.|/\*))"
+    r")|"
+    r"(?:curl|wget)\b[^\n]*\|\s*(?:ba|z|da|k)?sh\b|"
+    r"(?:curl|wget)\b[^\n]*\|\s*python[23]?\b|"
+    r"(?:^|\s)(?:/etc/|/usr/|/boot/|/sys/|/proc/|~/\.ssh|~/\.aws|~/\.gnupg)",
+    re.I,
+)
 
 
 def _first_str(*values) -> str:
@@ -135,10 +167,12 @@ def parse_permission_request(params: dict) -> PermissionRequest:
     raw = tool_call.get("rawInput") if isinstance(tool_call.get("rawInput"), dict) else {}
 
     details: list[str] = []
+    command = ""
     for key in ("CommandLine", "command", "cmd", "script"):
         val = raw.get(key)
         if isinstance(val, str) and val.strip():
-            details.append(f"Command: {val.strip()[:500]}")
+            command = val.strip()
+            details.append(f"Command: {command[:500]}")
             break
 
     paths: list[str] = []
@@ -167,16 +201,95 @@ def parse_permission_request(params: dict) -> PermissionRequest:
         details.append(json.dumps(raw, ensure_ascii=False)[:400])
 
     options = tuple(opt for opt in (params.get("options") or ()) if isinstance(opt, dict))
-    return PermissionRequest(title=title, kind=kind, detail="\n".join(details), options=options)
+    return PermissionRequest(
+        title=title,
+        kind=kind,
+        detail="\n".join(details),
+        options=options,
+        command=command,
+        paths=tuple(paths),
+    )
 
 
-def choose_permission_outcome(options: tuple[dict, ...], allowed: bool) -> dict:
-    # The TUI asks about a single action. Never silently grant a sticky
-    # permission (or select an arbitrary option) in a long-lived session.
-    kind = "allow_once" if allowed else "reject_once"
+def normalize_permission_decision(decision: PermissionDecision | None) -> tuple[bool, bool]:
+    """Return (allowed, always) from bool or 'once'|'always'|'deny'."""
+    if isinstance(decision, str):
+        value = decision.strip().lower()
+        if value in ("always", "allow_always"):
+            return True, True
+        if value in ("once", "yes", "allow", "allow_once", "true"):
+            return True, False
+        return False, False
+    return bool(decision), False
+
+
+def _path_in_workspace(raw_path: str, cwd: Path) -> bool:
+    try:
+        root = cwd.expanduser().resolve()
+        candidate = Path(raw_path).expanduser()
+        if not candidate.is_absolute():
+            candidate = root / candidate
+        resolved = candidate.resolve()
+        return resolved.is_relative_to(root)
+    except (OSError, RuntimeError, ValueError):
+        return False
+
+
+def is_safe_workspace_command(command: str) -> bool:
+    cleaned = " ".join((command or "").split())
+    if not cleaned:
+        return False
+    if _SENSITIVE_PATH_RE.search(cleaned):
+        return False
+    return _DANGEROUS_CMD_RE.search(cleaned) is None
+
+
+def auto_allow_reason(request: PermissionRequest, mode: str, cwd: Path) -> tuple[bool, bool, str]:
+    """Evaluate project tool-permission policy. Returns (allowed, use_always, reason)."""
+    policy = (mode or "ask").strip().lower()
+    if policy == "auto":
+        return True, True, "auto"
+    if policy != "workspace":
+        return False, False, ""
+
+    kind = (request.kind or "").strip().lower()
+    if any(_SENSITIVE_PATH_RE.search(p) for p in request.paths):
+        return False, False, ""
+
+    if kind in ("read", "search", "fetch", "think"):
+        return True, False, f"workspace {kind}"
+
+    if kind in ("edit", "write", "move", "delete", "create"):
+        if request.paths and all(_path_in_workspace(p, cwd) for p in request.paths):
+            return True, False, f"workspace {kind}"
+        return False, False, ""
+
+    if kind == "execute" or request.command:
+        if request.command and is_safe_workspace_command(request.command):
+            if not request.paths or all(_path_in_workspace(p, cwd) for p in request.paths):
+                return True, False, "workspace command"
+        return False, False, ""
+
+    if request.paths and all(_path_in_workspace(p, cwd) for p in request.paths):
+        title_low = (request.title or "").lower()
+        if any(word in title_low for word in ("read", "search", "list", "grep", "find", "edit", "write")):
+            return True, False, "workspace tool"
+    return False, False, ""
+
+
+def choose_permission_outcome(options: tuple[dict, ...], allowed: bool, *, always: bool = False) -> dict:
+    # Single-action approvals never silently grant a sticky permission.
+    if allowed:
+        preferred = ("allow_always", "allow_once") if always else ("allow_once",)
+        for want in preferred:
+            for opt in options:
+                oid = _first_str(opt.get("optionId"), opt.get("id"))
+                if oid and _first_str(opt.get("kind"), oid).lower() == want:
+                    return {"outcome": {"outcome": "selected", "optionId": oid}}
+        return {"outcome": {"outcome": "cancelled"}}
     for opt in options:
         oid = _first_str(opt.get("optionId"), opt.get("id"))
-        if oid and _first_str(opt.get("kind"), oid).lower() == kind:
+        if oid and _first_str(opt.get("kind"), oid).lower() == "reject_once":
             return {"outcome": {"outcome": "selected", "optionId": oid}}
     return {"outcome": {"outcome": "cancelled"}}
 
@@ -306,10 +419,18 @@ class ACPConnection:
             if method == "session/request_permission":
                 request = parse_permission_request(params)
                 same_session = params.get("sessionId", self.session_id) == self.session_id
-                once = choose_permission_outcome(request.options, True)
-                can_permit = once["outcome"]["outcome"] == "selected"
-                if same_session and self.session_id and permit and can_permit and await permit(request):
-                    outcome = once
+                can_permit = (
+                    choose_permission_outcome(request.options, True, always=True)["outcome"]["outcome"] == "selected"
+                )
+                if same_session and self.session_id and permit and can_permit:
+                    decision = await permit(request)
+                    allowed, always = normalize_permission_decision(decision)
+                    if allowed:
+                        outcome = choose_permission_outcome(request.options, True, always=always)
+                        if outcome["outcome"]["outcome"] != "selected":
+                            outcome = choose_permission_outcome(request.options, False)
+                    else:
+                        outcome = choose_permission_outcome(request.options, False)
                 else:
                     outcome = choose_permission_outcome(request.options, False)
                 await send({"jsonrpc": "2.0", "id": req_id, "result": outcome})

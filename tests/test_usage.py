@@ -204,9 +204,9 @@ class QuotaUITests(unittest.IsolatedAsyncioTestCase):
         async with app.run_test(size=(128, 36)) as pilot:
             await pilot.press("f5", "a", "enter")
             self.assertIsInstance(app.screen, Handoff)
-            await pilot.press("y", "enter")
+            await pilot.press("y")
             self.assertIsInstance(app.screen, Handoff)
-            await pilot.press("ctrl+y")
+            await pilot.press("enter")
             await pilot.pause()
             self.assertEqual("agy", app.query(ProviderRow).first().key)
             release.set()

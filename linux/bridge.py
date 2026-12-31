@@ -16,7 +16,7 @@ from wranglr.engine import Engine, MAX_BATCH, SKILL
 from wranglr.projects import discover_projects, resolve_directory, search_projects, shorten_path
 from wranglr.providers import ProviderError, run_cli, short_model
 from wranglr import repo_config
-from wranglr.state import Project, Turn
+from wranglr.state import Project, Turn, allow_key_label, normalize_allow_key
 from wranglr.usage import Usage, Window
 
 
@@ -126,7 +126,9 @@ class Session:
              global_todos=[asdict(t) for t in self.store.global_todos()],
              queue=list(p.queue), isolate=p.isolate, sessions=p.session_mode,
              review=repo_config.effective_review(p),
+             permissions=repo_config.effective_permissions(p),
              lead=p.lead, policy=p.handoff, providers=providers, xp=self.store.setting("xp", False),
+             allow_key=normalize_allow_key(self.store.setting("allow_key")),
              turns=[self.serialize_turn(t) for t in p.turns], asking=("ask", p.path) in self.tasks)
 
     async def updates(self):
@@ -151,12 +153,12 @@ class Session:
         self.store.visit(project)
         self.dirty.set()
 
-    async def confirm(self, project, prompt):
+    async def confirm(self, project, prompt, *, kind="confirm"):
         self.counter += 1
         key = self.counter
         future = self.pending[key] = asyncio.get_running_loop().create_future()
         try:
-            emit(event="permission", token=key, path=str(project.path), prompt=prompt)
+            emit(event="permission", token=key, path=str(project.path), prompt=prompt, kind=kind)
             return await future
         finally:
             self.pending.pop(key, None)
@@ -164,11 +166,13 @@ class Session:
 
     async def approve(self, project, jobs):
         lines = [f"@{j.provider} · {j.title}\n{j.task}" for j in jobs]
-        return await self.confirm(project, "Allow these providers for this turn?\n\n" + "\n\n".join(lines))
+        result = await self.confirm(project, "Allow these providers for this turn?\n\n" + "\n\n".join(lines))
+        return result in ("yes", "once", "always", True)
 
     async def handoff(self, project, source, target, reason):
-        return await self.confirm(project, f"Allow @{source} → @{target} for this turn?\n{reason}\n\n"
-                                  "The backup gets the assignment, brief context and project access.")
+        result = await self.confirm(project, f"Allow @{source} → @{target} for this turn?\n{reason}\n\n"
+                                    "The backup gets the assignment, brief context and project access.")
+        return result in ("yes", "once", "always", True)
 
     async def permit_tool(self, project, provider_key, request):
         provider = self.engine.providers.get(provider_key)
@@ -179,7 +183,10 @@ class Session:
         parts = [f"@{provider_key} ({label}) requests tool permission:", heading]
         if request.detail:
             parts.append(request.detail)
-        return await self.confirm(project, "\n\n".join(parts))
+        decision = await self.confirm(project, "\n\n".join(parts), kind="tool")
+        if decision == "always":
+            return "always"
+        return "once" if decision in ("yes", "once", True) else "deny"
 
     async def work(self, key, project, turn, job, question):
         try:
@@ -204,13 +211,13 @@ class Session:
         op, _, action = data["op"].partition(".")
         arg = data.get("arg", "")
         p = self.current
-        if op in ("send", "ask", "slot", "lead", "cancel", "policy", "isolate", "todo", "queue") and (
+        if op in ("send", "ask", "slot", "lead", "cancel", "policy", "isolate", "todo", "queue", "permissions") and (
                 data["selected"] != self.projects.index(p)):
             raise ValueError("Project changed. Check the selected project and try again.")
         if op == "permission":
             pending = self.pending.get(data["id"])
             if pending and not pending.done():
-                pending.set_result(arg == "yes")
+                pending.set_result(arg)
         elif op == "select":
             if arg:
                 target = next((x.path for x in self.projects if str(x.path) == arg), None)
@@ -251,6 +258,7 @@ class Session:
             if target.active or self.controller.busy(target) or ("ask", target.path) in self.tasks:
                 raise ValueError("Wait for this project to finish before removing it.")
             self.engine.sessions.reset(target.path)
+            self.engine.clear_session_allows(target.path)
             self.store.remove_project(target.path)
             self.projects.pop(index)
             self.unread.discard(target.path)
@@ -299,10 +307,23 @@ class Session:
                 task.cancel()
         elif op == "xp":
             self.store.configure("xp", not self.store.setting("xp", False))
+        elif op == "allow_key":
+            key = normalize_allow_key(arg, strict=True)
+            self.store.configure("allow_key", key)
+            emit(event="notice", text=f"Allow key · {allow_key_label(key)}")
         elif op == "review":
-            p.review = not p.review
+            p.review = not repo_config.effective_review(p)
             self.store.visit(p)
             emit(event="notice", text="Independent review " + ("on" if p.review else "off"))
+        elif op == "permissions":
+            if arg in ("ask", "workspace", "auto"):
+                p.permissions = arg
+            else:
+                p.cycle_permissions(repo_config.effective_permissions(p))
+            if p.permissions == "ask":
+                self.engine.clear_session_allows(p.path)
+            self.store.visit(p)
+            emit(event="notice", text="Tool permissions: " + p.permissions)
         elif op == "diff":
             self.controller.submit(p, "/diff")
         elif op == "complete":

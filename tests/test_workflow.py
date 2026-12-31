@@ -357,6 +357,232 @@ output_price = 6.0
         stalled.question = "Continue?"
         self.assertEqual([], self.controller.check_stalls([self.project], threshold=60.0))
 
+    async def test_allowkey_setting_aliases_and_completion(self):
+        from wranglr.control import complete_command, suggest_commands
+        from wranglr.state import allow_key_label, matches_allow_key, normalize_allow_key
+
+        self.assertEqual("enter", normalize_allow_key(None))
+        self.assertEqual("enter", normalize_allow_key("return", strict=True))
+        self.assertEqual("space", normalize_allow_key(" ", strict=True))
+        self.assertEqual("ctrl+y", normalize_allow_key("^Y", strict=True))
+        self.assertEqual("^Y", allow_key_label("ctrl+y", short=True))
+        self.assertEqual("Enter", allow_key_label("enter"))
+        self.assertTrue(matches_allow_key("enter", "enter"))
+        self.assertFalse(matches_allow_key("enter", "y"))
+        self.assertTrue(matches_allow_key("space", "space"))
+        self.assertTrue(matches_allow_key("y", "Y"))
+        self.assertTrue(matches_allow_key("ctrl+y", "ctrl+y"))
+        with self.assertRaises(ValueError):
+            normalize_allow_key("ctrl+a", strict=True)
+
+        self.assertEqual("/allowkey space", complete_command("/allowkey sp", self.project))
+        self.assertTrue(any(s["cmd"] == "/allowkey" for s in suggest_commands("/allow", self.project)))
+
+        self.controller.submit(self.project, "/allowkey")
+        self.assertIn("Allow key: Enter", self.notices[-1])
+
+        self.controller.submit(self.project, "/allowkey space")
+        self.assertEqual("space", self.store.setting("allow_key"))
+        self.assertIn("Allow key · Space", self.notices[-1])
+
+        self.controller.submit(self.project, "/allowkey ^y")
+        self.assertEqual("ctrl+y", self.store.setting("allow_key"))
+        self.assertIn("Allow key · Ctrl+Y", self.notices[-1])
+
+        with self.assertRaises(ValueError):
+            self.controller.submit(self.project, "/allowkey bogus")
+
+    async def test_goal_mode_audits_multi_round_and_supports_off_and_blocked(self):
+        # 1) Multi-round goal exceeds normal 3-round cap, triggers automatic audit when
+        # marker is omitted, and strips <!-- GOAL_COMPLETE --> on completion.
+        round_num = 0
+        seen_prompts = []
+
+        async def run_goal(provider, prompt, cwd):
+            nonlocal round_num
+            if prompt.startswith("You are a worker"):
+                return "worker ok"
+            seen_prompts.append(prompt)
+            round_num += 1
+            if round_num <= 4:
+                return json.dumps({"tasks": [["codex", f"Step {round_num}", f"Do step {round_num}"]]})
+            if round_num == 5:
+                # Missing GOAL_COMPLETE triggers automatic audit round.
+                return "All four steps look done."
+            payload = json.loads(prompt.splitlines()[-1])
+            self.assertIn("goal_audit", payload)
+            return "Verified all checks and tests.\n\n<!-- GOAL_COMPLETE -->"
+
+        self.runner.side_effect = run_goal
+        self.controller.submit(self.project, "/goal Ship complete feature")
+        await self.wait_idle()
+
+        turn = self.project.turns[-1]
+        self.assertTrue(turn.goal)
+        self.assertEqual("done", turn.status, turn.reply)
+        self.assertEqual(4, len(turn.jobs))
+        self.assertEqual(1, turn.goal_audits)
+        self.assertEqual("Verified all checks and tests.", turn.reply)
+        self.assertNotIn("GOAL_COMPLETE", turn.reply)
+        self.assertTrue(any("Goal audit 1/" in line for line in turn.activity))
+        self.assertTrue(any("Goal complete" in line for line in turn.activity))
+
+        # 2) /goal with no args opens Goal mode info panel.
+        self.controller.submit(self.project, "/goal")
+        self.assertEqual("Goal mode", self.panels[-1][0])
+
+        # 3) <!-- GOAL_BLOCKED --> finishes as partial with marker stripped.
+        self.runner.side_effect = None
+        self.runner.return_value = "Need API key to continue.\n<!-- GOAL_BLOCKED -->"
+        self.controller.submit(self.project, "/goal Deploy production")
+        await self.wait_idle()
+        blocked = self.project.turns[-1]
+        self.assertEqual("partial", blocked.status)
+        self.assertEqual("Need API key to continue.", blocked.reply)
+
+        # 4) /goal off asks an active goal to wrap up without forcing audit rounds.
+        gate = asyncio.Event()
+        started = asyncio.Event()
+
+        async def run_stoppable(provider, prompt, cwd):
+            started.set()
+            await gate.wait()
+            return "Wrapped up cleanly without marker."
+
+        self.runner.side_effect = run_stoppable
+        self.controller.submit(self.project, "/goal Long audit")
+        await asyncio.wait_for(started.wait(), 5)
+        self.controller.submit(self.project, "/goal off")
+        gate.set()
+        await self.wait_idle()
+        stopped_goal = self.project.turns[-1]
+        self.assertEqual("done", stopped_goal.status)
+        self.assertEqual(0, stopped_goal.goal_audits)
+        self.assertEqual("Wrapped up cleanly without marker.", stopped_goal.reply)
+
+    async def test_permissions_command_session_allow_and_goal_workspace_auto_approval(self):
+        # ACP script that requests three permissions in one prompt:
+        # 1) in-workspace edit, 2) safe test command, 3) external git push
+        script = r'''
+import json, sys
+def send(o): print(json.dumps(o), flush=True)
+def recv():
+    line = sys.stdin.readline()
+    return json.loads(line) if line else None
+init = recv()
+send({'jsonrpc': '2.0', 'id': init['id'], 'result': {'protocolVersion': 1}})
+sess = recv()
+send({'jsonrpc': '2.0', 'id': sess['id'], 'result': {'sessionId': 's-pol'}})
+while req := recv():
+    text = req['params']['prompt'][0]['text']
+    data = json.loads(text.splitlines()[-1])
+    tag = data.get('request', '')
+    if tag == 'TWO_EDITS':
+        calls = [
+            (10, {'toolCallId': 'e1', 'title': 'Edit a.py', 'kind': 'edit', 'locations': [{'path': 'a.py'}]}),
+            (11, {'toolCallId': 'e2', 'title': 'Edit b.py', 'kind': 'edit', 'locations': [{'path': 'b.py'}]}),
+        ]
+    else:
+        calls = [
+            (20, {'toolCallId': 'c1', 'title': 'Edit app.py', 'kind': 'edit', 'locations': [{'path': 'app.py'}]}),
+            (21, {'toolCallId': 'c2', 'title': 'Run tests', 'kind': 'execute', 'rawInput': {'CommandLine': 'pytest -q'}}),
+            (22, {'toolCallId': 'c3', 'title': 'Push git', 'kind': 'execute', 'rawInput': {'CommandLine': 'git push origin main'}}),
+        ]
+    outcomes = []
+    for rid, tc in calls:
+        send({'jsonrpc': '2.0', 'id': rid, 'method': 'session/request_permission', 'params': {
+            'sessionId': 's-pol',
+            'toolCall': tc,
+            'options': [
+                {'optionId': 'allow_once', 'kind': 'allow_once', 'name': 'Allow once'},
+                {'optionId': 'allow_always', 'kind': 'allow_always', 'name': 'Allow always'},
+                {'optionId': 'reject_once', 'kind': 'reject_once', 'name': 'Deny'},
+            ],
+        }})
+        resp = recv()
+        outcomes.append(resp['result']['outcome']['optionId'])
+    suffix = '\n<!-- GOAL_COMPLETE -->' if 'Autonomous /goal mode' in text else ''
+    send({'jsonrpc': '2.0', 'method': 'session/update', 'params': {'sessionId': 's-pol', 'update': {
+        'sessionUpdate': 'agent_message_chunk', 'content': {'type': 'text', 'text': ','.join(outcomes) + suffix}
+    }}})
+    send({'jsonrpc': '2.0', 'id': req['id'], 'result': {'stopReason': 'end_turn'}})
+'''
+        cli = self.root / "acp_perm"
+        cli.write_text(f"#!{sys.executable}\n" + script)
+        cli.chmod(0o700)
+        providers = {"agy": Provider("Agy", (str(cli), "--stdio"), protocol="acp")}
+        prompted = []
+        decision_mode = ["always"]
+
+        async def permit(project, key, req):
+            prompted.append(req.title)
+            return decision_mode[0]
+
+        engine = Engine(providers, lambda p, t: self.store.save(p, t), AsyncMock(return_value=True), permit=permit)
+        self.addAsyncCleanup(engine.sessions.close)
+        proj = Project(self.project.path, "agy", session_mode="off")
+        self.store.visit(proj)
+        ctrl = Controller(engine, self.store, notify=self.notices.append)
+        self.addAsyncCleanup(ctrl.close)
+
+        # 1) ask mode with "always" decision remembers kind across calls in the session.
+        ctrl.submit(proj, "TWO_EDITS")
+        while ctrl.tasks:
+            await asyncio.sleep(0.01)
+        self.assertEqual(["Edit a.py"], prompted)
+        self.assertEqual("allow_always,allow_always", proj.turns[-1].reply)
+
+        # Switching back to /permissions ask clears session allows.
+        prompted.clear()
+        ctrl.submit(proj, "/permissions ask")
+        decision_mode[0] = "once"
+        ctrl.submit(proj, "TWO_EDITS")
+        while ctrl.tasks:
+            await asyncio.sleep(0.01)
+        self.assertEqual(["Edit a.py", "Edit b.py"], prompted)
+
+        # 2) /permissions workspace auto-allows local edit & pytest, still prompts for git push.
+        prompted.clear()
+        decision_mode[0] = "deny"
+        ctrl.submit(proj, "/permissions workspace")
+        self.assertEqual("workspace", proj.permissions)
+        ctrl.submit(proj, "MIXED")
+        while ctrl.tasks:
+            await asyncio.sleep(0.01)
+        self.assertEqual(["Push git"], prompted)
+        self.assertEqual("allow_once,allow_once,reject_once", proj.turns[-1].reply)
+
+        # 3) /permissions auto allows everything (including git push) without prompting.
+        prompted.clear()
+        ctrl.submit(proj, "/permissions auto")
+        ctrl.submit(proj, "MIXED")
+        while ctrl.tasks:
+            await asyncio.sleep(0.01)
+        self.assertEqual([], prompted)
+        self.assertEqual("allow_always,allow_always,allow_always", proj.turns[-1].reply)
+
+        # 4) /goal while project is in ask mode automatically uses workspace permissions.
+        prompted.clear()
+        ctrl.submit(proj, "/permissions ask")
+        decision_mode[0] = "deny"
+        ctrl.submit(proj, "/goal MIXED")
+        while ctrl.tasks:
+            await asyncio.sleep(0.01)
+        self.assertEqual(["Push git"], prompted)
+        self.assertEqual("allow_once,allow_once,reject_once", proj.turns[-1].reply)
+
+        # Persistence check for project.permissions
+        ctrl.submit(proj, "/permissions workspace")
+        reloaded = next(p for p in self.store.projects() if p.path == proj.path)
+        self.assertEqual("workspace", reloaded.permissions)
+
+        # Command suggestions cover /goal and /permissions
+        self.assertEqual("/permissions ", complete_command("/perm", proj, {"agy": "Agy"}))
+        self.assertTrue(any(s["insert"] == "/permissions workspace"
+                            for s in suggest_commands("/permissions w", proj, {"agy": "Agy"})))
+        self.assertTrue(any(s["insert"] == "/goal off"
+                            for s in suggest_commands("/goal o", proj, {"agy": "Agy"})))
+
 
 class WorkflowUITests(unittest.IsolatedAsyncioTestCase):
     async def test_textual_commands_question_bar_and_parallel_runs(self):

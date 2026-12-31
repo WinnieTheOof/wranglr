@@ -192,6 +192,8 @@ static void show(App *a, Dialog dialog) {
     if (dialog == LEAD)
         for (guint i=0; i<a->providers->len; ++i)
             if (eq(str(provider(a,i),"key"),str(a->state,"lead"))) a->choice = i;
+    if (dialog == ALLOW_KEY)
+        a->choice = allow_key_index(str(a->state,"allow_key"));
 }
 
 static void toggle_project_todos(App *a) {
@@ -280,7 +282,8 @@ int options(App *a) {
     case SWITCH: return a->switch_rows->len+1;
     case PALETTE: return a->palette_rows->len;
     case LEAD: return a->providers->len;
-    case SETTINGS: return 8;
+    case SETTINGS: return 10;
+    case ALLOW_KEY: return ALLOW_KEY_COUNT;
     case DELETE_GLOBAL_TODO: case DELETE_PROJECT_TODO: case REMOVE_PROJECT: return 2;
     case QUEUE: return count(queue_items(a));
     case POLICY: return 3+a->providers->len;
@@ -296,6 +299,34 @@ static void select_project(App *a, int i) {
 }
 
 const char *policies[] = {"ask","off","auto"};
+const char *allow_keys[] = {"enter","space","y","a","ctrl+y"};
+const char *allow_key_labels[] = {"Enter","Space","y","a","Ctrl+Y"};
+const char *allow_key_hints[] = {"Enter","Space","y","a","^Y"};
+const char *allow_key_notes[] = {
+    "Enter    Fast default · press Enter to approve",
+    "Space    Approve with the Space bar",
+    "y        Single-key approve (y)",
+    "a        Single-key approve (a)",
+    "Ctrl+Y   Chorded · avoids accidental typing approvals",
+};
+
+int allow_key_index(const char *key) {
+    if (key && *key)
+        for (int i=0; i<ALLOW_KEY_COUNT; ++i)
+            if (eq(allow_keys[i], key)) return i;
+    return 0;
+}
+
+static bool matches_allow_key(const char *key, int k) {
+    switch (allow_key_index(key)) {
+    case 0: return k == '\r';
+    case 1: return k == ' ';
+    case 2: return k == 'y' || k == 'Y';
+    case 3: return k == 'a' || k == 'A';
+    case 4: return k == 25;
+    default: return k == '\r';
+    }
+}
 
 static void choose(App *a) {
     int i = a->choice;
@@ -365,7 +396,12 @@ static void choose(App *a) {
         if (i == 5) command(a,"sessions",NULL,0);
         if (i == 6) command(a,"review",NULL,0);
         if (i == 7) { command(a,"diff",NULL,0); show(a,NONE); }
+        if (i == 8) command(a,"permissions",NULL,0);
+        if (i == 9) show(a,ALLOW_KEY);
         return;
+    case ALLOW_KEY:
+        command(a,"allow_key",allow_keys[i],0);
+        break;
     case POLICY: {
         g_autofree char *target = g_strconcat("to:",str(provider(a,i-3),"key"),NULL);
         command(a,"policy",i < 3 ? policies[i] : target,0);
@@ -409,7 +445,7 @@ static void send_prompt(App *a) {
 
 static void page_scroll(App *a, int delta) {
     if (!g_queue_is_empty(a->permissions)) a->permission_scroll = MAX(0,a->permission_scroll+delta);
-    else if (a->dialog == OPEN || a->dialog == SWITCH)
+    else if (a->dialog == OPEN || a->dialog == SWITCH || a->dialog == PALETTE)
         a->choice = CLAMP(a->choice+delta,0,MAX(0,options(a)-1));
     else if (a->dialog) a->detail_scroll = MAX(0,a->detail_scroll+delta);
     else a->chat_scroll = MAX(0,a->chat_scroll-delta);
@@ -423,7 +459,18 @@ static void mouse(App *a) {
         page_scroll(a,(m.bstate & BUTTON4_PRESSED) ? -3 : 3);
         return;
     }
-    if (!g_queue_is_empty(a->permissions)) return;
+    Json *request = g_queue_peek_head(a->permissions);
+    if (request) {
+        for (int j=(int)a->hits->len-1; j>=0; --j) {
+            Hit h = g_array_index(a->hits,Hit,j);
+            if (m.x<h.x || m.x>=h.x+h.width || m.y<h.y || m.y>=h.y+h.height) continue;
+            if (h.key == HIT_ALLOW) command(a,"permission","yes",num(request,"token"));
+            else if (h.key == HIT_ALLOW_SESSION) command(a,"permission","always",num(request,"token"));
+            else if (h.key == HIT_DECLINE) command(a,"permission","no",num(request,"token"));
+            break;
+        }
+        return;
+    }
     for (int j=(int)a->hits->len-1; j>=0; --j) {
         Hit h = g_array_index(a->hits,Hit,j);
         if (m.x<h.x || m.x>=h.x+h.width || m.y<h.y || m.y>=h.y+h.height) continue;
@@ -506,11 +553,12 @@ void input(App *a, wint_t key, bool special) {
     if (a->paste || (!special && key >= 128)) {
         Editor *e = active_editor(a);
         if (e && !special && g_queue_is_empty(a->permissions)) {
-            bool single = a->dialog == OPEN || a->dialog == SWITCH;
+            bool single = a->dialog == OPEN || a->dialog == SWITCH || a->dialog == PALETTE;
             wint_t ch = key == '\t' ? ' ' : (key == '\r' || key == '\n') ? (single ? ' ' : '\n') : key;
             insert(e,ch);
             if (!a->paste && a->dialog == OPEN) search(a);
             if (!a->paste && a->dialog == SWITCH) filter_projects(a);
+            if (!a->paste && a->dialog == PALETTE) filter_commands(a);
         }
         return;
     }
@@ -522,7 +570,13 @@ void input(App *a, wint_t key, bool special) {
     Json *request = g_queue_peek_head(a->permissions);
     if (request) {
         a->ctrl_t_chord = false;
-        if (k == 25 || k == 27) command(a,"permission", k == 25 ? "yes":"no",num(request,"token"));
+        bool tool = eq(str(request,"kind"),"tool");
+        if (matches_allow_key(str(a->state,"allow_key"), k))
+            command(a,"permission","yes",num(request,"token"));
+        else if (tool && k == 1)
+            command(a,"permission","always",num(request,"token"));
+        else if (k == 27)
+            command(a,"permission","no",num(request,"token"));
         return;
     }
     if (a->ctrl_t_chord) {

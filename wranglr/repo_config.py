@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from . import specialists
-from .state import Project
+from .state import PERMISSION_MODES, Project
 
 CONFIG_NAME = ".wranglr.toml"
 MAX_BYTES = 32 * 1024
@@ -22,6 +22,7 @@ class RepoConfig:
     memory: tuple[str, ...] = ()
     team: dict[str, dict[str, str]] = field(default_factory=dict)
     review: bool | None = None
+    permissions: str | None = None
     error: str = ""
 
 
@@ -64,6 +65,13 @@ def load(project_path: Path) -> RepoConfig:
                 raise ValueError("'review' must be true or false")
             review = data["review"]
 
+        permissions = None
+        if "permissions" in data:
+            raw_perm = data["permissions"]
+            if not isinstance(raw_perm, str) or raw_perm.strip().lower() not in PERMISSION_MODES:
+                raise ValueError("'permissions' must be 'ask', 'workspace', or 'auto'")
+            permissions = raw_perm.strip().lower()
+
         notes: list[str] = []
         if "memory" in data:
             raw_mem = data["memory"]
@@ -81,7 +89,7 @@ def load(project_path: Path) -> RepoConfig:
                 raise ValueError("'team' must be a table of [team.<name>] sections")
             team = specialists._validate_team(raw_team)
 
-        return RepoConfig(path=cfg_path, memory=tuple(notes), team=team, review=review)
+        return RepoConfig(path=cfg_path, memory=tuple(notes), team=team, review=review, permissions=permissions)
     except ValueError as exc:
         return RepoConfig(path=cfg_path, error=f"Invalid {CONFIG_NAME}: {exc}")
 
@@ -108,10 +116,20 @@ def effective_team(project: Project) -> dict[str, dict[str, str]]:
 
 def effective_review(project: Project) -> bool:
     """Return whether independent review is active for this project."""
-    if project.review:
-        return True
+    if project.review is not None:
+        return bool(project.review)
     cfg = load(project.path)
     return bool(cfg.review)
+
+
+def effective_permissions(project: Project) -> str:
+    """Return active tool permission policy ('ask', 'workspace', or 'auto')."""
+    if project.permissions in PERMISSION_MODES:
+        return project.permissions
+    cfg = load(project.path)
+    if cfg.permissions in PERMISSION_MODES:
+        return cfg.permissions
+    return "ask"
 
 
 def describe(project: Project, providers: dict[str, Any] | None = None) -> str:
@@ -125,6 +143,7 @@ def describe(project: Project, providers: dict[str, Any] | None = None) -> str:
     else:
         lines.append(f"Loaded {CONFIG_NAME}:")
         lines.append(f"  Default review: {'on' if cfg.review else 'off' if cfg.review is False else 'unset'}")
+        lines.append(f"  Default permissions: {cfg.permissions or 'unset'}")
         lines.append(f"  Repo memory notes: {len(cfg.memory)}")
         for note in cfg.memory:
             lines.append(f"    • {note}")
@@ -141,6 +160,7 @@ def describe(project: Project, providers: dict[str, Any] | None = None) -> str:
         f"  Handoffs: {project.handoff}",
         f"  Isolate workers: {'on' if project.isolate else 'off'}",
         f"  Independent review: {'on' if effective_review(project) else 'off'}",
+        f"  Tool permissions: {effective_permissions(project)}",
     ])
     if providers:
         lines.extend(["", "Providers:"])

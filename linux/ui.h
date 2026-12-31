@@ -22,11 +22,12 @@ typedef enum { PROJECTS, CHAT, PROJECT_TODOS, SWARM } Column;
 typedef enum { NONE, OPEN, SWITCH, LEAD, SETTINGS, POLICY, DETAILS, HELP, SKILL,
                ADD_GLOBAL_TODO, EDIT_GLOBAL_TODO, DELETE_GLOBAL_TODO,
                ADD_PROJECT_TODO, EDIT_PROJECT_TODO, DELETE_PROJECT_TODO,
-               REMOVE_PROJECT, QUEUE, PANEL, PALETTE } Dialog;
+               REMOVE_PROJECT, QUEUE, PANEL, PALETTE, ALLOW_KEY } Dialog;
 enum { TEXT=1, DIM, GOLD, GREEN, BLUE, RED, LILAC, COAL, BAR, SEND };
 enum { PASTE_START=KEY_MAX+5, PASTE_END, HIT_PROJECT, HIT_JOB, HIT_FOLD, HIT_SLOT, HIT_ROW, HIT_CHAT, HIT_TURN,
        HIT_GLOBAL_TODO, HIT_GLOBAL_EDIT, HIT_ADD_GLOBAL_TODO,
-       HIT_PROJECT_TODO, HIT_PROJECT_TODO_EDIT, HIT_ADD_PROJECT_TODO, HIT_TOGGLE_PROJECT_TODOS, HIT_QUEUE };
+       HIT_PROJECT_TODO, HIT_PROJECT_TODO_EDIT, HIT_ADD_PROJECT_TODO, HIT_TOGGLE_PROJECT_TODOS, HIT_QUEUE,
+       HIT_ALLOW, HIT_ALLOW_SESSION, HIT_DECLINE };
 typedef struct { GString *text; size_t pos; } Editor;
 typedef struct { Json *job; int depth, index; bool expanded; } Branch;
 typedef struct { int y, x, height, width, key, index; } Hit;
@@ -99,5 +100,11 @@ void palette(void);
 void draw(App *);
 int options(App *);
 Json *detail_job(App *);
+int allow_key_index(const char *key);
 
+#define ALLOW_KEY_COUNT 5
 extern const char *policies[];
+extern const char *allow_keys[];
+extern const char *allow_key_labels[];
+extern const char *allow_key_hints[];
+extern const char *allow_key_notes[];

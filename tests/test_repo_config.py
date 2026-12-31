@@ -92,6 +92,7 @@ class RepoConfigTests(unittest.IsolatedAsyncioTestCase):
     def test_load_merges_memory_team_and_review_and_handles_invalid_toml(self):
         (self.repo / ".wranglr.toml").write_text('''
 review = true
+permissions = "workspace"
 memory = [
     "Keep C17 warning-free.",
     "Prefer stdlib on Linux.",
@@ -106,6 +107,11 @@ role = "Architecture and API contracts"
         cfg = repo_config.load(self.repo)
         self.assertEqual("", cfg.error)
         self.assertTrue(cfg.review)
+        self.assertEqual("workspace", cfg.permissions)
+        self.assertEqual("workspace", repo_config.effective_permissions(project))
+        project.permissions = "auto"
+        self.assertEqual("auto", repo_config.effective_permissions(project))
+        project.permissions = None
         self.assertEqual(["Keep C17 warning-free.", "Prefer stdlib on Linux.", "Local note"],
                          repo_config.effective_memory(project))
         team = repo_config.effective_team(project)
@@ -180,6 +186,14 @@ role = "Security audit"
         lead_payload = json.loads(seen_prompts[0][1].splitlines()[-1])
         self.assertIn("Follow PEP 8.", lead_payload["memory"])
         self.assertIn("auditor", lead_payload["team"])
+
+        # Local /review off overrides repo .wranglr.toml review = true and persists across reload.
+        controller.submit(project, "/review off")
+        self.assertFalse(project.review)
+        self.assertFalse(repo_config.effective_review(project))
+        reloaded = next(p for p in self.store.projects() if p.path == self.repo)
+        self.assertFalse(reloaded.review)
+        self.assertFalse(repo_config.effective_review(reloaded))
 
 
 if __name__ == "__main__":

@@ -504,7 +504,15 @@ static void conversation(App *a, int x, int w) {
             wrap(lines,width,TEXT,2,str(turn,"request"));
             exchanges(turn,lines,width);
             append(lines,DIM,0,-1,g_strdup(""));
-            append(lines,GOLD|A_BOLD,0,-1,g_strdup_printf("◆ %s   ·  Orchestrator",name(a,str(turn,"lead"))));
+            if (num(turn,"goal")) {
+                int gr = num(turn,"goal_round");
+                if (!num(turn,"ended") && gr > 0)
+                    append(lines,GOLD|A_BOLD,0,-1,g_strdup_printf("◆ %s   ·  ◎ Goal r%d",name(a,str(turn,"lead")),gr));
+                else
+                    append(lines,GOLD|A_BOLD,0,-1,g_strdup_printf("◆ %s   ·  ◎ Goal",name(a,str(turn,"lead"))));
+            } else {
+                append(lines,GOLD|A_BOLD,0,-1,g_strdup_printf("◆ %s   ·  Orchestrator",name(a,str(turn,"lead"))));
+            }
             if (*str(turn,"reply"))
                 wrap(lines,width,eq(str(turn,"status"),"failed")?RED:TEXT,2,str(turn,"reply"));
             if (!num(turn,"ended")) {
@@ -688,6 +696,8 @@ static const char *help =
     "/focus #id         Select a run for swarm controls\n"
     "/steer #id text    Redirect an active run\n"
     "/answer #id text   Answer a clarification\n"
+    "/goal task         Autonomous goal until verified\n"
+    "/permissions mode  ask, workspace, or auto tools\n"
     "/diff or /nvim     Inspect project changes\n"
     "↑ ↓ (in chat)      Move across multi-line drafts\n"
     "Ctrl+N / Ctrl+O    Open or switch project\n"
@@ -706,9 +716,7 @@ static const char *help =
     "Space / + −        Toggle or adjust worker slots\n"
     "PgUp / PgDn        Scroll history or activity\n"
     "F2 / F3 / Ctrl+B   Toggle projects, swarm or both\n"
-    "F4 / F5            Settings or refresh quota\n"
-    "Ctrl+Y / Esc       Allow or decline a request\n"
-    "Ctrl+X / Ctrl+Q    Cancel run or quit";
+    "F4 / F5            Settings or refresh quota";
 
 static char *option(App *a, int i) {
     Json *p=provider(a,i);
@@ -726,6 +734,10 @@ static char *option(App *a, int i) {
         return g_strdup_printf("%s %s   %s%s",eq(str(p,"key"),str(a->state,"lead"))?"◆":" ",
                str(p,"label"),id,num(p,"installed")?"":"   unavailable");
     }
+    if (a->dialog==ALLOW_KEY) {
+        int active = allow_key_index(str(a->state,"allow_key"));
+        return g_strdup_printf("%s %s", i==active ? "◆" : " ", allow_key_notes[i]);
+    }
     if (a->dialog==SETTINGS) {
         if (!i) return g_strdup_printf("Quota handoffs       %s  ›",str(a->state,"policy"));
         if (i==1) return g_strdup_printf("Show XP              %s",num(a->state,"xp")?"on":"off");
@@ -735,6 +747,9 @@ static char *option(App *a, int i) {
                                           str(a->state,"sessions"));
         if (i==6) return g_strdup_printf("Peer review          %s",num(a->state,"review")?"on":"off");
         if (i==7) return g_strdup("Project diff         F7");
+        if (i==8) return g_strdup_printf("Tool permissions     %s",str(a->state,"permissions"));
+        if (i==9) return g_strdup_printf("Allow key            %s  ›",
+                                          allow_key_labels[allow_key_index(str(a->state,"allow_key"))]);
         return g_strdup(i==2?"Brief replies        Read preset  ›":"Refresh usage        F5");
     }
     const char *modes[]={"Ask before switching","Off","Automatic · best available"};
@@ -841,7 +856,7 @@ static void draw_dialog(App *a, Json *request) {
                           "Quota handoffs","Swarm activity","Keyboard shortcuts","Brief replies",
                           "Add Today item","Edit Today item","Delete Today item?",
                           "Add project to-do","Edit project to-do","Delete project to-do?",
-                          "Remove project?","Queued messages","","Commands"};
+                          "Remove project?","Queued messages","","Commands","Allow key"};
     bool picker=!request && (a->dialog==OPEN || a->dialog==SWITCH || a->dialog==PALETTE);
     bool panel=!request && a->dialog==PANEL;
     int w=MIN(COLS-4,panel?110:request || picker || a->dialog==DETAILS || a->dialog==SKILL || a->dialog==QUEUE?78:60);
@@ -861,6 +876,7 @@ static void draw_dialog(App *a, Json *request) {
     put(y+1,left,width,GOLD|A_BOLD,SIDE,*heading ? heading : "Git diff");
     if (picker) { draw_picker(a,y,left,h,width); return; }
     const char *hint="PgUp / PgDn  Scroll     Esc  Close";
+    g_autofree char *perm_hint=NULL;
     int area=h-5-(field?3:0);
     if (a->dialog==QUEUE && !request) {
         bool busy=num(current(a),"active");
@@ -907,12 +923,34 @@ static void draw_dialog(App *a, Json *request) {
             hint="Independent cross-provider review after runs finish";
         if (a->dialog==SETTINGS && a->choice==7)
             hint="Inspect staged, unstaged and untracked Git changes";
+        if (a->dialog==SETTINGS && a->choice==8)
+            hint="ask · workspace (safe local) · auto (unattended)";
+        if (a->dialog==SETTINGS && a->choice==9)
+            hint="Key to allow permission prompts · or /allowkey";
     } else {
         g_autoptr(GArray) lines=lines_new();
         if (request) {
             wrap(lines,width,DIM,0,str(request,"path"));
             wrap(lines,width,TEXT,0,str(request,"prompt"));
-            hint="^Y  Allow     Esc  Decline     PgDn  More";
+            const char *ak=allow_key_hints[allow_key_index(str(a->state,"allow_key"))];
+            bool tool=eq(str(request,"kind"),"tool");
+            if (tool) {
+                g_autofree char *b1=g_strdup_printf("%s  Allow once",ak);
+                const char *b2="^A  Allow session", *b3="Esc  Decline";
+                perm_hint=g_strdup_printf("%s    %s    %s    PgDn  More",b1,b2,b3);
+                int w1=(int)strlen(b1), w2=(int)strlen(b2), w3=(int)strlen(b3);
+                hit(a,y+h-2,left,1,w1,HIT_ALLOW,0);
+                hit(a,y+h-2,left+w1+4,1,w2,HIT_ALLOW_SESSION,0);
+                hit(a,y+h-2,left+w1+4+w2+4,1,w3,HIT_DECLINE,0);
+            } else {
+                g_autofree char *b1=g_strdup_printf("%s  Allow",ak);
+                const char *b2="Esc  Decline";
+                perm_hint=g_strdup_printf("%s     %s     PgDn  More",b1,b2);
+                int w1=(int)strlen(b1), w2=(int)strlen(b2);
+                hit(a,y+h-2,left,1,w1,HIT_ALLOW,0);
+                hit(a,y+h-2,left+w1+5,1,w2,HIT_DECLINE,0);
+            }
+            hint=perm_hint;
         } else if (panel) {
             if (eq(str(a->panel,"kind"),"diff")) {
                 g_auto(GStrv) raw=g_strsplit(str(a->panel,"text"),"\n",-1);
@@ -940,7 +978,14 @@ static void draw_dialog(App *a, Json *request) {
             bool global=a->dialog==ADD_GLOBAL_TODO || a->dialog==EDIT_GLOBAL_TODO;
             put(y+3,left,width,DIM,SIDE,global?"Global · shared across projects":str(current(a),"name"));
             hint="Enter  Save     Esc  Cancel";
-        } else wrap(lines,width,TEXT,0,a->dialog==HELP?help:a->skill);
+        } else if (a->dialog==HELP) {
+            const char *ak=allow_key_labels[allow_key_index(str(a->state,"allow_key"))];
+            g_autofree char *pair=g_strdup_printf("%s / ^A / Esc",ak);
+            g_autofree char *allow_line=g_strdup_printf("%-18s Allow once, session, or decline (F4 Allow key)",pair);
+            wrap(lines,width,TEXT,0,help);
+            wrap(lines,width,TEXT,0,allow_line);
+            wrap(lines,width,TEXT,0,"Ctrl+X / Ctrl+Q    Cancel run or quit");
+        } else wrap(lines,width,TEXT,0,a->skill);
         display_lines(a,lines,y+3,left,area,width,SIDE,request?&a->permission_scroll:&a->detail_scroll,false);
     }
     if (field) {

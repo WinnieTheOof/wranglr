@@ -90,7 +90,8 @@ with tempfile.TemporaryDirectory() as home:
     term.send("@codex: Check the index\r")
     term.expect("Permission required")
     term.expect("@agy")
-    term.send("\x19")
+    term.expect("Enter  Allow")
+    term.send("\r")
     term.expect("Demo complete")
     term.resize(24, 80)
     term.expect("Message the orchestrator")
@@ -228,24 +229,49 @@ while req := recv():
     term.send("Improve the experience\r")
     term.expect("Permission required")
     term.expect("git push origin main")
-    term.send("\x19")  # Ctrl+Y allows tool permission inline.
+    term.expect("Enter  Allow once")
+    term.expect("^A  Allow session")
+    term.send("\r")  # Default Enter allows tool permission inline.
     term.expect("Agy answered successfully")
     term.send("\x10")
     term.expect("gemini-2.5-pro")
     term.send("\x1b")
+    # Change allow key to Space via F4 -> Allow key (last item in Settings).
+    term.send("\x1bOS")
+    term.expect("Allow key")
+    term.send("k\r")
+    term.expect("Fast default")
+    term.send("j\r")
+    term.expect("Allow key · Space")
     term.send("Decline this tool\r")
     term.expect("Permission required")
     term.expect("danger.txt")
+    term.expect("Space  Allow once")
+    term.send("\r")  # Enter is ignored now that Space is configured.
     term.send("\x1b")  # Esc declines tool permission inline.
     term.expect("Agy declined cleanly")
+    # Switch allow key via /allowkey and verify both F4 label and SQLite persistence.
+    term.send("/allowkey y\r")
+    term.expect("Message the orchestrator…")
     term.send("\x1bOS")
     term.expect("Agent sessions")
-    term.send("kkk")
+    term.expect("Allow key            y")
+    term.send("kkkkk")
     term.expect("Disk also saves Codex transcripts")
     term.send("\r")
     term.expect("off")
     term.quit()
-    print("OK · Agy ACP adapter, model extraction, and live Ctrl+Y / Esc tool permission relay")
+    with sqlite3.connect(config / "chat.sqlite3") as db:
+        value, = db.execute("SELECT value FROM settings WHERE key=?", ("allow_key",)).fetchone()
+        assert json.loads(value) == "y", value
+    term = Terminal(str(root), root=root)
+    term.expect("Agy declined cleanly")
+    term.send("/allowkey\r")
+    term.expect("Allow key: y")
+    term.send("/allowkey enter\r")
+    term.expect(" · Enter")
+    term.quit()
+    print("OK · Agy ACP adapter, model extraction, configurable allow key (Enter/F4/slash) and Esc decline")
 
     term = Terminal(str(root), root=root)
     term.expect("Agy answered successfully")
@@ -490,6 +516,7 @@ else:
     term.expect("Message the orchestrator…")
     term.send("\x0b")  # Ctrl+K Command Palette
     term.expect("Commands")
+    term.send("\x1b[6~\x1b[5~")  # PgDn / PgUp scroll in command palette
     term.send("config\r")
     term.expect("Configuration")
     term.send("\x1b")
@@ -594,15 +621,103 @@ else:
     assert steer_started.exists(), "STEER_JOB did not start"
     term.send("/steer! Use minimal diff\r")
     term.expect("REPLAN:Use minimal diff")
-    # F4 Peer review toggle (index 6).
+    # F4 Peer review toggle (index 6) and Tool permissions toggle (index 8).
     term.send("\x1bOS")  # F4
     term.expect("Peer review")
     term.send("jjjjjj\r")
     term.expect("Independent review on")
+    term.send("jj\r")
+    term.expect("Tool permissions: workspace")
     term.send("\x1b")
     term.expect("Tab Focus")
+    term.send("/permissions auto\r")
+    term.expect("Tool permissions: auto")
+    term.send("/permissions ask\r")
+    term.expect("Message the orchestrator…")
+    term.send("/config\r")
+    term.expect("Tool permissions: ask")
+    term.send("\x1b")
+    term.expect("Message the orchestrator…")
     term.quit()
-    print("OK · F7 diff, checkpoints, specialists, clarification + /also parallel runs, /steer! and F4 peer review")
+    print("OK · F7 diff, checkpoints, specialists, clarification + /also parallel runs, /steer!, F4 peer review & permissions")
+
+    # End-to-end native test of /goal audit loop, Ctrl+A session allow, and workspace/auto tool permissions.
+    gproj = root / "goalproj"
+    gproj.mkdir()
+    goal_agy = root / "tools/goal-agy"
+    goal_agy.write_text("#!" + sys.executable + "\n" + r'''
+import json, sys
+def send(o): print(json.dumps(o), flush=True)
+def recv():
+    line = sys.stdin.readline()
+    return json.loads(line) if line else None
+init = recv()
+send({"jsonrpc": "2.0", "id": init["id"], "result": {"protocolVersion": 1}})
+sess = recv()
+send({"jsonrpc": "2.0", "id": sess["id"], "result": {"sessionId": "g-sess"}})
+while req := recv():
+    text = req["params"]["prompt"][0]["text"]
+    data = json.loads(text.splitlines()[-1])
+    if data.get("request") == "SESSION_ALLOW":
+        out = []
+        for idx, name in ((1, "a.py"), (2, "b.py")):
+            send({"jsonrpc": "2.0", "id": idx, "method": "session/request_permission", "params": {
+                "sessionId": "g-sess",
+                "toolCall": {"toolCallId": f"t{idx}", "title": f"Edit {name}", "kind": "edit", "locations": [{"path": name}]},
+                "options": [
+                    {"optionId": "allow_once", "kind": "allow_once"},
+                    {"optionId": "allow_always", "kind": "allow_always"},
+                    {"optionId": "reject_once", "kind": "reject_once"},
+                ],
+            }})
+            out.append(recv()["result"]["outcome"]["optionId"])
+        reply = "ALLOWS:" + ",".join(out)
+    elif "goal_audit" in data:
+        reply = "GOAL_VERIFIED_OK\n<!-- GOAL_COMPLETE -->"
+    else:
+        # First goal turn requests workspace edit + safe test command; both must auto-approve without modal!
+        out = []
+        for idx, tc in (
+            (3, {"toolCallId": "g1", "title": "Edit main.py", "kind": "edit", "locations": [{"path": "main.py"}]}),
+            (4, {"toolCallId": "g2", "title": "Run pytest", "kind": "execute", "rawInput": {"CommandLine": "pytest -q"}}),
+        ):
+            send({"jsonrpc": "2.0", "id": idx, "method": "session/request_permission", "params": {
+                "sessionId": "g-sess",
+                "toolCall": tc,
+                "options": [
+                    {"optionId": "allow_once", "kind": "allow_once"},
+                    {"optionId": "reject_once", "kind": "reject_once"},
+                ],
+            }})
+            out.append(recv()["result"]["outcome"]["optionId"])
+        # Deliberately omit GOAL_COMPLETE to verify Wranglr runs an automatic goal audit round.
+        reply = "GOAL_DRAFT:" + ",".join(out)
+    send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "g-sess", "update": {
+        "sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": reply},
+    }}})
+    send({"jsonrpc": "2.0", "id": req["id"], "result": {"stopReason": "end_turn"}})
+''')
+    goal_agy.chmod(0o700)
+    (config / "providers.toml").write_text(
+        f'builtins = false\n[providers.gagy]\nlabel = "GoalAgy"\nprotocol = "acp"\ncommand = ["{goal_agy}"]\n'
+    )
+    term = Terminal(str(gproj), root=root)
+    term.expect("Message the orchestrator")
+    # Ctrl+A allows first edit for the whole session; second edit proceeds without a second modal.
+    term.send("SESSION_ALLOW\r")
+    term.expect("Permission required")
+    term.expect("Edit a.py")
+    term.expect("^A  Allow session")
+    term.send("\x01")
+    term.expect("ALLOWS:allow_always,allow_always")
+    # Reset back to ask, then start /goal: workspace edit & pytest auto-allow and audit completes cleanly.
+    term.send("/permissions ask\r")
+    term.expect("Tool permissions: ask")
+    term.send("/goal Build and verify everything\r")
+    term.expect("◎ Goal")
+    term.expect("GOAL_VERIFIED_OK")
+    term.quit()
+    print("OK · /goal autonomous audit loop, workspace auto-permissions and Ctrl+A session allow")
 
     workspace = root / "picker"
     first = workspace / "first"

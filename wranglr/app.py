@@ -16,7 +16,7 @@ from .diffview import open_nvim
 from .engine import Engine, MAX_BATCH, SKILL, Runner
 from . import repo_config
 from .providers import Provider, run_cli, short_model
-from .state import Job, Project, Store, Turn
+from .state import ALLOW_KEYS, Job, Project, Store, Turn, allow_key_label, normalize_allow_key
 from .swarm import ProjectTodos, Projects, ProviderRow, Swarm
 from .usage import LOW, Usage, Window
 from .widgets import (
@@ -78,6 +78,10 @@ class Wranglr(App):
         self._chord_event = None
         self.gamify = self.store.setting("xp", False)
         self.closing = False
+
+    @property
+    def allow_key(self) -> str:
+        return normalize_allow_key(self.store.setting("allow_key"))
 
     def project(self, path: Path) -> Project:
         for project in self.projects:
@@ -388,16 +392,26 @@ class Wranglr(App):
                 self.store.visit(project)
                 self.notify("Isolate workers " + ("on" if project.isolate else "off"))
             elif index == 5:
-                project.review = not project.review
+                project.review = not repo_config.effective_review(project)
                 self.store.visit(project)
                 self.notify("Independent review " + ("on" if project.review else "off"))
             elif index == 6:
                 self.action_diff()
+            elif index == 7:
+                mode = project.cycle_permissions(repo_config.effective_permissions(project))
+                if mode == "ask":
+                    self.engine.clear_session_allows(project.path)
+                self.store.visit(project)
+                self.notify(f"Tool permissions · {mode}")
+            elif index == 8:
+                self.configure_allow_key()
         state = "On" if self.gamify else "Off"
         mode = self.current.handoff.replace("to:", "auto → ")
         refresh = "Simulate Codex usage" if self.demo else "Refresh usage"
         review_on = repo_config.effective_review(project)
-        review_label = "On (repo)" if (review_on and not project.review) else ("On" if project.review else "Off")
+        review_label = "On (repo)" if (review_on and project.review is None) else ("On" if review_on else "Off")
+        perm_mode = repo_config.effective_permissions(project)
+        perm_label = f"{perm_mode.title()} (repo)" if (project.permissions is None and perm_mode != "ask") else perm_mode.title()
         items = [Option(f"Swarm XP            {state}"), Option(f"Quota handoffs      {mode}"),
                  Option(f"{refresh}    F5"),
                  Option(f"Agent sessions       {project.session_mode.title()}",
@@ -405,12 +419,37 @@ class Wranglr(App):
                  Option(f"Isolate workers     {'On' if project.isolate else 'Off'}",
                         disabled=project.active or self.demo),
                  Option(f"Peer review         {review_label}"),
-                 Option("Project diff        F7")]
+                 Option("Project diff        F7"),
+                 Option(f"Tool permissions    {perm_label}"),
+                 Option(f"Allow key           {allow_key_label(self.allow_key)}")]
         isolation_note = ("Isolation requires a real project." if self.demo else
                           "Isolated workers use clean Git worktrees. Edits stay there for review.")
         self.push_screen(Picker("Settings", items, note=(
-            "Agent sessions per project · Auto reuses leads and named workers. Off starts fresh. "
-            "Disk also saves Codex transcripts for resume. " + isolation_note)), choose)
+            "Tool permissions: Ask prompts each tool; Workspace auto-allows reads, local edits and safe "
+            "commands; Auto allows all sandboxed tools unattended. " + isolation_note)), choose)
+
+    def configure_allow_key(self):
+        current = self.allow_key
+        keys = [key for key, *_ in ALLOW_KEYS]
+        options = [
+            Option(Text.assemble(("◆ " if key == current else "  ", PEACH),
+                                 (label.ljust(8), "bold " + PAPER),
+                                 (" " + desc, MUTED)))
+            for key, label, _, desc in ALLOW_KEYS
+        ]
+
+        def choose(index):
+            if index is not None:
+                key = keys[index]
+                self.store.configure("allow_key", key)
+                self.notify(f"Allow key · {allow_key_label(key)}")
+
+        start = keys.index(current) if current in keys else 0
+        self.push_screen(
+            Picker("Allow key", options, start,
+                   "Key used to allow tool, handoff and delegation prompts. Also available via /allowkey."),
+            choose,
+        )
 
     def configure_handoffs(self):
         project = self.current
@@ -823,6 +862,7 @@ class Wranglr(App):
                 return
             index = self.projects.index(project)
             self.engine.sessions.reset(project.path)
+            self.engine.clear_session_allows(project.path)
             self.store.remove_project(project.path)
             self.projects.pop(index)
             self.unread.discard(project.path)
@@ -925,6 +965,8 @@ class Wranglr(App):
             ("/runs", "List runs and their numbers"),
             ("/focus #id", "Choose a run for the swarm, Ctrl+G and Ctrl+X"),
             ("/auto N", "Start N project to-dos. /auto off pauses."),
+            ("/goal task", "Run autonomously until verified complete (/goal off wraps up)"),
+            ("/permissions mode", "Set tool permissions: ask, workspace, or auto"),
             ("Tab / Shift+Tab", "Cycle columns and open project to-do drawer"),
             ("Esc", "Return to chat, cancel Ctrl+T chord, or close dialog"),
             ("↑↓ / k j", "Move through a sidebar or drawer"),
@@ -932,7 +974,8 @@ class Wranglr(App):
             ("← → / h l", "Fold or expand a branch"), ("Space", "Toggle item, branch, or worker"),
             ("F2 / F3 / F6", "Projects / swarm sidebar / project to-do drawer"),
             ("F7", "Inspect project Git diff"),
-            ("F4", "Settings and quota handoffs"),
+            ("F4", "Settings, handoffs and allow key"),
+            (f"{allow_key_label(self.allow_key)} / ^A / Esc", "Allow once, session, or decline (F4 → Allow key)"),
             ("F5", "Refresh 5h / 7d remaining. — means unknown."),
             ("Ctrl+O / N", "Switch / open project"), ("Ctrl+P", "Choose orchestrator"),
             ("Ctrl+T t / ^T", "Toggle bottom project to-do drawer"),
@@ -985,20 +1028,22 @@ class Wranglr(App):
         self.update_command_bar()
 
     async def approve(self, project: Project, jobs: list[Job]) -> bool:
-        return await self.confirm_turn(Approval(project, jobs))
+        return await self.confirm_turn(Approval(project, jobs, allow_key=self.allow_key))
 
     async def authorize(self, project, source, target, reason):
-        return await self.confirm_turn(Handoff(project, source, target, reason))
+        return await self.confirm_turn(Handoff(project, source, target, reason, allow_key=self.allow_key))
 
     async def permit_tool(self, project: Project, provider_key: str, request):
-        return await self.confirm_turn(ToolPermission(project, provider_key, self.label(provider_key), request))
+        return await self.confirm_turn(
+            ToolPermission(project, provider_key, self.label(provider_key), request, allow_key=self.allow_key)
+        )
 
     async def confirm_turn(self, dialog):
         async with self.approvals:
             result = asyncio.get_running_loop().create_future()
             def resolve(choice):
                 if not result.done():
-                    result.set_result(bool(choice))
+                    result.set_result(choice if isinstance(choice, str) else bool(choice))
             await self.push_screen(dialog, resolve)
             try:
                 return await result

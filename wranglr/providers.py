@@ -292,12 +292,23 @@ def _agy_hint(message: str) -> str:
     return ""
 
 
+def _claude_permission_args(command: tuple[str, ...], permission_mode: str) -> tuple[str, ...]:
+    if permission_mode not in ("workspace", "auto"):
+        return command
+    if any(arg == "--permission-mode" or arg.startswith("--permission-mode=")
+           or arg == "--dangerously-skip-permissions" for arg in command):
+        return command
+    extra = ("--permission-mode", "acceptEdits") if permission_mode == "workspace" else ("--dangerously-skip-permissions",)
+    return (command[0], *extra, *command[1:])
+
+
 async def run_cli(provider: Provider, prompt: str, cwd: Path, *,
                   activity: Callable[[str], None] = lambda _: None,
                   usage: Callable[[dict], None] = lambda _: None,
                   model: Callable[[str], None] = lambda _: None,
                   metrics: Callable[[dict], None] | None = None,
                   permit: PermissionHandler | None = None,
+                  permission_mode: str = "ask",
                   isolated: bool = False, session: Session | None = None) -> str:
     if not provider.command:
         raise ProviderError(f"{provider.label} is unavailable. Check your PATH or switch with Ctrl+P.")
@@ -307,6 +318,8 @@ async def run_cli(provider: Provider, prompt: str, cwd: Path, *,
                                 for arg in provider.resume_args))
     elif session and provider.disk_args:
         command = (command[0], *provider.disk_args)
+    if provider.usage_source == "claude":
+        command = _claude_permission_args(command, permission_mode)
     argv = [prompt if arg == "{prompt}" else arg for arg in command]
     acp = provider.protocol == "acp"
     agy = provider.usage_source == "agy"
