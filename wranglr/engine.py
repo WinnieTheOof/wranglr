@@ -1,10 +1,15 @@
 """One project conversation. Domain leads can each run a single batch of workers."""
 
 import asyncio
+import hashlib
 import json
+import os
 import re
+import secrets
+import tempfile
 import time
 from collections.abc import Awaitable, Callable
+from dataclasses import replace
 from pathlib import Path
 
 from .acp import PermissionRequest
@@ -12,7 +17,7 @@ from .providers import Provider, ProviderError, QuotaExceeded, run_cli
 from .sessions import AgentSessions
 from .usage import LOW, Usage, claude_event, percent, read_usage
 from .state import Job, Project, Turn
-from . import diffview, economics, journal, repo_config, specialists, worktrees
+from . import diffview, economics, journal, local_models, repo_config, specialists, worktrees
 from .herdr import Status
 
 SKILL = (Path(__file__).parent / "skills/brief-replies/SKILL.md").read_text().split("---", 2)[2].strip()
@@ -22,6 +27,7 @@ MAX_ROUNDS = 3
 MAX_QUESTIONS = 4
 MAX_STEER_EXTRA = 2
 MAX_TODO_UPDATES = 20
+REPORT_INLINE_LIMIT = 1600
 TODO_BLOCK_RE = re.compile(r"```wranglr-todos(?:[ \t]*\r?\n|[ \t]+)(.*?)```", re.S | re.I)
 Runner = Callable[[Provider, str, Path], Awaitable[str]]
 Approval = Callable[[Project, list[Job]], Awaitable[bool]]
@@ -53,11 +59,53 @@ def history(project: Project, current: Turn) -> list[dict]:
     return items[::-1]
 
 
+def _persist_full_report(project: Project, turn: Turn, job: Job) -> str:
+    if len(job.result) <= REPORT_INLINE_LIMIT:
+        return ""
+    try:
+        git_dir = project.path / ".git"
+        if git_dir.is_dir():
+            base = git_dir / "wranglr"
+            base.mkdir(mode=0o700, exist_ok=True)
+            directory = base / "reports"
+        else:
+            base = Path(tempfile.gettempdir()) / "wranglr-reports"
+            base.mkdir(mode=0o700, exist_ok=True)
+            digest = hashlib.sha256(str(project.path.resolve()).encode()).hexdigest()[:12]
+            directory = base / digest
+        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        safe_provider = re.sub(r"[^a-zA-Z0-9_-]+", "_", job.provider or "worker").strip("_") or "worker"
+        uniq = secrets.token_hex(4)
+        path = directory / f"turn-{turn.id or 0}-{safe_provider}-{uniq}.md"
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(job.result)
+        except BaseException:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+            raise
+        os.chmod(path, 0o600)
+        resolved = str(path.resolve())
+        job.report_file = resolved
+        return resolved
+    except OSError:
+        return ""
+
+
 def reports(jobs: list[Job]) -> list[dict]:
     # Only the immediate parent's reports travel up the tree.
     result = []
     for job in jobs:
-        report = dict(provider=job.provider, title=job.title, status=job.status, report=job.result[:1600])
+        report = dict(provider=job.provider, title=job.title, status=job.status,
+                      report=job.result[:REPORT_INLINE_LIMIT])
+        if len(job.result) > REPORT_INLINE_LIMIT:
+            report["truncated"] = True
+            report["total_chars"] = len(job.result)
+            if job.report_file:
+                report["report_file"] = job.report_file
         if job.specialist:
             report["specialist"] = job.specialist
         if job.worker_name and not job.handoff_from:
@@ -71,7 +119,8 @@ def reports(jobs: list[Job]) -> list[dict]:
 
 def routing(slots: dict[str, int], limit: int, *, domain=False, isolate=False,
             reusable: tuple[str, ...] = (), team: dict[str, dict[str, str]] | None = None,
-            inference_only: tuple[str, ...] = ()) -> str:
+            inference_only: tuple[str, ...] = (),
+            local_model_map: dict[str, object] | None = None) -> str:
     if not limit or not slots:
         return "Finish directly. No further delegation."
     instruction = (
@@ -87,6 +136,13 @@ def routing(slots: dict[str, int], limit: int, *, domain=False, isolate=False,
         instruction += (
             f" Inference-only remote endpoints (no shell/file tools; include full relevant code/context in task): "
             f"{compact(inference_only)}."
+        )
+    if local_model_map:
+        instruction += (
+            f" Local models by provider: {compact(local_model_map)}. "
+            'Choose the best model for each task by using an object assignment with "model": '
+            '{"provider":"id","model":"name","title":"...","task":"..."} '
+            "(Wranglr switches/loads the selected model automatically when needed)."
         )
     if domain:
         return instruction + " Workers only. No further leads."
@@ -138,7 +194,10 @@ def lead_prompt(project: Project, turn: Turn, route: str, *,
             data["steering"] = turn.steering[-6:]
         if turn.clarifications:
             data["clarifications"] = turn.clarifications[-4:]
-    guidance = ""
+    guidance = (
+        " When a worker report has truncated: true and report_file, "
+        "read report_file for the complete unclipped output or patch."
+    )
     if project.todos:
         # A long checklist should never crowd out the user's message.
         data["open_todos"] = [t.text[:160] for t in project.todos if not t.done][:12]
@@ -332,7 +391,15 @@ def _parse_plan(output: str, available: dict, limit: int, *, domain=False,
         specialist_name = item.get("specialist", "")
         if specialist_name and (domain or not isinstance(specialist_name, str)):
             raise ProviderError("Invalid specialist assignment.")
+        raw_model = item.get("model", "")
+        requested_model = ""
+        if raw_model != "":
+            try:
+                requested_model = local_models.validate_model_id(raw_model)
+            except ValueError as exc:
+                raise ProviderError(f"Invalid model selection: {exc}") from exc
         jobs.append(Job(name, title, item["task"], role=role, priority=priority,
+                        model=requested_model, requested_model=requested_model,
                         worker_name=worker_name, specialist=specialist_name))
     return jobs, updated_team
 
@@ -417,6 +484,8 @@ class Engine:
         self.sessions = AgentSessions()
         self.usage: dict[str, Usage] = {}
         self.models: dict[str, str] = {k: v.model for k, v in providers.items() if v.model}
+        self.model_catalogs: dict[str, local_models.ModelCatalog] = {}
+        self._catalog_ts: dict[str, float] = {}
         self._questions: dict[int, asyncio.Future[str]] = {}
 
     def register_provider(self, key: str, provider: Provider) -> None:
@@ -431,14 +500,63 @@ class Engine:
             self.models[key] = provider.model
         else:
             self.models.pop(key, None)
+        self.model_catalogs.pop(key, None)
+        self._catalog_ts.pop(key, None)
 
     def unregister_provider(self, key: str) -> None:
         self.providers.pop(key, None)
         self.available.pop(key, None)
         self.models.pop(key, None)
+        self.model_catalogs.pop(key, None)
+        self._catalog_ts.pop(key, None)
         self.usage.pop(key, None)
         if self.default_lead == key:
             self.default_lead = next(iter(self.available or self.providers), "")
+
+    async def refresh_models(
+        self,
+        keys=None,
+        *,
+        force: bool = False,
+        timeout: float = 3.0,
+        ttl: float = 45.0,
+    ) -> dict[str, local_models.ModelCatalog]:
+        target_keys = list(keys) if keys is not None else list(self.providers)
+        now = time.monotonic()
+
+        async def fetch(key: str) -> None:
+            prov = self.providers.get(key)
+            if prov is None or not prov.installed:
+                return
+            if prov.protocol != "openai" and not (prov.models or prov.models_dir or prov.models_command):
+                return
+            if not force and key in self.model_catalogs and (now - self._catalog_ts.get(key, 0.0)) < ttl:
+                return
+            cat = await asyncio.to_thread(
+                local_models.discover_catalog, prov, provider_key=key, timeout=timeout
+            )
+            self.model_catalogs[key] = cat
+            self._catalog_ts[key] = time.monotonic()
+            if cat.loaded and not self.models.get(key):
+                self.models[key] = cat.loaded[0]
+
+        await asyncio.gather(*(fetch(k) for k in target_keys))
+        return {k: self.model_catalogs[k] for k in target_keys if k in self.model_catalogs}
+
+    def prompt_local_models(self, keys) -> dict[str, object]:
+        out: dict[str, object] = {}
+        for key in keys:
+            prov = self.providers.get(key)
+            if prov is None:
+                continue
+            cat = self.model_catalogs.get(key)
+            if cat is not None:
+                summary = cat.prompt_summary()
+                if summary:
+                    out[key] = summary
+            elif prov.models:
+                out[key] = list(prov.models)
+        return out
 
     def answer(self, turn: Turn, text: str) -> None:
         cleaned = text.strip()
@@ -531,6 +649,7 @@ class Engine:
             return allowed
 
         isolated = isinstance(node, Job) and bool(node.worktree)
+        req_model = node.requested_model if isinstance(node, Job) else ""
         cwd = Path(node.worktree) if isolated else project.path
         failed = False
         touch()
@@ -548,12 +667,14 @@ class Engine:
                 return await run_cli(provider, text, cwd, activity=record, usage=usage,
                                      model=set_model, metrics=on_metrics,
                                      permit=request_permission if self.permit else None,
-                                     isolated=isolated, session=session)
+                                     isolated=isolated, session=session,
+                                     requested_model=req_model)
 
             if node.handoff_from or (turn and turn.handoff_from) or continuation is None:
                 return await send()
             branch = node if isinstance(node, Job) else None
-            async with self.sessions.borrow(project, key, provider, branch) as session:
+            session_provider = replace(provider, model=req_model) if req_model else provider
+            async with self.sessions.borrow(project, key, session_provider, branch) as session:
                 return await send(session)
         except BaseException:
             failed = True
@@ -629,6 +750,8 @@ class Engine:
             else:
                 self.sessions.forget(project.path, node)
             node.model = ""
+            if isinstance(node, Job):
+                node.requested_model = ""
             if root:
                 node.lead = target
             else:
@@ -681,7 +804,12 @@ class Engine:
                 )
                 if project.isolate:
                     scope += "Keep your checkout read-only. Delegate edits and leave worktrees for review.\n"
-                prompt = (scope + routing(pool.slots, budget, domain=True, isolate=project.isolate) + "\n"
+                await self.refresh_models(pool.slots)
+                local_model_map = self.prompt_local_models(pool.slots)
+                inference_only = tuple(k for k in pool.slots if self.providers[k].protocol == "openai")
+                prompt = (scope + routing(pool.slots, budget, domain=True, isolate=project.isolate,
+                                          inference_only=inference_only,
+                                          local_model_map=local_model_map or None) + "\n"
                           + compact(dict(scope=job.task)))
                 answer = await call(prompt, "planning", lambda: prompt)
                 job.children = parse_plan(answer, pool.slots, budget, domain=True)
@@ -726,6 +854,8 @@ class Engine:
                     job.result = (job.result + "\n" + note).strip()
                 else:
                     job.worktree = ""
+            if len(job.result) > REPORT_INLINE_LIMIT:
+                _persist_full_report(project, turn, job)
             job.ended = time.time()
             self.changed(project, turn)
 
@@ -784,10 +914,14 @@ class Engine:
                     reusable = tuple(k for k in pool.slots if not turn.handoff_from
                                      and self.providers[k].reusable(project.session_mode))
                     inference_only = tuple(k for k in pool.slots if self.providers[k].protocol == "openai")
+                    if limit and pool.slots:
+                        await self.refresh_models(pool.slots)
+                    local_model_map = self.prompt_local_models(pool.slots) if limit else {}
                     active_team = repo_config.effective_team(project)
                     route = routing(pool.slots, limit, isolate=project.isolate,
                                     reusable=reusable, team=active_team or None,
-                                    inference_only=inference_only)
+                                    inference_only=inference_only,
+                                    local_model_map=local_model_map or None)
                     prompt = lead_prompt(project, turn, route)
                     pre_steering = len(turn.steering)
                     pre_clarifications = len(turn.clarifications)

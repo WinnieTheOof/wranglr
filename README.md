@@ -306,7 +306,8 @@ removal of retained worktrees to you.
 - A turn can run six assignments total across three top-level batches, with up
   to four concurrent delegated calls. Each domain lead may launch one batch of
   workers. A lead releases its slot while its workers run.
-- A CLI call times out after 15 minutes. Wranglr limits plain output, stderr and
+- Provider calls have no wall-clock timeout by default; stop a running call
+  from the TUI if needed. Wranglr limits plain output, stderr and
   individual streamed events to 2 MiB each. Built-in adapters extract supported
   tool names and selected file or command names. Activity depends on what the
   CLI emits. Only Wranglr-managed agents appear in the tree.
@@ -363,13 +364,19 @@ output_price = 15.0
 label = "Nalle GPU"
 protocol = "openai"
 endpoint = "http://nalle.tail404b37.ts.net:47832/v1"
-# Optional: model = "qwen3-coder" (omit to auto-detect from /v1/models)
+# Optional: model = "qwen3-coder" (omit so the orchestrator can pick per task)
 # Optional: api_key_env = "STRATA_API_KEY" (or store privately via /connect)
+# Optional: local/remote downloaded model discovery & server switching (e.g. Strata):
+# models_dir = "/models"
+# models_command = ["ssh", "nalle", "ls", "-1", "/models"]
+# switch_command = ["ssh", "nalle", "strata", "load", "{model_path}"]
 ```
 
-### Connect any inference server (`/connect` and `/tailnet`)
+### Connect any inference server (`/connect`, `/models`, `/model`, `/tailnet`)
 
 Wranglr supports any OpenAI-compatible HTTP/HTTPS inference server (`protocol = "openai"`) from anywhere — Strata Desktop Local Sharing (`:47832`), Strata CLI (`:8080` / `:8081`), `llama-server`, LM Studio, vLLM, Ollama, or cloud providers like OpenRouter, Groq, Together, and Fireworks. Run `/connect` in chat to view presets and connected endpoints, or run `/connect name url|preset [model|-] [API_KEY_or_ENV_VAR]` to connect and hot-enable a server immediately without restarting Wranglr. Raw API keys are stored privately in `~/.local/state/wranglr/auth.json` (`0600`) and are never written to `providers.toml`, SQLite chat history, or any project repository. Use `/disconnect name` to remove an endpoint and delete its saved key. Run `wranglr --tailnet` or `/tailnet` inside chat to scan online Tailscale peers for inference endpoints, Bearer-auth-protected servers, and Tailscale Serve proxies. Remote HTTP endpoints default to `$0.00` token pricing for cost-aware routing, keep in-memory multi-turn conversation sessions while idle, auto-detect loaded models when `model` is omitted, and are automatically flagged as inference-only in orchestrator prompts so leads supply self-contained context.
+
+**Orchestrator local model selection and switching**: Before delegating, Wranglr discovers available models for enabled inference providers from live `/v1/models` (or Ollama `/api/tags`), an optional `models_dir` or `models_command` (for example glancing at a shared downloaded-models folder over SSH), and any static `models` list in `providers.toml`. The orchestrator sees both currently loaded and downloaded models and can choose the best model for each assignment with `{"provider":"nalle","model":"glimmer","title":"...","task":"..."}`. Multi-model servers such as Ollama, LM Studio, and OpenRouter route directly by `model`; single-model servers such as Strata can configure `switch_command` (with `{model}` or `{model_path}`) so Wranglr automatically swaps and waits for `/v1/models` to load the chosen weights when it isn't already active. Use `/models [provider]` to inspect models, `/models folder provider /path [ssh_host]` and `/models switch provider cmd ... {model_path}` to configure discovery and switching live in chat, and `/model provider model|auto` to switch manually or return to automatic per-task selection.
 
 The JSON Lines adapter accepts a final event like
 `{"type":"result","session_id":"abc","result":"All checks passed"}`.

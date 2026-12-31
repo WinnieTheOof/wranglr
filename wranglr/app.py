@@ -77,6 +77,7 @@ class Wranglr(App):
         self.ctrl_t_chord = False
         self._chord_event = None
         self.gamify = self.store.setting("xp", False)
+        self.vim_mode = bool(self.store.setting("vim", False))
         self.closing = False
 
     def project(self, path: Path) -> Project:
@@ -139,12 +140,16 @@ class Wranglr(App):
                 yield self.command_bar
                 with Vertical(id="compose"):
                     self.editor = Composer(placeholder="Message the orchestrator…  /help",
-                                           highlight_cursor_line=False, id="editor")
+                                           highlight_cursor_line=False,
+                                           vim_enabled=self.vim_mode, id="editor")
                     yield self.editor
                     with Horizontal(id="actions"):
                         self.provider_button = Link("", self.action_provider, id="provider")
                         yield self.provider_button
                         yield Link("·  Brief replies", self.show_skill, id="skill")
+                        self.vim_badge = Link("", self.editor.toggle_vim_mode, id="vim-mode")
+                        self.vim_badge.tooltip = "Vim mode · click to toggle Normal/Insert (F4 to configure)"
+                        yield self.vim_badge
                         self.send_button = Link("", self.send_or_stop, id="send")
                         yield self.send_button
             with Vertical(id="right"):
@@ -393,6 +398,12 @@ class Wranglr(App):
                 self.notify("Independent review " + ("on" if project.review else "off"))
             elif index == 6:
                 self.action_diff()
+            elif index == 7:
+                self.vim_mode = not self.vim_mode
+                self.store.configure("vim", self.vim_mode)
+                self.editor.set_vim_enabled(self.vim_mode)
+                self.sync_vim_indicator()
+                self.notify("Vim mode " + ("on" if self.vim_mode else "off"))
         state = "On" if self.gamify else "Off"
         mode = self.current.handoff.replace("to:", "auto → ")
         refresh = "Simulate Codex usage" if self.demo else "Refresh usage"
@@ -405,7 +416,8 @@ class Wranglr(App):
                  Option(f"Isolate workers     {'On' if project.isolate else 'Off'}",
                         disabled=project.active or self.demo),
                  Option(f"Peer review         {review_label}"),
-                 Option("Project diff        F7")]
+                 Option("Project diff        F7"),
+                 Option(f"Vim mode            {'On' if self.vim_mode else 'Off'}")]
         isolation_note = ("Isolation requires a real project." if self.demo else
                           "Isolated workers use clean Git worktrees. Edits stay there for review.")
         self.push_screen(Picker("Settings", items, note=(
@@ -453,6 +465,7 @@ class Wranglr(App):
             self.redraw()
             self.grow()
             self.call_after_refresh(self.grow)
+        self.editor.reset_vim_mode()
         self.focus_chat()
 
     def redraw(self):
@@ -477,6 +490,7 @@ class Wranglr(App):
                                                   (self.label(lead) + " ▾", PAPER)))
         self.update_question_bar()
         self.update_send_button()
+        self.sync_vim_indicator()
         if turn:
             self.badge.update(status_line(turn))
         elif project.lead in self.engine.available:
@@ -520,6 +534,20 @@ class Wranglr(App):
     def answer_question(self):
         if turn := self.pending_question():
             self.example(f"/answer #{turn.id} ")
+
+    def sync_vim_indicator(self):
+        if not hasattr(self, "vim_badge") or not self.vim_badge.is_mounted:
+            return
+        enabled = self.vim_mode
+        self.vim_badge.display = enabled
+        compose = self.query_one("#compose")
+        is_normal = enabled and self.editor.vim.mode == "normal"
+        compose.set_class(is_normal, "vim-normal")
+        self.vim_badge.set_class(is_normal, "normal")
+        if enabled:
+            label = self.editor.vim.status_label
+            style = "bold #15161e on " + ICE if is_normal else "bold " + MINT
+            self.vim_badge.update(Text(f" {label} ", style))
 
     def update_send_button(self):
         if not hasattr(self, "send_button") or not self.send_button.is_mounted:
@@ -932,7 +960,8 @@ class Wranglr(App):
             ("← → / h l", "Fold or expand a branch"), ("Space", "Toggle item, branch, or worker"),
             ("F2 / F3 / F6", "Projects / swarm sidebar / project to-do drawer"),
             ("F7", "Inspect project Git diff"),
-            ("F4", "Settings and quota handoffs"),
+            ("F4", "Settings, quota handoffs and Vim mode"),
+            ("Vim mode (F4)", "Optional Normal/Insert editing in chatbox (Esc, hjkl, w/b/e, d/c/u)"),
             ("F5", "Refresh 5h / 7d remaining. — means unknown."),
             ("Ctrl+O / N", "Switch / open project"), ("Ctrl+P", "Choose orchestrator"),
             ("Ctrl+T t / ^T", "Toggle bottom project to-do drawer"),
@@ -1041,6 +1070,7 @@ class Wranglr(App):
             return
         project.draft = ""
         self.editor.load_text("")
+        self.editor.reset_vim_mode()
         self.grow()
         if len(self.screen_stack) == 1:
             self.focus_chat()

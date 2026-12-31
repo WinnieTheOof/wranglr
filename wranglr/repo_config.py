@@ -161,4 +161,12 @@ def describe(project: Project, providers: dict[str, Any] | None = None) -> str:
                 rates.append(f"${prov.output_price:g}/M out")
             rate_str = f" · {', '.join(rates)}" if rates else ""
             lines.append(f"  @{key} ({prov.label}) [{prov.protocol}] · {state}{model}{auth_note}{rate_str}")
+            if getattr(prov, "models", ()):
+                lines.append(f"    models: {', '.join(prov.models)}")
+            if getattr(prov, "models_dir", ""):
+                lines.append(f"    models_dir: {prov.models_dir}")
+            if getattr(prov, "models_command", ()):
+                lines.append(f"    models_command: {' '.join(prov.models_command)}")
+            if getattr(prov, "switch_command", ()):
+                lines.append(f"    switch_command: {' '.join(prov.switch_command)}")
     return "\n".join(lines)

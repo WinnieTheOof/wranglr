@@ -21,6 +21,7 @@ from .projects import (
 )
 from .providers import ProviderError, short_model
 from .state import Job, Project, Turn
+from .vim import VimAction, VimState
 
 PEACH = "#ffb186"
 MINT = "#81dbbf"
@@ -68,9 +69,102 @@ class Link(Static):
 
 
 class Composer(TextArea):
+    def __init__(self, *args, vim_enabled: bool = False, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.vim = VimState(enabled=vim_enabled)
+
+    def set_vim_enabled(self, enabled: bool) -> None:
+        self.vim.set_enabled(enabled)
+        self._sync_vim_ui()
+
+    def reset_vim_mode(self) -> None:
+        self.vim.reset_to_insert()
+        self._sync_vim_ui()
+
+    def toggle_vim_mode(self) -> None:
+        if not self.vim.enabled:
+            return
+        if self.vim.mode == "insert":
+            row, col = self.cursor_location
+            action = self.vim.handle_key("escape", self.text.split("\n"), row, col)
+            self._apply_vim_action(action)
+        else:
+            self.vim.reset_to_insert()
+        self._sync_vim_ui()
+        self.focus()
+
+    def _sync_vim_ui(self) -> None:
+        if self.is_mounted and hasattr(self.app, "sync_vim_indicator"):
+            self.app.sync_vim_indicator()
+
+    def _clamp_normal_cursor(self) -> None:
+        if self.vim.mode != "normal":
+            return
+        lines = self.text.split("\n") or [""]
+        row, col = self.cursor_location
+        row = max(0, min(row, len(lines) - 1))
+        col = max(0, min(col, max(0, len(lines[row]) - 1)))
+        self.move_cursor((row, col))
+
+    def _apply_vim_action(self, action: VimAction) -> None:
+        if action.kind == "noop":
+            return
+        if action.kind == "move":
+            if self.vim.mode == "normal":
+                self.history.checkpoint()
+            if action.cursor is not None:
+                self.move_cursor(action.cursor)
+            return
+        if action.kind == "delete":
+            self.history.checkpoint()
+            if action.start is not None and action.end is not None and action.start != action.end:
+                self.delete(action.start, action.end, maintain_selection_offset=False)
+            if action.cursor is not None:
+                self.move_cursor(action.cursor)
+            if self.vim.mode == "normal":
+                self.history.checkpoint()
+            return
+        if action.kind == "replace":
+            self.history.checkpoint()
+            if action.start is not None and action.end is not None:
+                self.replace(action.text, action.start, action.end, maintain_selection_offset=False)
+            if action.cursor is not None:
+                self.move_cursor(action.cursor)
+            return
+        if action.kind == "undo":
+            self.action_undo()
+            self._clamp_normal_cursor()
+            return
+        if action.kind == "redo":
+            self.redo()
+            self._clamp_normal_cursor()
+            return
+        if action.kind == "submit":
+            self.app.submit()
+            return
+        if action.kind == "newline":
+            self.paste_text("\n")
+
     def on_key(self, event: events.Key) -> None:
         if self.app.handle_chord_key(event):
             return
+        if self.vim.enabled:
+            row, col = self.cursor_location
+            action = self.vim.handle_key(
+                event.key,
+                self.text.split("\n"),
+                row,
+                col,
+                character=event.character,
+                is_printable=event.is_printable,
+            )
+            if action.kind != "passthrough":
+                event.prevent_default()
+                event.stop()
+                self._apply_vim_action(action)
+                self._sync_vim_ui()
+                return
+            self._sync_vim_ui()
         if event.key in ("enter", "ctrl+j", "shift+enter", "alt+enter"):
             event.prevent_default()
             event.stop()

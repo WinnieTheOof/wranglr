@@ -14,9 +14,9 @@ def default_auth_path() -> Path:
 
 
 def _load_all(path: Path) -> dict[str, dict[str, str]]:
-    if not path.exists() or not path.is_file() or path.is_symlink():
-        return {}
     try:
+        if not path.exists() or not path.is_file() or path.is_symlink():
+            return {}
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return {}

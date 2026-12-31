@@ -279,8 +279,23 @@ def _toml_str(value: str) -> str:
     return json.dumps(value)
 
 
-def save_provider(config_path: Path, key: str, endpoint: str, *,
-                  label: str = "", model: str = "", api_key_env: str = "") -> Path:
+def _toml_list(values: tuple[str, ...] | list[str]) -> str:
+    return "[" + ", ".join(_toml_str(v) for v in values) + "]"
+
+
+def save_provider(
+    config_path: Path,
+    key: str,
+    endpoint: str,
+    *,
+    label: str = "",
+    model: str = "",
+    api_key_env: str = "",
+    models: tuple[str, ...] | list[str] | None = None,
+    models_dir: str | None = None,
+    models_command: tuple[str, ...] | list[str] | None = None,
+    switch_command: tuple[str, ...] | list[str] | None = None,
+) -> Path:
     """Safely add or update an OpenAI-compatible provider section in providers.toml."""
     if not re.fullmatch(r"[a-z][a-z0-9_-]{0,23}", key):
         raise ValueError("Provider name must be lowercase letters/digits/-/_ (1–24 chars).")
@@ -293,9 +308,20 @@ def save_provider(config_path: Path, key: str, endpoint: str, *,
 
     config_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     existing = config_path.read_text(encoding="utf-8") if config_path.exists() else ""
+    existing_entry: dict = {}
     if existing.strip():
         # Verify existing file is valid TOML before modifying.
-        tomllib.loads(existing)
+        parsed = tomllib.loads(existing)
+        existing_entry = (parsed.get("providers") or {}).get(key) or {}
+        if not isinstance(existing_entry, dict):
+            existing_entry = {}
+
+    eff_models = list(models) if models is not None else list(existing_entry.get("models") or [])
+    eff_models_dir = models_dir.strip() if models_dir is not None else str(existing_entry.get("models_dir") or "").strip()
+    eff_models_cmd = list(models_command) if models_command is not None else list(existing_entry.get("models_command") or [])
+    eff_switch_cmd = list(switch_command) if switch_command is not None else list(existing_entry.get("switch_command") or [])
+    if eff_switch_cmd and not any(("{model}" in arg or "{model_path}" in arg) for arg in eff_switch_cmd):
+        raise ValueError("switch_command must include {model} or {model_path}.")
 
     # Remove an existing [providers.<key>] block if present so updates stay clean.
     section_re = re.compile(
@@ -313,6 +339,14 @@ def save_provider(config_path: Path, key: str, endpoint: str, *,
         block_lines.append(f"model = {_toml_str(clean_model)}")
     if clean_env:
         block_lines.append(f"api_key_env = {_toml_str(clean_env)}")
+    if eff_models:
+        block_lines.append(f"models = {_toml_list(eff_models)}")
+    if eff_models_dir:
+        block_lines.append(f"models_dir = {_toml_str(eff_models_dir)}")
+    if eff_models_cmd:
+        block_lines.append(f"models_command = {_toml_list(eff_models_cmd)}")
+    if eff_switch_cmd:
+        block_lines.append(f"switch_command = {_toml_list(eff_switch_cmd)}")
     block_lines.append("input_price = 0.0")
     block_lines.append("output_price = 0.0")
     block = "\n".join(block_lines) + "\n"

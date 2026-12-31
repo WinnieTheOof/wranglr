@@ -16,7 +16,7 @@ from .acp import ACPConnection, PermissionHandler
 from .activity import Stream, quota_error
 from .openai_http import run_openai, validate_endpoint
 
-TIMEOUT = 15 * 60
+TIMEOUT: float | None = None
 MAX_OUTPUT = 2 * 1024 * 1024
 
 
@@ -44,6 +44,10 @@ class Provider:
     endpoint: str = ""
     api_key_env: str = ""
     key: str = ""
+    models: tuple[str, ...] = ()
+    models_dir: str = ""
+    models_command: tuple[str, ...] = ()
+    switch_command: tuple[str, ...] = ()
 
     @property
     def installed(self) -> bool:
@@ -255,11 +259,28 @@ def discover(config: Path) -> dict[str, Provider]:
                 if usage:
                     probe = shutil.which(os.path.expanduser(usage[0]))
                     usage = [os.path.abspath(probe), *usage[1:]] if probe else []
+                raw_models = entry.get("models", [])
+                if not isinstance(raw_models, list) or not all(isinstance(s, str) and s.strip() for s in raw_models):
+                    raise ValueError(f"Expected a models string array for {key}")
+                models = tuple(dict.fromkeys(s.strip() for s in raw_models))
+                models_dir = entry.get("models_dir", "")
+                if not isinstance(models_dir, str):
+                    raise ValueError(f"Expected a string models_dir for {key}")
+                models_cmd = entry.get("models_command", [])
+                if not isinstance(models_cmd, list) or not all(isinstance(s, str) and s for s in models_cmd):
+                    raise ValueError(f"Expected a models_command array for {key}")
+                switch_cmd = entry.get("switch_command", [])
+                if not isinstance(switch_cmd, list) or not all(isinstance(s, str) and s for s in switch_cmd):
+                    raise ValueError(f"Expected a switch_command array for {key}")
+                if switch_cmd and not any(("{model}" in arg or "{model_path}" in arg) for arg in switch_cmd):
+                    raise ValueError(f"Expected {{model}} or {{model_path}} placeholder in switch_command for {key}")
                 in_price, out_price = _parse_prices(entry, key, (0.0, 0.0))
                 providers[key] = Provider(
                     label.strip(), (), "openai", model.strip(),
                     usage_command=tuple(usage), input_price=in_price, output_price=out_price,
                     endpoint=endpoint, api_key_env=api_key_env.strip(), key=key,
+                    models=models, models_dir=models_dir.strip(),
+                    models_command=tuple(models_cmd), switch_command=tuple(switch_cmd),
                 )
                 continue
             argv = entry.get("command")
@@ -326,19 +347,30 @@ def _agy_hint(message: str) -> str:
     return ""
 
 
+def _timeout_message(label: str, timeout: float | None) -> str:
+    if timeout is None:
+        return f"{label} timed out."
+    if timeout >= 60:
+        return f"{label} timed out after {int(timeout // 60)} minutes."
+    return f"{label} timed out after {timeout:g}s."
+
+
 async def run_cli(provider: Provider, prompt: str, cwd: Path, *,
                   activity: Callable[[str], None] = lambda _: None,
                   usage: Callable[[dict], None] = lambda _: None,
                   model: Callable[[str], None] = lambda _: None,
                   metrics: Callable[[dict], None] | None = None,
                   permit: PermissionHandler | None = None,
-                  isolated: bool = False, session: Session | None = None) -> str:
+                  isolated: bool = False, session: Session | None = None,
+                  requested_model: str = "") -> str:
+    effective_timeout = TIMEOUT if (TIMEOUT is not None and TIMEOUT > 0) else None
     if provider.protocol == "openai":
         return await run_openai(
             provider, prompt, cwd,
             provider_key=provider.key,
+            requested_model=requested_model,
             activity=activity, model=model, metrics=metrics,
-            session=session, timeout=TIMEOUT, max_output=MAX_OUTPUT,
+            session=session, timeout=effective_timeout, max_output=MAX_OUTPUT,
             error_cls=ProviderError,
         )
     if not provider.command:
@@ -372,7 +404,7 @@ async def run_cli(provider: Provider, prompt: str, cwd: Path, *,
     async def exchange(connection: ACPConnection) -> str:
         completed = False
         try:
-            async with asyncio.timeout(TIMEOUT):
+            async with asyncio.timeout(effective_timeout):
                 reply = await connection.prompt(
                     prompt, cwd, label=provider.label, max_output=MAX_OUTPUT,
                     failure=failure, quota_exc=QuotaExceeded,
@@ -381,7 +413,7 @@ async def run_cli(provider: Provider, prompt: str, cwd: Path, *,
             completed = True
             return reply
         except TimeoutError as exc:
-            raise ProviderError(f"{provider.label} timed out after {TIMEOUT // 60} minutes.") from exc
+            raise ProviderError(_timeout_message(provider.label, effective_timeout)) from exc
         finally:
             if session is None or not completed:
                 if session:
@@ -428,7 +460,7 @@ async def run_cli(provider: Provider, prompt: str, cwd: Path, *,
         output(), _read(proc.stderr), write_prompt(), proc.wait()
     )]
     try:
-        async with asyncio.timeout(TIMEOUT):
+        async with asyncio.timeout(effective_timeout):
             stdout, stderr, _, code = await asyncio.gather(*tasks)
     except BaseException as exc:
         for task in tasks:
@@ -436,7 +468,7 @@ async def run_cli(provider: Provider, prompt: str, cwd: Path, *,
         await asyncio.gather(*tasks, return_exceptions=True)
         await _stop(proc)
         if isinstance(exc, TimeoutError):
-            raise ProviderError(f"{provider.label} timed out after {TIMEOUT // 60} minutes.") from exc
+            raise ProviderError(_timeout_message(provider.label, effective_timeout)) from exc
         raise
 
     if code != 0 or not stdout:

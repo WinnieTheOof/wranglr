@@ -219,6 +219,49 @@ else:
         self.assertTrue(turn.jobs[0].calls)
         self.assertEqual(200, turn.jobs[0].calls[0]["input_tokens"])
 
+    async def test_orchestrator_delegates_specific_local_model_over_http(self):
+        store = Store(self.root / "state-multi")
+        self.addCleanup(store.close)
+        repo = self.root / "repo-multi"
+        repo.mkdir()
+        mdir = self.root / "models"
+        mdir.mkdir()
+        (mdir / "qwen2.5-coder.gguf").write_bytes(b"q")
+        (mdir / "glimmer.gguf").write_bytes(b"g")
+
+        lead_script = self.root / "lead_multi"
+        lead_script.write_text("""#!/usr/bin/env python3
+import json, sys
+prompt = sys.stdin.read()
+data = json.loads(prompt.splitlines()[-1])
+if not data.get("workers"):
+    assert "Local models by provider:" in prompt and "glimmer" in prompt
+    print(json.dumps({"tasks": [{"provider": "nalle", "model": "glimmer", "title": "Glimmer pass", "task": "Check this"}]}))
+else:
+    print("Picked: " + data["workers"][0]["report"])
+""")
+        lead_script.chmod(0o700)
+        providers = {
+            "lead": Provider("Lead", (str(lead_script),), "plain"),
+            "nalle": Provider("Nalle", (), "openai", "", endpoint=self.endpoint, key="nalle", models_dir=str(mdir)),
+        }
+        engine = Engine(providers, lambda p, t: store.save(p, t), AsyncMock(return_value=True))
+        project = Project(repo, "lead", roster={"nalle": 1})
+        store.visit(project)
+        ctrl = Controller(engine, store, config_path=self.root / "providers.toml", auth_path=self.root / "auth.json")
+        self.addAsyncCleanup(ctrl.close)
+
+        with patch("wranglr.auth.default_auth_path", return_value=self.root / "auth.json"):
+            ctrl.submit(project, "Pick best local model")
+            async with asyncio.timeout(5):
+                while ctrl.tasks:
+                    await asyncio.sleep(0.01)
+
+        turn = project.turns[-1]
+        self.assertEqual("done", turn.status, turn.reply)
+        self.assertIn("GPU[glimmer]", turn.reply)
+        self.assertEqual("glimmer", turn.jobs[0].model)
+
     def test_tailnet_probe_and_describe_scan(self):
         peer = tailnet.TailnetPeer("Nalle", "127.0.0.1", ("127.0.0.1",), "windows", True)
         hit = tailnet.probe_route(peer, "http", self.port, "ollama", timeout=2.0)

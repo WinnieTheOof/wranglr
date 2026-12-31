@@ -91,6 +91,9 @@ Link:hover { background: $rk-line; color: $rk-text; }
     padding: 0 1;
 }
 #compose:focus-within { border: round #bf876d; }
+#compose.vim-normal { border: round #8fc8ff; }
+#compose.vim-normal:focus-within { border: round #8fc8ff; }
+#compose.vim-normal #editor .text-area--cursor { color: $rk-ink; background: #8fc8ff; }
 #editor, #editor:focus {
     height: 3;
     padding: 0;
@@ -106,6 +109,7 @@ Link:hover { background: $rk-line; color: $rk-text; }
 #actions Link { width: auto; height: 1; }
 #provider { max-width: 45%; }
 #skill { margin-left: 2; color: $rk-muted; }
+#vim-mode { display: none; margin-left: 2; }
 #send { dock: right; }
 #bar { height: 1; padding: 0 2; background: #202531; }
 #bar Link { width: auto; margin-right: 3; }
@@ -118,6 +122,7 @@ Link:hover { background: $rk-line; color: $rk-text; }
 .no-left #left, .no-right #right { display: none; }
 
 .tiny #skill, .tiny #key-quit, .tiny #badge { display: none; }
+.tiny #vim-mode { margin-left: 1; }
 .tiny #bar { padding: 0 1; }
 .tiny #bar Link { margin-right: 1; }
 .tiny #project-todos-drawer { margin: 0 1 1 1; }

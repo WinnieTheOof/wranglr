@@ -78,6 +78,8 @@ def recovery(turn: Turn) -> dict:
                     status=job.status, task=_short(job.task, 360), report=_short(job.result, 600))
         if job.worktree:
             item["worktree"] = _short(job.worktree, 1024)
+        if job.report_file:
+            item["report_file"] = _short(job.report_file, 1024)
         if job.specialist:
             item["specialist"] = _line(job.specialist, 64)
         key = {"done": "completed", "failed": "failed"}.get(job.status, "pending")
@@ -104,6 +106,8 @@ def _entry(turn: Turn) -> str:
         lines.append(f"  {job.status}  ·  {name}  ·  {_line(job.title, 80)}")
         if job.result:
             lines.append("    " + _line(job.result, 400))
+        if job.report_file:
+            lines.append("    Full report  ·  " + _line(job.report_file, 1024))
         if job.worktree:
             lines.append("    Checkout  ·  " + _line(job.worktree, 1024))
     if turn.reply:

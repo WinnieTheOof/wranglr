@@ -65,6 +65,57 @@ command = ["/bin/echo", "{prompt}"]
             os.kill(int((self.root / "pid").read_text()), 0)
 
     async def test_timeout_and_output_limit(self):
+        from wranglr import openai_http, providers as providers_mod
+        self.assertIsNone(providers_mod.TIMEOUT)
+        seen_timeouts = []
+
+        def fake_post_chat(url, payload, api_key, *, timeout, max_output, on_progress, cancel_state):
+            seen_timeouts.append(timeout)
+            return "ok", {}, payload["model"]
+
+        remote = Provider("Nalle", (), "openai", "qwen", endpoint="http://nalle.local:47832/v1", key="nalle")
+        with patch.object(openai_http, "_post_chat", side_effect=fake_post_chat):
+            reply = await run_cli(remote, "hi", self.root)
+        self.assertEqual("ok", reply)
+        self.assertEqual([None], seen_timeouts)
+
+        # Verify _post_chat uses a 30s connect timeout, then clears the read timeout when timeout=None.
+        events = []
+
+        class FakeSock:
+            def settimeout(self, value):
+                events.append(("settimeout", value))
+
+        class FakeResp:
+            status = 200
+            def getheader(self, name):
+                return "application/json"
+            def read(self, _n=-1):
+                return b'{"choices":[{"message":{"content":"done"}}]}'
+
+        class FakeConn:
+            def __init__(self, host, port, timeout=None):
+                events.append(("init", timeout))
+                self.sock = None
+            def connect(self):
+                self.sock = FakeSock()
+                events.append(("connect", None))
+            def request(self, *args, **kwargs):
+                events.append(("request", None))
+            def getresponse(self):
+                return FakeResp()
+            def close(self):
+                pass
+
+        with patch("http.client.HTTPConnection", FakeConn):
+            text, _, _ = openai_http._post_chat(
+                "http://nalle.local:47832/v1/chat/completions",
+                {"model": "qwen", "messages": [{"role": "user", "content": "hi"}], "stream": False},
+                "", timeout=None, max_output=1024, on_progress=lambda _: None, cancel_state={},
+            )
+        self.assertEqual("done", text)
+        self.assertEqual([("init", 30.0), ("connect", None), ("settimeout", None), ("request", None)], events)
+
         with patch("wranglr.providers.TIMEOUT", 0.1), self.assertRaisesRegex(ProviderError, "timed out"):
             await run_cli(Provider("delay", ("/bin/sleep", "5")), "", self.root)
         noisy = Provider("noisy", (sys.executable, "-c", "print('x' * 3000000)"))

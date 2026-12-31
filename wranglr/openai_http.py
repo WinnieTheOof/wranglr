@@ -163,7 +163,7 @@ def _post_chat(
     payload: dict[str, Any],
     api_key: str,
     *,
-    timeout: float,
+    timeout: float | None,
     max_output: int,
     on_progress: Callable[[int], None],
     cancel_state: dict[str, Any],
@@ -173,16 +173,21 @@ def _post_chat(
     port = parsed.port or (443 if parsed.scheme == "https" else 80)
     path = parsed.path + (f"?{parsed.query}" if parsed.query else "")
     body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    effective_timeout = timeout if (timeout is not None and timeout > 0) else None
+    connect_timeout = 30.0 if effective_timeout is None else min(effective_timeout, 30.0)
 
     if parsed.scheme == "https":
         conn: http.client.HTTPConnection = http.client.HTTPSConnection(
-            host, port, timeout=timeout, context=ssl.create_default_context()
+            host, port, timeout=connect_timeout, context=ssl.create_default_context()
         )
     else:
-        conn = http.client.HTTPConnection(host, port, timeout=timeout)
+        conn = http.client.HTTPConnection(host, port, timeout=connect_timeout)
     cancel_state["conn"] = conn
 
     try:
+        conn.connect()
+        if conn.sock is not None:
+            conn.sock.settimeout(effective_timeout)
         conn.request("POST", path, body=body, headers=_headers(api_key))
         resp = conn.getresponse()
         status = resp.status
@@ -300,11 +305,12 @@ async def run_openai(
     cwd: Path,
     *,
     provider_key: str = "",
+    requested_model: str = "",
     activity: Callable[[str], None] = lambda _: None,
     model: Callable[[str], None] = lambda _: None,
     metrics: Callable[[dict], None] | None = None,
     session=None,
-    timeout: float = 15 * 60,
+    timeout: float | None = None,
     max_output: int = 2 * 1024 * 1024,
     error_cls: type[Exception] = RuntimeError,
 ) -> str:
@@ -318,8 +324,31 @@ async def run_openai(
     api_key = auth.get_key(lookup_key, api_key_env=provider.api_key_env)
     chat_url, _, _ = _api_urls(endpoint)
 
-    chosen_model = provider.model
-    if not chosen_model:
+    desired_model = (requested_model or "").strip() or (provider.model or "").strip()
+    chosen_model = desired_model
+    has_catalog_or_switch = bool(
+        getattr(provider, "switch_command", ())
+        or getattr(provider, "models_dir", "")
+        or getattr(provider, "models_command", ())
+        or getattr(provider, "models", ())
+    )
+    if desired_model and (getattr(provider, "switch_command", ()) or (requested_model and has_catalog_or_switch)):
+        from . import local_models
+        try:
+            chosen_model = await local_models.ensure_model(
+                provider,
+                desired_model,
+                provider_key=lookup_key,
+                api_key=api_key,
+                activity=activity,
+                error_cls=error_cls,
+            )
+        except ValueError as exc:
+            raise error_cls(str(exc)) from exc
+        model(chosen_model)
+    elif desired_model:
+        model(chosen_model)
+    else:
         activity(f"› Querying models · {host}")
         try:
             models = await asyncio.to_thread(list_models, endpoint, api_key=api_key, timeout=5.0)
@@ -349,6 +378,7 @@ async def run_openai(
     def on_progress(byte_count: int) -> None:
         loop.call_soon_threadsafe(activity, f"› Streaming · {host} ({byte_count} B)")
 
+    effective_timeout = timeout if (timeout is not None and timeout > 0) else None
     activity(f"› Request · {host}")
     started = time.monotonic()
 
@@ -361,20 +391,20 @@ async def run_openai(
         }
         try:
             return _post_chat(
-                chat_url, body, api_key, timeout=timeout, max_output=max_output,
+                chat_url, body, api_key, timeout=effective_timeout, max_output=max_output,
                 on_progress=on_progress, cancel_state=cancel_state,
             )
         except _RemoteHTTPError as exc:
             if exc.status in (400, 422) and "stream_options" in (exc.detail or "").lower():
                 body.pop("stream_options", None)
                 return _post_chat(
-                    chat_url, body, api_key, timeout=timeout, max_output=max_output,
+                    chat_url, body, api_key, timeout=effective_timeout, max_output=max_output,
                     on_progress=on_progress, cancel_state=cancel_state,
                 )
             raise
 
     try:
-        async with asyncio.timeout(timeout):
+        async with asyncio.timeout(effective_timeout):
             reply, call_metrics, seen_model = await asyncio.to_thread(execute_sync)
     except asyncio.CancelledError:
         cancel_state["cancelled"] = True
@@ -393,7 +423,11 @@ async def run_openai(
                 conn.close()
             except OSError:
                 pass
-        raise error_cls(f"{provider.label} timed out after {int(timeout // 60)} minutes.") from exc
+        if effective_timeout is None:
+            raise error_cls(f"{provider.label} timed out ({host}): {exc}") from exc
+        if effective_timeout >= 60:
+            raise error_cls(f"{provider.label} timed out after {int(effective_timeout // 60)} minutes.") from exc
+        raise error_cls(f"{provider.label} timed out after {effective_timeout:g}s.") from exc
     except _RemoteHTTPError as exc:
         raise error_cls(_http_error_hint(provider.label, host, exc.status, exc.detail)) from exc
     except (OSError, socket.timeout, http.client.HTTPException, ValueError) as exc:
