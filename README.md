@@ -156,13 +156,17 @@ sequential tasks or shared instructions, use normal chat.
 @agy: Check coverage for row deletions. Report gaps only.
 ```
 
-**Inspect a branch** by clicking its arrow or using the sidebar keys. **Enter**
-opens activity with status, model, instructions, tool events and reports. Press
-**Tab** in activity to step through the agents. A domain lead has its own
-question field. A finished lead can answer in its own session. While it's
-working, questions use a separate snapshot so they can't change the active
-plan. The answer stays in that branch. **Esc** closes the view and cancels
-any pending question. Click a past task count to reopen that turn.
+**Inspect a branch** by clicking its arrow or using the sidebar keys. While a
+turn is active, the main orchestrator view streams live progress inline—showing
+recent orchestrator milestones, phase updates (`Thinking`, `Drafting response`),
+and a live per-agent status row (`▶`/`✓`/`?`/`×`, elapsed seconds, and current
+tool call) for every delegated worker, even when the Swarm sidebar is hidden.
+**Enter** opens activity with status, model, instructions, tool events and
+reports. Press **Tab** in activity to step through the agents. A domain lead
+has its own question field. A finished lead can answer in its own session.
+While it's working, questions use a separate snapshot so they can't change the
+active plan. The answer stays in that branch. **Esc** closes the view and
+cancels any pending question. Click a past task count to reopen that turn.
 
 ### Agent sessions
 

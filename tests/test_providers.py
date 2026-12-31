@@ -145,7 +145,12 @@ while sys.stdin.readline():
         actions, models = [], []
         reply = await run_cli(provider, prompt, self.root, activity=actions.append, model=models.append)
         self.assertEqual(plan, reply)
-        self.assertEqual(["› Run · git", "✓ Run · git"], actions)
+        self.assertEqual(
+            ["… Thinking", "› Run · git", "✓ Run · git", "✎ Drafting response"],
+            actions,
+        )
+        self.assertNotIn("internal reasoning", " ".join(actions))
+        self.assertNotIn("secret", " ".join(actions))
         self.assertEqual(["models/gemini-2.5-pro"], models)
         self.assertEqual(prompt, (self.root / "prompt.txt").read_text())
         self.assertEqual(str(self.root), (self.root / "cwd.txt").read_text())
@@ -471,3 +476,50 @@ send({'jsonrpc': '2.0', 'id': req['id'], 'result': {'stopReason': 'end_turn'}})
             stream.process(event)
             with self.subTest(event=event):
                 self.assertEqual([expected], seen)
+
+    def test_stream_phase_updates_deduplicate_and_hide_private_text(self):
+        # Agy JSON-lines step_update phases
+        events = []
+        stream = Stream(events.append)
+        stream.process({"event": "step_update", "step_update": {"step_type": "thought", "text": "secret plan"}})
+        stream.process({"event": "step_update", "step_update": {"step_type": "thinking", "text": "more secret"}})
+        stream.process({"event": "step_update", "step_update": {"step_type": "tool", "tool_name": "read_file", "state": "RUNNING"}})
+        stream.process({"event": "step_update", "step_update": {"step_type": "tool", "tool_name": "read_file", "state": "DONE"}})
+        stream.process({"event": "step_update", "step_update": {"step_type": "response", "text": "partial"}})
+        stream.process({"event": "step_update", "step_update": {"step_type": "response", "text": "partial 2"}})
+        self.assertEqual(
+            ["… Thinking", "› Read file", "✓ Read file", "✎ Drafting response"],
+            events,
+        )
+        self.assertNotIn("secret", " ".join(events))
+
+        # Codex reasoning -> command -> reasoning -> message
+        events = []
+        stream = Stream(events.append)
+        stream.process({"type": "item.started", "item": {"type": "reasoning", "text": "hidden"}})
+        stream.process({"type": "item.started", "item": {"type": "command_execution", "command": "pytest -q"}})
+        stream.process({"type": "item.completed", "item": {"type": "command_execution", "command": "pytest -q", "exit_code": 0}})
+        stream.process({"type": "item.started", "item": {"type": "reasoning", "text": "hidden 2"}})
+        stream.process({"type": "item.started", "item": {"type": "agent_message"}})
+        stream.process({"type": "item.completed", "item": {"type": "agent_message", "text": "Final"}})
+        self.assertEqual(
+            ["… Thinking", "› Run · pytest", "✓ Run · pytest", "… Thinking", "✎ Drafting response"],
+            events,
+        )
+        self.assertEqual("Final", stream.text)
+        self.assertNotIn("hidden", " ".join(events))
+
+        # Claude thinking -> tool_use -> text
+        events = []
+        stream = Stream(events.append)
+        stream.process({"type": "content_block_start", "content_block": {"type": "thinking"}})
+        stream.process({"type": "assistant", "message": {"content": [
+            {"type": "thinking", "thinking": "private chain"},
+            {"type": "tool_use", "name": "read_file", "input": {"file_path": "/tmp/demo.py"}},
+            {"type": "text", "text": "Done!"},
+        ]}})
+        self.assertEqual(
+            ["… Thinking", "› Read file · demo.py", "✎ Drafting response"],
+            events,
+        )
+        self.assertNotIn("private", " ".join(events))

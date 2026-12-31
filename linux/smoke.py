@@ -372,11 +372,14 @@ print("Updated your project to-dos.\n\n```wranglr-todos\n"
     gate2 = root / "gate2"
     started1 = root / "started1"
     started2 = root / "started2"
+    qlog = root / "qbot.log"
     qbot = root / "tools/qbot"
     qbot.write_text("#!" + sys.executable + "\n" + f'''
 import json, pathlib, sys, time
 prompt = sys.stdin.read()
 req = json.loads(prompt.splitlines()[-1])["request"]
+with open({str(qlog)!r}, "a", encoding="utf-8") as fh:
+    fh.write(req + "\\n")
 if "FIRST_TASK" in req:
     pathlib.Path({str(started1)!r}).write_text("1")
     while not pathlib.Path({str(gate1)!r}).exists():
@@ -438,8 +441,9 @@ else:
     term.send("\x1b")  # Close QUEUE dialog.
     gate1.write_text("go")
     term.expect("DONE_FIRST")
-    term.expect("ECHO:SECOND_TASK")
     term.expect("ECHO:THIRD_TASK")
+    executed = qlog.read_text().splitlines()
+    assert "SECOND_TASK" in executed and "THIRD_TASK" in executed and "DROP_ME" not in executed, executed
 
     # Cancel via Ctrl+X must NOT auto-run queued item; Enter in QUEUE dialog runs it when idle.
     term.send("CANCEL_TASK\r")
@@ -718,6 +722,91 @@ while req := recv():
     term.expect("GOAL_VERIFIED_OK")
     term.quit()
     print("OK · /goal autonomous audit loop, workspace auto-permissions and Ctrl+A session allow")
+
+    # Live progress streaming in the orchestrator view (even with the Swarm sidebar hidden).
+    pproj = root / "progress-proj"
+    pproj.mkdir()
+    w1_ready = pproj / "w1_ready"
+    w1_gate = pproj / "release_w1"
+    w2_gate = pproj / "release_w2"
+    prog_agy = root / "prog-agy"
+    prog_agy.write_text(f'''#!{sys.executable}
+import json, sys, time
+from pathlib import Path
+def send(obj):
+    print(json.dumps(obj), flush=True)
+def recv():
+    line = sys.stdin.readline()
+    return json.loads(line) if line else None
+init = recv()
+send({{"jsonrpc": "2.0", "id": init["id"], "result": {{"protocolVersion": 1}}}})
+sess = recv()
+send({{"jsonrpc": "2.0", "id": sess["id"], "result": {{"sessionId": "p-sess"}}}})
+while req := recv():
+    text = req["params"]["prompt"][0]["text"]
+    if "You are a worker." in text:
+        if "TASK_ONE" in text:
+            send({{"jsonrpc": "2.0", "method": "session/update", "params": {{"sessionId": "p-sess", "update": {{
+                "sessionUpdate": "tool_call", "toolCallId": "pw1", "kind": "execute", "status": "in_progress",
+                "title": "Run pytest", "rawInput": {{"CommandLine": "pytest -q"}},
+            }}}}}})
+            Path({str(w1_ready)!r}).write_text("1")
+            deadline = time.monotonic() + 12
+            while not Path({str(w1_gate)!r}).exists() and time.monotonic() < deadline:
+                time.sleep(0.05)
+            reply = "W1_OK"
+        else:
+            deadline = time.monotonic() + 12
+            while not Path({str(w1_ready)!r}).exists() and time.monotonic() < deadline:
+                time.sleep(0.05)
+            time.sleep(0.15)
+            send({{"jsonrpc": "2.0", "method": "session/update", "params": {{"sessionId": "p-sess", "update": {{
+                "sessionUpdate": "agent_thought_chunk", "content": {{"type": "text", "text": "private"}},
+            }}}}}})
+            send({{"jsonrpc": "2.0", "method": "session/update", "params": {{"sessionId": "p-sess", "update": {{
+                "sessionUpdate": "tool_call", "toolCallId": "pw2", "kind": "read", "status": "in_progress",
+                "title": "Read file", "rawInput": {{"path": "engine.py"}},
+            }}}}}})
+            deadline = time.monotonic() + 12
+            while not Path({str(w2_gate)!r}).exists() and time.monotonic() < deadline:
+                time.sleep(0.05)
+            reply = "W2_OK"
+    else:
+        data = json.loads(text.splitlines()[-1])
+        if data.get("workers"):
+            reply = "PROGRESS_STREAM_DONE"
+        else:
+            reply = json.dumps({{"tasks": [
+                ["pagy", "Build parser", "TASK_ONE"],
+                ["pagy", "Audit engine", "TASK_TWO"],
+            ]}})
+    send({{"jsonrpc": "2.0", "method": "session/update", "params": {{"sessionId": "p-sess", "update": {{
+        "sessionUpdate": "agent_message_chunk", "content": {{"type": "text", "text": reply}},
+    }}}}}})
+    send({{"jsonrpc": "2.0", "id": req["id"], "result": {{"stopReason": "end_turn"}}}})
+''')
+    prog_agy.chmod(0o700)
+    (config / "providers.toml").write_text(
+        f'builtins = false\n[providers.pagy]\nlabel = "ProgAgy"\nprotocol = "acp"\ncommand = ["{prog_agy}"]\n'
+    )
+    term = Terminal(str(pproj), root=root)
+    term.expect("Message the orchestrator")
+    # Hide the right Swarm sidebar (F3) to confirm live progress is visible directly in the orchestrator view.
+    term.send("\x1bOR")
+    term.send("Run live progress check\r")
+    term.expect("Build parser")
+    term.expect("Audit engine")
+    term.expect("0/2 tasks")
+    term.expect("Read · engine.py")
+    # Release worker 1 and confirm live completion flips to 1/2 tasks while worker 2 is still running.
+    w1_gate.write_text("go")
+    term.expect("✓ @pagy · Build parser")
+    term.expect("1/2 tasks")
+    # Release worker 2 and confirm final reply completes cleanly.
+    w2_gate.write_text("go")
+    term.expect("PROGRESS_STREAM_DONE")
+    term.quit()
+    print("OK · live orchestrator progress board and per-agent streaming updates")
 
     workspace = root / "picker"
     first = workspace / "first"

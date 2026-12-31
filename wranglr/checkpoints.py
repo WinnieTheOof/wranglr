@@ -84,8 +84,10 @@ def create(project_path: Path, label: str = "manual", *, prune: bool = True) -> 
         _git(root, "add", "-A", env=env)
         tree = _git(root, "write-tree", env=env).decode().strip()
     oid = _git(root, "commit-tree", tree, "-p", head, "-m", clean_label).decode().strip()
-    stamp = time.strftime("%Y%m%d-%H%M%S")
-    uniq = f"{time.time_ns() % 1_000_000_000:09d}"
+    now_ns = time.time_ns()
+    sec, nsec = divmod(now_ns, 1_000_000_000)
+    stamp = time.strftime("%Y%m%d-%H%M%S", time.localtime(sec))
+    uniq = f"{nsec:09d}"
     ref = f"{REF_PREFIX}{stamp}-{uniq}-{_slug(clean_label)}"
     _git(root, "update-ref", ref, oid)
     if prune:

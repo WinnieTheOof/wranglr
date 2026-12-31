@@ -861,18 +861,86 @@ class Transcript(VerticalScroll, can_focus=False):
                 else:
                     yield RunProgress(turn, self.progress(turn))
 
+    @staticmethod
+    def _strip_time(event: str) -> str:
+        if len(event) >= 10 and event[2] == ":" and event[5] == ":" and event[8:10] == "  ":
+            return event[10:]
+        return event
+
+    @classmethod
+    def _activity_style(cls, event: str, *, latest: bool) -> str:
+        if not latest:
+            return DIM
+        body = cls._strip_time(event)
+        if body.startswith(("? ", "◎ ")):
+            return PEACH
+        if body.startswith("× "):
+            return RED
+        if body.startswith("✓ "):
+            return MINT
+        return ICE
+
+    @classmethod
+    def _append_job_progress(cls, text: Text, job: Job, depth: int = 0) -> None:
+        st = job.status
+        indent = "  " * min(depth, 2)
+        prefix = "↳ " if depth > 0 else ""
+        secs = int(max(0, (job.ended or time.time()) - job.started)) if job.started else 0
+        if st == "done":
+            glyph, glyph_style = "✓", MINT
+        elif st in ("failed", "stopped"):
+            glyph, glyph_style = "×", RED
+        elif st == "approval":
+            glyph, glyph_style = "?", "bold " + PEACH
+        elif not job.started:
+            glyph, glyph_style = "·", DIM
+        else:
+            glyph, glyph_style = "▶", PEACH
+        text.append(f"\n{indent}{prefix}")
+        text.append(glyph + " ", glyph_style)
+        text.append("@" + job.provider, "bold " + COLORS.get(job.provider, ICE))
+        text.append(" · " + job.title, PAPER if not job.ended else MUTED)
+        if job.ended:
+            text.append(f"  ({secs}s)", DIM)
+            if st != "done":
+                text.append("  " + st, RED)
+        elif not job.started:
+            text.append("  queued", DIM)
+        elif st == "approval":
+            text.append(f"  ({secs}s)  waiting for approval", PEACH)
+        else:
+            ev = cls._strip_time(job.activity[-1]) if job.activity else ""
+            tail = ev if ev else f"{st or 'working'}…"
+            text.append(f"  ({secs}s)  ", DIM)
+            text.append(tail, ICE if ev else MUTED)
+        for child in job.children:
+            cls._append_job_progress(text, child, depth + 1)
+
     def progress(self, turn: Turn) -> Text:
         text = status_line(turn)
         if turn.jobs:
             done = sum(bool(j.ended) for j in turn.assignments)
             text.append(f"   {done}/{len(turn.assignments)} tasks", MUTED)
-        if turn.status == "working":
-            latest = max((j.activity[-1] for j in turn.assignments if not j.ended and j.activity),
-                         default="")
-        else:
-            latest = turn.activity[-1] if turn.activity else ""
-        if latest:
-            text.append("   " + latest[10:], ICE)
+        text.append("   ›", DIM)
+        if turn.jobs:
+            done_top = sum(j.status == "done" for j in turn.jobs)
+            skip_done = max(0, done_top - 4)
+            if skip_done:
+                noun = "task" if skip_done == 1 else "tasks"
+                text.append(f"\n✓ {skip_done} earlier {noun} completed", DIM)
+            skipped = 0
+            for job in turn.jobs:
+                if job.status == "done" and skipped < skip_done:
+                    skipped += 1
+                    continue
+                self._append_job_progress(text, job, 0)
+        keep = 2 if (turn.jobs and turn.status == "working") else 4
+        trail = turn.activity[-keep:] if turn.activity else []
+        for idx, event in enumerate(trail):
+            style = self._activity_style(event, latest=(idx == len(trail) - 1))
+            text.append("\n" + event, style)
+        if not turn.jobs and not trail:
+            text.append(f"\n… Starting @{turn.lead}", DIM)
         if notes := run_notes(turn, compact=True):
             text.append("\n").append_text(notes)
         return text

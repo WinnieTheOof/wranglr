@@ -58,11 +58,17 @@ class Stream:
         self.on_model = model
         self.on_metrics = metrics
         self._metrics = CallMetrics()
+        self._phase = ""
         self.model = ""
         self.session_id = ""
         self.limited = False
         self.text = ""
         self.error = ""
+
+    def _set_phase(self, phase: str, label: str) -> None:
+        if self._phase != phase:
+            self._phase = phase
+            self.emit(label)
 
     @property
     def metrics(self) -> dict:
@@ -86,11 +92,19 @@ class Stream:
         self._report_model(_first_str(payload.get("model"), payload.get("model_name"), event.get("model")))
         if kind == "step_update":
             step = event.get("step_update") or {}
-            if step.get("step_type") != "tool":
+            step_type = step.get("step_type")
+            if step_type in ("thought", "thinking", "reasoning"):
+                self._set_phase("thinking", "… Thinking")
+                return
+            if step_type in ("response", "message", "text"):
+                self._set_phase("drafting", "✎ Drafting response")
+                return
+            if step_type != "tool":
                 return
             info = step.get("tool_info") or {}
             name = step.get("tool_name") or info.get("name") or "tool"
             mark = "× " if info.get("error") else "✓ " if step.get("state") == "DONE" else "› "
+            self._phase = ""
             self.emit(mark + tool_label(name, {}))
         elif event["event"] == "result":
             result = event.get("result") or {}
@@ -138,7 +152,11 @@ class Stream:
         if kind in ("item.started", "item.completed"):
             item = event.get("item") or {}
             action = item.get("type")
-            if action == "agent_message" and kind == "item.completed":
+            if action == "reasoning" and kind == "item.started":
+                self._set_phase("thinking", "… Thinking")
+            elif action == "agent_message" and kind == "item.started":
+                self._set_phase("drafting", "✎ Drafting response")
+            elif action == "agent_message" and kind == "item.completed":
                 self.text = item.get("text", "")
             elif action in ("command_execution", "mcp_tool_call", "file_change",
                             "web_search", "collab_tool_call"):
@@ -146,18 +164,33 @@ class Stream:
                 mark = "› " if kind == "item.started" else "✓ "
                 if item.get("status") == "failed" or item.get("exit_code"):
                     mark = "× "
+                self._phase = ""
                 self.emit(mark + tool_label(name, item))
+        elif kind == "content_block_start":
+            block_type = (event.get("content_block") or {}).get("type")
+            if block_type == "thinking":
+                self._set_phase("thinking", "… Thinking")
+            elif block_type == "text":
+                self._set_phase("drafting", "✎ Drafting response")
         elif kind == "assistant":
             blocks = (event.get("message") or {}).get("content", [])
             if isinstance(blocks, str):
                 self.text = blocks
+                if blocks.strip():
+                    self._set_phase("drafting", "✎ Drafting response")
                 return
             texts = []
             for block in blocks:
-                if block.get("type") == "tool_use":
+                if block.get("type") == "thinking":
+                    self._set_phase("thinking", "… Thinking")
+                elif block.get("type") == "tool_use":
+                    self._phase = ""
                     self.emit("› " + tool_label(block.get("name", "tool"), block.get("input") or {}))
                 elif block.get("type") == "text":
-                    texts.append(block.get("text", ""))
+                    text = block.get("text", "")
+                    texts.append(text)
+                    if text.strip():
+                        self._set_phase("drafting", "✎ Drafting response")
             if texts:
                 self.text = "\n".join(texts)
         elif kind == "result":

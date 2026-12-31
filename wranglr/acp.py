@@ -363,7 +363,14 @@ class ACPConnection:
         output_size = 0
         tool_labels: dict[str, str] = {}
         tool_marks: dict[str, str] = {}
+        phase = ""
         call_metrics = CallMetrics()
+
+        def set_phase(next_phase: str, text_label: str) -> None:
+            nonlocal phase
+            if phase != next_phase:
+                phase = next_phase
+                activity(text_label)
 
         def report_model(payload) -> None:
             name = extract_acp_model(payload)
@@ -380,21 +387,25 @@ class ACPConnection:
                 raise failure("closed ACP stdin unexpectedly.") from exc
 
         def handle_update(params: dict) -> None:
-            nonlocal output_size
+            nonlocal output_size, phase
             update = params.get("update") if isinstance(params.get("update"), dict) else {}
             report_model(params)
             report_model(update)
             kind = update.get("sessionUpdate")
-            if kind == "agent_message_chunk":
+            if kind == "agent_thought_chunk":
+                set_phase("thinking", "… Thinking")
+            elif kind == "agent_message_chunk":
                 text = _content_text(update.get("content"))
                 if text:
                     output_size += len(text.encode())
                     if output_size > max_output:
                         raise failure("CLI output exceeded 2 MiB. Try a smaller task.")
                     chunks.append(text)
+                    set_phase("drafting", "✎ Drafting response")
             elif kind in ("tool_call", "tool_call_update"):
                 tool_id = _first_str(update.get("toolCallId"))
-                label_text = _activity_label(update, tool_labels.get(tool_id, ""))
+                previous_label = tool_labels.get(tool_id, "")
+                label_text = _activity_label(update, previous_label)
                 if tool_id:
                     tool_labels[tool_id] = label_text
                 status = _first_str(update.get("status")).lower()
@@ -406,8 +417,9 @@ class ACPConnection:
                     mark = "› "
                 else:
                     return
-                if tool_id and tool_marks.get(tool_id) == mark:
+                if tool_id and tool_marks.get(tool_id) == mark and label_text == previous_label:
                     return
+                phase = ""
                 if tool_id:
                     tool_marks[tool_id] = mark
                 activity(mark + label_text)

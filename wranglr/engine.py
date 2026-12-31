@@ -500,6 +500,15 @@ class Engine:
 
         await asyncio.gather(*(poll(k, p) for k, p in self.providers.items()))
 
+    def _note(self, node: Turn | Job, event: str, turn: Turn | None = None) -> None:
+        active_turn = turn if turn is not None else (node if isinstance(node, Turn) else None)
+        if active_turn is not None:
+            active_turn.last_event = time.time()
+        node.activity.append(time.strftime("%H:%M:%S") + "  " + event)
+        del node.activity[:-30]
+        if self.activity:
+            self.activity()
+
     async def invoke(self, key: str, prompt: str, project: Project, node: Turn | Job,
                      turn: Turn | None = None, *, continuation: Callable[[], str] | None = None) -> str:
         active_turn = turn if turn is not None else (node if isinstance(node, Turn) else None)
@@ -745,6 +754,7 @@ class Engine:
                 job.children = parse_plan(answer, pool.slots, budget, domain=True)
                 if job.children:
                     job.status = "working"
+                    self._note(job, f"→ Dispatched {len(job.children)} worker{'s' if len(job.children) != 1 else ''}", turn)
                     self.changed(project, turn)
                     async with asyncio.TaskGroup() as group:
                         for child in sorted(job.children, key=important, reverse=True):
@@ -761,6 +771,7 @@ class Engine:
                 if project.isolate:
                     tree = await worktrees.prepare(project.path)
                     job.worktree = str(tree.path)
+                    self._note(job, "⎇ Isolated worktree ready", turn)
                     self.changed(project, turn)
                     location = "this isolated Git worktree. Leave edits here for review and do not merge"
                 prompt = (
@@ -785,6 +796,13 @@ class Engine:
                 else:
                     job.worktree = ""
             job.ended = time.time()
+            title = " ".join(job.title.split())[:48]
+            if job.status == "done":
+                self._note(turn, f"✓ @{job.provider} · {title}", turn)
+            elif job.status == "partial":
+                self._note(turn, f"● @{job.provider} · {title} (partial)", turn)
+            elif job.status == "failed":
+                self._note(turn, f"× @{job.provider} · {title} (failed)", turn)
             self.changed(project, turn)
 
     async def _review(self, project: Project, turn: Turn, pool: Pool) -> None:
@@ -795,7 +813,7 @@ class Engine:
             return
         reviewer = economics.choose(candidates, self.providers, self.usage, project, priority="normal")
         turn.status = "reviewing"
-        turn.last_event = time.time()
+        self._note(turn, f"◆ Peer review · @{reviewer}", turn)
         self.changed(project, turn)
         try:
             diff_text = await asyncio.to_thread(diffview.snapshot, project.path)
@@ -837,6 +855,11 @@ class Engine:
                 if turn.goal:
                     turn.goal_round = batches + 1
                 turn.status = "planning" if not batches else "synthesizing"
+                if not batches and not questions and not pending_audit:
+                    self._note(turn, f"◆ Planning with @{turn.lead}", turn)
+                elif batches and not pending_audit:
+                    done_count = sum(bool(j.ended) for j in turn.assignments)
+                    self._note(turn, f"◆ Synthesizing {done_count} report{'s' if done_count != 1 else ''}", turn)
                 turn.last_event = time.time()
                 self.changed(project, turn)
                 remaining = max_jobs - len(turn.assignments)
@@ -887,7 +910,7 @@ class Engine:
                             questions += 1
                             turn.question = question
                             turn.status = "question"
-                            turn.last_event = time.time()
+                            self._note(turn, "? Waiting for clarification (/answer)", turn)
                             self.changed(project, turn)
                             waiter = asyncio.get_running_loop().create_future()
                             self._questions[id(turn)] = waiter
@@ -898,7 +921,7 @@ class Engine:
                                 self._questions.pop(id(turn), None)
                             turn.clarifications.append({"question": question, "answer": user_answer})
                             turn.question = ""
-                            turn.last_event = time.time()
+                            self._note(turn, "↳ Clarification received", turn)
                             self.changed(project, turn)
                             continue
                         if len(turn.steering) > seen_steering and steer_checks < MAX_STEER_EXTRA:
@@ -956,7 +979,13 @@ class Engine:
                         return
                     pool.allow(external)
                 turn.status = "working"
+                if len(jobs) == 1:
+                    self._note(turn, f"→ Dispatched @{jobs[0].provider} · {jobs[0].title[:48]}", turn)
+                else:
+                    tags = ", ".join(f"@{j.provider}" for j in jobs[:4])
+                    self._note(turn, f"→ Dispatched {len(jobs)} tasks ({tags})", turn)
                 turn.last_event = time.time()
+                self.changed(project, turn)
                 # Allocate before launching parallel branches so they cannot race the total cap.
                 leads = sum(j.role == "lead" for j in jobs)
                 spare = remaining - len(jobs)

@@ -578,6 +578,52 @@ while req := recv():
 
         # Command suggestions cover /goal and /permissions
         self.assertEqual("/permissions ", complete_command("/perm", proj, {"agy": "Agy"}))
+
+    async def test_live_orchestrator_progress_milestones_and_activity_wakeups(self):
+        wakeups = 0
+
+        def on_activity():
+            nonlocal wakeups
+            wakeups += 1
+
+        async def run(provider, prompt, cwd):
+            if "You are a worker." in prompt:
+                return "Worker report ok"
+            if '"workers":[]' in prompt:
+                return json.dumps({
+                    "tasks": [
+                        ["codex", "Parse input", "Check parser"],
+                        ["claude", "Verify tests", "Run checks"],
+                    ]
+                })
+            return "All done."
+
+        engine = Engine(
+            self.providers,
+            lambda p, t: self.store.save(p, t),
+            AsyncMock(return_value=True),
+            run,
+            activity=on_activity,
+        )
+        proj = Project(self.project.path, "codex", roster={"codex": 2, "claude": 1})
+        self.store.visit(proj)
+        ctrl = Controller(engine, self.store, notify=self.notices.append)
+        self.addAsyncCleanup(ctrl.close)
+
+        ctrl.submit(proj, "Run parallel tasks")
+        while ctrl.tasks:
+            await asyncio.sleep(0.01)
+
+        turn = proj.turns[-1]
+        self.assertEqual("done", turn.status)
+        self.assertEqual("All done.", turn.reply)
+        joined = "\n".join(turn.activity)
+        self.assertIn("◆ Planning with @codex", joined)
+        self.assertIn("→ Dispatched 2 tasks (@codex, @claude)", joined)
+        self.assertIn("✓ @codex · Parse input", joined)
+        self.assertIn("✓ @claude · Verify tests", joined)
+        self.assertIn("◆ Synthesizing 2 reports", joined)
+        self.assertGreaterEqual(wakeups, 5)
         self.assertTrue(any(s["insert"] == "/permissions workspace"
                             for s in suggest_commands("/permissions w", proj, {"agy": "Agy"})))
         self.assertTrue(any(s["insert"] == "/goal off"

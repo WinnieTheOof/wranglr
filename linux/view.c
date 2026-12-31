@@ -147,7 +147,7 @@ static void append(GArray *lines, int fg, int indent, int index, char *s) {
     g_array_append_val(lines,line);
 }
 
-static void wrap(GArray *lines, int width, int fg, int indent, const char *s) {
+static void wrap_indexed(GArray *lines, int width, int fg, int indent, int index, const char *s) {
     width = MAX(2,width-indent);
     do {
         const char *p=s, *space=NULL;
@@ -160,9 +160,13 @@ static void wrap(GArray *lines, int width, int fg, int indent, const char *s) {
             p=g_utf8_next_char(p);
         }
         if (*p && *p!='\n' && *p!=' ' && space && space>s) p=space;
-        append(lines,fg,indent,-1,g_strndup(s,p-s));
+        append(lines,fg,indent,index,g_strndup(s,p-s));
         s=(*p=='\n' || *p==' ') ? p+1 : p;
     } while (*s);
+}
+
+static void wrap(GArray *lines, int width, int fg, int indent, const char *s) {
+    wrap_indexed(lines,width,fg,indent,-1,s);
 }
 
 static void display_lines(App *a, GArray *lines, int y, int x, int h, int w, int bg, int *offset, bool bottom) {
@@ -299,6 +303,114 @@ static int task_count(Json *turn) {
     int n=count(jobs);
     for (int i=0; i<count(jobs); ++i) n+=count(get(at(jobs,i),"children"));
     return n;
+}
+
+static int done_task_count(Json *turn) {
+    Json *jobs=get(turn,"jobs");
+    int n=0;
+    for (int i=0; i<count(jobs); ++i) {
+        Json *job=at(jobs,i);
+        if (num(job,"ended")) ++n;
+        Json *children=get(job,"children");
+        for (int j=0; j<count(children); ++j)
+            if (num(at(children,j),"ended")) ++n;
+    }
+    return n;
+}
+
+static const char *strip_activity_time(const char *ev) {
+    if (!ev) return "";
+    if (strlen(ev)>=10 && ev[2]==':' && ev[5]==':' && ev[8]==' ' && ev[9]==' ')
+        return ev+10;
+    return ev;
+}
+
+static int activity_color(const char *ev, bool latest) {
+    if (!latest) return DIM;
+    const char *body=strip_activity_time(ev);
+    if (g_str_has_prefix(body,"? ") || g_str_has_prefix(body,"◎ ")) return GOLD;
+    if (g_str_has_prefix(body,"× ")) return RED;
+    if (g_str_has_prefix(body,"✓ ")) return GREEN;
+    return BLUE;
+}
+
+static void append_job_progress(Json *job, int turn_index, GArray *lines, int width, int depth) {
+    const char *st=str(job,"status");
+    bool ended=num(job,"ended")!=0;
+    time_t started=num(job,"started");
+    time_t end=num(job,"ended");
+    int secs=started ? (int)MAX(0,(end ? end : time(NULL))-started) : 0;
+    const char *glyph=eq(st,"done") ? "✓"
+                    : (eq(st,"failed") || eq(st,"stopped")) ? "×"
+                    : eq(st,"approval") ? "?"
+                    : !started ? "·" : "▶";
+    int fg=eq(st,"done") ? GREEN
+         : (eq(st,"failed") || eq(st,"stopped")) ? RED
+         : eq(st,"approval") ? (GOLD|A_BOLD)
+         : !started ? DIM : BLUE;
+    const char *prefix=depth>0 ? "↳ " : "";
+    const char *prov=str(job,"provider");
+    const char *title=str(job,"title");
+    Json *events=get(job,"activity");
+    const char *raw_ev=count(events) ? json_object_get_string(at(events,count(events)-1)) : NULL;
+    const char *ev=strip_activity_time(raw_ev);
+    g_autofree char *line=NULL;
+    if (ended) {
+        if (eq(st,"done"))
+            line=g_strdup_printf("%s%s @%s · %s  (%ds)",prefix,glyph,prov,title,secs);
+        else
+            line=g_strdup_printf("%s%s @%s · %s  (%ds)  %s",prefix,glyph,prov,title,secs,st);
+    } else if (!started) {
+        line=g_strdup_printf("%s%s @%s · %s  queued",prefix,glyph,prov,title);
+    } else if (eq(st,"approval")) {
+        line=g_strdup_printf("%s%s @%s · %s  (%ds)  waiting for approval",prefix,glyph,prov,title,secs);
+    } else if (*ev) {
+        line=g_strdup_printf("%s%s @%s · %s  (%ds)  %s",prefix,glyph,prov,title,secs,ev);
+    } else {
+        line=g_strdup_printf("%s%s @%s · %s  (%ds)  %s…",prefix,glyph,prov,title,secs,*st ? st : "working");
+    }
+    wrap_indexed(lines,width,fg,2+MIN(depth,2)*2,turn_index,line);
+    Json *children=get(job,"children");
+    for (int i=0; i<count(children); ++i)
+        append_job_progress(at(children,i),turn_index,lines,width,depth+1);
+}
+
+static void live_progress(Json *turn, int turn_index, GArray *lines, int width) {
+    Json *jobs=get(turn,"jobs");
+    int njobs=count(jobs);
+    if (njobs>0) {
+        int done_top=0;
+        for (int i=0; i<njobs; ++i)
+            if (eq(str(at(jobs,i),"status"),"done")) ++done_top;
+        int skip_done=done_top>4 ? done_top-4 : 0;
+        if (skip_done>0) {
+            g_autofree char *summary=g_strdup_printf("✓ %d earlier task%s completed",
+                                                     skip_done,skip_done==1 ? "" : "s");
+            wrap_indexed(lines,width,DIM,2,turn_index,summary);
+        }
+        int skipped=0;
+        for (int i=0; i<njobs; ++i) {
+            Json *job=at(jobs,i);
+            if (eq(str(job,"status"),"done") && skipped<skip_done) {
+                ++skipped;
+                continue;
+            }
+            append_job_progress(job,turn_index,lines,width,0);
+        }
+    }
+    Json *events=get(turn,"activity");
+    int nevents=count(events);
+    int keep=(njobs>0 && eq(str(turn,"status"),"working")) ? 2 : 4;
+    int start=MAX(0,nevents-keep);
+    for (int i=start; i<nevents; ++i) {
+        const char *ev=json_object_get_string(at(events,i));
+        if (!ev || !*ev) continue;
+        wrap_indexed(lines,width,activity_color(ev,i==nevents-1),2,turn_index,ev);
+    }
+    if (!njobs && !nevents) {
+        g_autofree char *wait=g_strdup_printf("… Starting @%s",str(turn,"lead"));
+        wrap_indexed(lines,width,DIM,2,turn_index,wait);
+    }
 }
 
 static const char *recent_activity(Json *node) {
@@ -515,16 +627,19 @@ static void conversation(App *a, int x, int w) {
             }
             if (*str(turn,"reply"))
                 wrap(lines,width,eq(str(turn,"status"),"failed")?RED:TEXT,2,str(turn,"reply"));
-            if (!num(turn,"ended")) {
-                const char *activity=recent_activity(turn);
-                if (activity) wrap(lines,width,DIM,2,activity);
-            }
+            if (!num(turn,"ended"))
+                live_progress(turn,i,lines,width);
             int jobs=task_count(turn);
+            int done_jobs=done_task_count(turn);
             if (jobs && eq(str(turn,"status"),"done")) xp+=10;
             if (jobs || !num(turn,"ended") || *str(turn,"handoff_from")) {
                 g_autofree char *summary=status(turn);
-                append(lines,status_color(turn),2,i,g_strdup_printf("%s   %d task%s  ›",
-                       summary,jobs,jobs==1?"":"s"));
+                if (jobs && !num(turn,"ended"))
+                    append(lines,status_color(turn),2,i,g_strdup_printf("%s   %d/%d task%s  ›",
+                           summary,done_jobs,jobs,jobs==1?"":"s"));
+                else
+                    append(lines,status_color(turn),2,i,g_strdup_printf("%s   %d task%s  ›",
+                           summary,jobs,jobs==1?"":"s"));
             }
         }
         if (num(a->state,"xp"))

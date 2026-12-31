@@ -175,7 +175,9 @@ class StreamTests(unittest.IsolatedAsyncioTestCase):
                 {"type": "text", "text": "reviewing"}]}},
             {"type": "result", "result": "good"},
         ])
-        self.assertEqual(["› Read · app.py"], actions)
+        self.assertEqual(["… Thinking", "› Read · app.py", "✎ Drafting response"], actions)
+        self.assertNotIn("hidden", " ".join(actions))
+        self.assertNotIn("reviewing", " ".join(actions))
         self.assertEqual("good", text)
         with self.assertRaisesRegex(ProviderError, "offline"):
             await self.stream([{"type": "result", "is_error": True, "result": "offline"}])
