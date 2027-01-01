@@ -815,7 +815,7 @@ static const char *help =
     "/permissions mode  ask, workspace, or auto tools\n"
     "/diff or /nvim     Inspect project changes\n"
     "↑ ↓ (in chat)      Move across multi-line drafts\n"
-    "Ctrl+N / Ctrl+O    Open or switch project\n"
+    "Ctrl+N / Ctrl+O    Open, create or switch project\n"
     "Type / ↑ ↓         Filter and select a project\n"
     "Tab                Browse subfolders in Open\n"
     "d                  Remove a project in Projects\n"
@@ -837,6 +837,10 @@ static char *option(App *a, int i) {
     Json *p=provider(a,i);
     if (a->dialog==DELETE_GLOBAL_TODO || a->dialog==DELETE_PROJECT_TODO) return g_strdup(i?"Delete":"Keep");
     if (a->dialog==REMOVE_PROJECT) return g_strdup(i?"Remove":"Keep");
+    if (a->dialog==CREATE_PROJECT) {
+        const char *choices[]={"Create & initialize Git","Create folder only","Cancel"};
+        return g_strdup(choices[CLAMP(i,0,2)]);
+    }
     if (a->dialog==QUEUE) {
         const char *msg = json_object_get_string(at(queue_items(a),i));
         g_autofree char *clean = single_line(msg ? msg : "");
@@ -921,7 +925,7 @@ static void draw_picker(App *a, int y, int left, int h, int width) {
     bool opening=a->dialog==OPEN, pal=a->dialog==PALETTE;
     fill(y+2,left-1,1,width+2,FIELD);
     editor(&a->field,y+2,left,1,width,true,
-           pal?"Filter slash commands…":opening?"Search or enter a directory":"Filter open projects");
+           pal?"Filter slash commands…":opening?"Search, enter path, or type a new project name":"Filter open projects");
     int n=options(a), area=h-7, first=MAX(0,a->choice-area+1);
     for (int i=first; i<n && i-first<area; ++i) {
         int row=y+4+i-first, bg=i==a->choice?SELECTED:SIDE;
@@ -941,9 +945,15 @@ static void draw_picker(App *a, int y, int left, int h, int width) {
         }
         int index=opening ? i : switch_index(a,i);
         Json *item=at(opening ? a->matches : get(a->state,"projects"),index);
+        bool create=opening && num(item,"create");
         bool marked=opening ? num(item,"open") : index==a->selected;
-        if (marked) put(row,left,1,GOLD,bg,"◆");
-        if (num(item,"git")) put(row,left+2,3,GREEN,bg,"git");
+        if (create) {
+            put(row,left,1,GREEN|A_BOLD,bg,"+");
+            put(row,left+2,3,GREEN,bg,"new");
+        } else {
+            if (marked) put(row,left,1,GOLD,bg,"◆");
+            if (num(item,"git")) put(row,left+2,3,GREEN,bg,"git");
+        }
         int offset=opening ? 6 : 2;
         int name_width=MIN((int)g_utf8_strlen(str(item,"name"),-1), (width-offset)/2);
         put(row,left+offset,name_width,TEXT|A_BOLD,bg,str(item,"name"));
@@ -962,7 +972,7 @@ static void draw_picker(App *a, int y, int left, int h, int width) {
     if (!n) put(y+4,left,width,DIM,SIDE,pal?"No matching commands":a->matches?"No matches":"Searching…");
     if (a->picker_error) put(y+h-3,left,width,RED,SIDE,a->picker_error);
     put(y+h-2,left,width,DIM,SIDE,pal?"↑ ↓ Move   Enter Run or fill   Esc Back":
-                                  opening?"↑ ↓ Move   Tab Browse   Enter Open   Esc Back":
+                                  opening?"↑ ↓ Move   Tab Browse   Enter Open / Create   Esc Back":
                                           "↑ ↓ Move   Enter Choose   Esc Back");
 }
 
@@ -971,7 +981,8 @@ static void draw_dialog(App *a, Json *request) {
                           "Quota handoffs","Swarm activity","Keyboard shortcuts","Brief replies",
                           "Add Today item","Edit Today item","Delete Today item?",
                           "Add project to-do","Edit project to-do","Delete project to-do?",
-                          "Remove project?","Queued messages","","Commands","Allow key"};
+                          "Remove project?","Queued messages","","Commands","Allow key",
+                          "Create project?"};
     bool picker=!request && (a->dialog==OPEN || a->dialog==SWITCH || a->dialog==PALETTE);
     bool panel=!request && a->dialog==PANEL;
     int w=MIN(COLS-4,panel?110:request || picker || a->dialog==DETAILS || a->dialog==SKILL || a->dialog==QUEUE?78:60);
@@ -1020,6 +1031,10 @@ static void draw_dialog(App *a, Json *request) {
         if (a->dialog==REMOVE_PROJECT) {
             Json *project=at(get(a->state,"projects"),a->project_row-count(global_todos(a)));
             label(y+2,left,width,TEXT,SIDE,"%s · Delete saved chat and to-dos",str(project,"name"));
+        }
+        if (a->dialog==CREATE_PROJECT) {
+            const char *disp=a->create_display && *a->create_display ? a->create_display : (a->create_path ? a->create_path : "");
+            label(y+2,left,width,TEXT,SIDE,"%s",disp);
         }
         int first=MAX(0,a->choice-area+1);
         for (int i=first; i<n && i-first<area; ++i) {

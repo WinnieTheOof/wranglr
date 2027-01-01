@@ -71,6 +71,7 @@ or repositories under `~` and common project directories like `~/Projects`,
 wranglr                     # reopen the most recent project (or current directory)
 wranglr ~/Projects/my-app   # open by path
 wranglr my-app              # fuzzy-jump to a saved or nearby project
+wranglr --new ~/Projects/x  # create directory (with git init; --no-git skips git) and open
 wranglr -l                  # list saved projects
 ```
 
@@ -79,10 +80,11 @@ with scripted responses is also available via `wranglr --demo`.
 
 ## Projects, Today and to-dos
 
-- **Fuzzy project switching**: Press **Ctrl+N** to open a project with live
-  fuzzy filtering across `~` and common project roots (**Tab** browses
-  subfolders). Press **Ctrl+O** to fuzzy-switch between saved projects. In the
-  Projects sidebar, press **d** to remove a saved project.
+- **Fuzzy project switching & creation**: Press **Ctrl+N** to open a project
+  with live fuzzy filtering across `~` and common project roots (**Tab** browses
+  subfolders), or type a new project name/path to create it natively (with
+  optional `git init`). Press **Ctrl+O** to fuzzy-switch between saved projects.
+  In the Projects sidebar, press **d** to remove a saved project.
 - **Global `TODAY` checklist**: The top of the left sidebar holds a personal
   `TODAY` list shared across all projects. Focus it with **Shift+Tab**, move
   with **j/k** or arrow keys, toggle with **Space**, edit with **e**, delete
@@ -206,7 +208,7 @@ depend on the model, matching context and cache lifetime.
 | ↑ ↓ (in chat) | Move across wrapped or multi-line drafts. |
 | ↑ ↓ or k j | Move through the focused sidebar or drawer. |
 | ← → or h l | Collapse or expand the selected branch. |
-| Ctrl+N / Ctrl+O | Fuzzy-open a directory (**Tab** browses subfolders) / fuzzy-switch saved project. |
+| Ctrl+N / Ctrl+O | Open or create a project (**Tab** browses subfolders) / fuzzy-switch saved project. |
 | d (in Projects) | Remove the selected project from the saved list. |
 | F6 | Toggle the bottom project to-do drawer. |
 | Ctrl+T | Chord menu: **t** project to-dos, **a** add project to-do, **g** add Today item, **h** Today helper, **q** message queue. |

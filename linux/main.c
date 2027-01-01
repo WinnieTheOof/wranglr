@@ -220,7 +220,7 @@ static void receive(App *a, Json *obj) {
             a->project_row = initial_row(a);
             a->project_todo_row = 0;
             a->ctrl_t_chord = false;
-            if (a->dialog != OPEN) a->dialog = NONE;
+            if (a->dialog != OPEN && a->dialog != CREATE_PROJECT) a->dialog = NONE;
         }
         if (a->dialog == SWITCH && count(projects) != count(get(prev,"projects"))) filter_projects(a);
         a->project_row = CLAMP(a->project_row, 0, left_rows(a)-1);
@@ -239,14 +239,18 @@ static void receive(App *a, Json *obj) {
         a->choice = CLAMP(a->choice, 0, MAX(0,count(a->matches)-1));
         if (a->pending_open) open_project(a);
     } else if (eq(event, "picker_error") || eq(event, "opened")) {
-        if (a->dialog != OPEN || num(obj,"id") < a->search_seq) return;
+        if ((a->dialog != OPEN && a->dialog != CREATE_PROJECT) || num(obj,"id") < a->search_seq) return;
         g_clear_pointer(&a->picker_error, g_free);
-        if (eq(event, "picker_error")) a->picker_error = g_strdup(str(obj,"text"));
-        else {
+        if (eq(event, "picker_error")) {
+            a->dialog = OPEN;
+            a->picker_error = g_strdup(str(obj,"text"));
+        } else {
             a->dialog = NONE;
             a->focus = CHAT;
             a->pending_open = false;
             g_clear_pointer(&a->matches, json_object_put);
+            g_clear_pointer(&a->create_path, g_free);
+            g_clear_pointer(&a->create_display, g_free);
         }
     } else if (eq(event, "sent")) {
         a->sending = false;
@@ -397,6 +401,6 @@ int main(int argc, char **argv) {
     g_array_free(a.palette_rows, TRUE);
     g_string_free(a.outbox,TRUE);
     g_string_free(a.field.text,TRUE); g_string_free(buf,TRUE);
-    g_free(a.skill); g_free(a.notice); g_free(a.picker_error);
+    g_free(a.skill); g_free(a.notice); g_free(a.picker_error); g_free(a.create_path); g_free(a.create_display);
     return failed || !WIFEXITED(status) || WEXITSTATUS(status);
 }

@@ -7,6 +7,7 @@ import tempfile
 from pathlib import Path
 
 from . import tailnet
+from .projects import create_project_directory
 from .providers import ProviderError, discover, run_cli
 from .state import Store
 from .usage import save_claude_status
@@ -135,6 +136,10 @@ def resolve_project(project: Path, store: Store) -> Path:
 def main(native=None, argv=None):
     parser = argparse.ArgumentParser(prog="wranglr", description="Wranglr · One orchestrator chat per project.")
     parser.add_argument("project", nargs="?", type=Path, help="directory or saved project name to open")
+    parser.add_argument("-n", "--new", action="store_true",
+                        help="create the project directory (with git init) if it does not exist")
+    parser.add_argument("--no-git", action="store_true",
+                        help="skip git init when creating a project with --new")
     parser.add_argument("--herdr", action="store_true", help="start or reattach to a persistent Herdr Core terminal")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--demo", action="store_true", help="open a simulated offline workspace")
@@ -145,12 +150,25 @@ def main(native=None, argv=None):
     mode.add_argument("--claude-status", action="store_true", help="read Claude status-line quota JSON from stdin")
     mode.add_argument("-l", "--list", action="store_true", help="list saved projects")
     args = parser.parse_args(argv)
+    if args.no_git and not args.new:
+        parser.error("--no-git requires --new")
+    if args.new:
+        if not args.project:
+            parser.error("--new requires a project path or name")
+        if args.demo or args.doctor or args.tailnet or args.claude_status or args.list:
+            parser.error("--new takes a project directory")
     if args.herdr:
         from .herdr import attach
         if args.doctor or args.tailnet or args.claude_status or args.list or (args.project and args.demo):
             parser.error("--herdr takes a project directory or --demo")
+        target = args.project
+        if args.new:
+            try:
+                target, _ = create_project_directory(args.project, init_git=not args.no_git, base=Path.cwd())
+            except ValueError as exc:
+                parser.error(str(exc))
         try:
-            return attach(args.project, args.demo, native is not None)
+            return attach(target, args.demo, native is not None)
         except (ValueError, KeyError, TypeError, OSError) as exc:
             parser.exit(1, f"Could not open Herdr session: {exc}\n")
     if args.tailnet:
@@ -210,8 +228,11 @@ def main(native=None, argv=None):
             return
         store = Store(state)
         try:
-            path = resolve_project(args.project, store) if args.project else None
-        except ProjectLookupError as exc:
+            if args.new:
+                path, _ = create_project_directory(args.project, init_git=not args.no_git, base=Path.cwd())
+            else:
+                path = resolve_project(args.project, store) if args.project else None
+        except (ProjectLookupError, ValueError) as exc:
             store.close()
             parser.error(str(exc))
         except BaseException:

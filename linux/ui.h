@@ -22,7 +22,7 @@ typedef enum { PROJECTS, CHAT, PROJECT_TODOS, SWARM } Column;
 typedef enum { NONE, OPEN, SWITCH, LEAD, SETTINGS, POLICY, DETAILS, HELP, SKILL,
                ADD_GLOBAL_TODO, EDIT_GLOBAL_TODO, DELETE_GLOBAL_TODO,
                ADD_PROJECT_TODO, EDIT_PROJECT_TODO, DELETE_PROJECT_TODO,
-               REMOVE_PROJECT, QUEUE, PANEL, PALETTE, ALLOW_KEY } Dialog;
+               REMOVE_PROJECT, QUEUE, PANEL, PALETTE, ALLOW_KEY, CREATE_PROJECT } Dialog;
 enum { TEXT=1, DIM, GOLD, GREEN, BLUE, RED, LILAC, COAL, BAR, SEND };
 enum { PASTE_START=KEY_MAX+5, PASTE_END, HIT_PROJECT, HIT_JOB, HIT_FOLD, HIT_SLOT, HIT_ROW, HIT_CHAT, HIT_TURN,
        HIT_GLOBAL_TODO, HIT_GLOBAL_EDIT, HIT_ADD_GLOBAL_TODO,
@@ -39,7 +39,7 @@ typedef struct {
     GArray *branches, *hits, *switch_rows, *palette_rows;
     GHashTable *folds;
     Editor field;
-    char *skill, *notice, *picker_error, *diff_file;
+    char *skill, *notice, *picker_error, *diff_file, *create_path, *create_display;
     GPid viewer;
     gint64 until;
     int fd, selected, project_row, project_todo_row, swarm_row, chat_scroll, tree_scroll;

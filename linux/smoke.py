@@ -811,8 +811,15 @@ while req := recv():
     workspace = root / "picker"
     first = workspace / "first"
     second = workspace / "Projects/bluejay-kitchen"
+    blocker = workspace / "not-a-dir"
     first.mkdir(parents=True)
     (second / ".git").mkdir(parents=True)
+    blocker.write_text("file")
+    picker_tools = workspace / "tools"
+    picker_tools.mkdir(exist_ok=True)
+    git_bin = shutil.which("git")
+    if git_bin and not (picker_tools / "git").exists():
+        (picker_tools / "git").symlink_to(git_bin)
     term = Terminal(str(first), root=workspace)
     term.expect("No tasks yet")
     term.send("first draft\x0e")
@@ -824,7 +831,7 @@ while req := recv():
     term.expect("bluejay-kitchen  ▾")
     term.send("second draft\x0e")
     term.expect("Open project")
-    term.send("~/missing-987654321\r")
+    term.send("~/not-a-dir\r")
     term.expect("Choose an existing project directory.")
     term.send("\x15frst")
     term.expect("~/first")
@@ -832,11 +839,45 @@ while req := recv():
     term.expect("first draft")
     print("OK · fuzzy discovery, opening and retry after an invalid directory")
 
+    # Native project creation from Ctrl+N: cancel leaves disk untouched; confirm creates + git init; folder-only skips git.
+    created_git = workspace / "nova-git-app"
+    created_plain = workspace / "Projects" / "plain-folder-app"
+    term.send("\x0e")
+    term.expect("Open project")
+    term.send("nova-git-app")
+    term.expect("new")
+    term.expect("nova-git-app")
+    term.send("\r")
+    term.expect("Create project?")
+    term.expect("Create & initialize Git")
+    term.expect("Create folder only")
+    # Esc returns to Open project without creating anything.
+    term.send("\x1b")
+    term.expect("Open project")
+    assert not created_git.exists()
+    # Enter -> Enter creates directory and initializes Git.
+    term.send("\r")
+    term.expect("Create project?")
+    term.send("\r")
+    term.expect("nova-git-app  ▾")
+    assert created_git.is_dir() and (not git_bin or (created_git / ".git").exists())
+    # Create folder only (without git init) at an explicit ~/Projects/... path.
+    term.send("\x0e")
+    term.expect("Open project")
+    term.send("~/Projects/plain-folder-app")
+    term.expect("plain-folder-app")
+    term.send("\r")
+    term.expect("Create project?")
+    term.send("j\r")
+    term.expect("plain-folder-app  ▾")
+    assert created_plain.is_dir() and not (created_plain / ".git").exists()
+    print("OK · native Ctrl+N project creation (cancel, git init, and folder-only)")
+
     term.send("\x0f")
     term.expect("Switch project")
     term.send("bljk\r")
     term.expect("second draft")
-    term.send("\x1b[Zkd")  # Focus Projects, move to first, remove it.
+    term.send("\x1b[Zkd")  # Focus Projects (selected=bluejay-kitchen at index 1), move up to first (index 0), remove it.
     term.expect("Remove project?")
     term.send("j\r")
     term.expect("bluejay-kitchen")  # Wait for sidebar to shift after removal.
@@ -854,5 +895,5 @@ while req := recv():
     env = dict(os.environ, HOME=str(workspace), XDG_STATE_HOME=str(workspace))
     for flag in ("-l", "--list"):
         listing = subprocess.check_output([sys.argv[1], flag], env=env, text=True)
-        assert len(listing.splitlines()) == 1 and "~/Projects/bluejay-kitchen" in listing, listing
+        assert "~/Projects/bluejay-kitchen" in listing and "~/nova-git-app" in listing and "~/Projects/plain-folder-app" in listing, listing
     print("OK · -l and --list")

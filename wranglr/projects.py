@@ -1,6 +1,8 @@
 """Discover project directories and rank them for the project picker."""
 
 import os
+import shutil
+import subprocess
 from collections import deque
 from collections.abc import Iterable, Iterator, Sequence
 from itertools import chain
@@ -118,6 +120,130 @@ def _entry(path: Path, opened: bool = False) -> dict:
             "git": is_git, "open": opened}
 
 
+def default_project_root(current: Path | None = None) -> Path:
+    if current is not None:
+        try:
+            resolved = current.expanduser().resolve(strict=False)
+            parent = resolved.parent
+            if parent != resolved and parent.is_dir():
+                return parent
+        except (OSError, RuntimeError, ValueError):
+            pass
+    home = Path.home()
+    for name in DEV_FOLDERS:
+        candidate = home / name
+        try:
+            if candidate.is_dir():
+                return candidate.resolve()
+        except OSError:
+            continue
+    return home
+
+
+def _expand_target_path(raw: str, current: Path | None = None, *, base: Path | None = None) -> Path | None:
+    cleaned = raw.strip()
+    if not cleaned or "\x00" in cleaned:
+        return None
+    if cleaned != "/":
+        cleaned = cleaned.rstrip("/")
+    if not cleaned or cleaned in ("~", ".", ".."):
+        return None
+    try:
+        if cleaned == "~" or cleaned.startswith("~/"):
+            candidate = Path.home() / Path(cleaned).relative_to("~")
+        elif cleaned.startswith("~"):
+            candidate = Path(cleaned).expanduser()
+            if str(candidate).startswith("~"):
+                return None
+        elif Path(cleaned).is_absolute():
+            candidate = Path(cleaned)
+        elif base is not None:
+            candidate = base / cleaned
+        else:
+            candidate = default_project_root(current) / cleaned
+        target = candidate.resolve(strict=False)
+    except (OSError, RuntimeError, ValueError):
+        return None
+    if target == target.parent or not target.name:
+        return None
+    return target
+
+
+def _nearest_existing(path: Path) -> Path | None:
+    cursor = path
+    while True:
+        try:
+            if cursor.exists() or cursor.is_symlink():
+                return cursor
+        except OSError:
+            return None
+        if cursor == cursor.parent:
+            return None
+        cursor = cursor.parent
+
+
+def resolve_new_project_path(query: str, current: Path | None = None, *,
+                             base: Path | None = None) -> Path | None:
+    target = _expand_target_path(query, current, base=base)
+    if target is None:
+        return None
+    try:
+        if target.exists() or target.is_symlink():
+            return None
+    except OSError:
+        return None
+    ancestor = _nearest_existing(target.parent)
+    if ancestor is not None:
+        try:
+            if not ancestor.is_dir():
+                return None
+        except OSError:
+            return None
+    return target
+
+
+def create_project_directory(path: Path, *, init_git: bool = True,
+                             base: Path | None = None) -> tuple[Path, bool]:
+    raw = str(path)
+    target = _expand_target_path(raw, base=base)
+    if target is None:
+        raise ValueError("Enter a valid project path.")
+    try:
+        if target.exists() or target.is_symlink():
+            if target.is_dir():
+                return target.resolve(), False
+            raise ValueError(f"Path exists and is not a directory: {shorten_path(target)}")
+    except OSError as exc:
+        raise ValueError(f"Invalid project path: {exc.strerror or exc}") from exc
+    ancestor = _nearest_existing(target.parent)
+    if ancestor is not None:
+        try:
+            if not ancestor.is_dir():
+                raise ValueError(f"Parent path is not a directory: {shorten_path(ancestor)}")
+        except OSError as exc:
+            raise ValueError(f"Invalid parent path: {exc.strerror or exc}") from exc
+    try:
+        target.mkdir(parents=True, exist_ok=True)
+        resolved = target.resolve()
+    except OSError as exc:
+        raise ValueError(f"Could not create directory: {exc.strerror or exc}") from exc
+
+    git_initialized = False
+    if init_git and not (resolved / ".git").exists():
+        git_bin = shutil.which("git")
+        if git_bin:
+            try:
+                proc = subprocess.run(
+                    [git_bin, "init"], cwd=resolved,
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    check=False, timeout=10,
+                )
+                git_initialized = proc.returncode == 0
+            except (OSError, subprocess.SubprocessError):
+                git_initialized = False
+    return resolved, git_initialized
+
+
 def _children(parent: Path, *, discover: bool = False) -> Iterator[Path]:
     try:
         with os.scandir(parent) as entries:
@@ -191,7 +317,7 @@ def _browse(query: str, current: Path | None) -> dict[Path, int]:
 
 
 def search_projects(query: str, candidates: Sequence[dict], current: Path | None = None,
-                    limit: int = 30) -> list[dict]:
+                    limit: int = 30, *, include_create: bool = False) -> list[dict]:
     if limit <= 0:
         return []
     query = query.strip()
@@ -236,4 +362,19 @@ def search_projects(query: str, candidates: Sequence[dict], current: Path | None
         if score is not None:
             ranked.append((0, score + 8 * item["git"], item))
     ranked.sort(key=lambda result: result[:2], reverse=True)
-    return [item for _, _, item in ranked[:limit]]
+    results = [item for _, _, item in ranked[:limit]]
+    if include_create and exact is None:
+        target = resolve_new_project_path(query, current)
+        if target is not None and all(item["path"] != str(target) for item in results):
+            create_item = {
+                "path": str(target),
+                "name": target.name,
+                "display": shorten_path(target),
+                "git": False,
+                "open": False,
+                "create": True,
+            }
+            if len(results) >= limit:
+                results = results[:limit - 1]
+            results.append(create_item)
+    return results

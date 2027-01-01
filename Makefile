@@ -24,7 +24,7 @@ install: build/wranglr
 
 test: build/wranglr
 	python3 -m unittest tests.test_engine tests.test_providers tests.test_sessions tests.test_hierarchy tests.test_projects tests.test_cli \
-	    tests.test_diffview tests.test_economics tests.test_specialists tests.test_repo_config tests.test_checkpoints_and_worktrees tests.test_tailnet tests.test_local_models tests.test_workflow.WorkflowEngineTests \
+	    tests.test_diffview tests.test_economics tests.test_specialists tests.test_repo_config tests.test_checkpoints_and_worktrees tests.test_tailnet tests.test_local_models tests.test_vim tests.test_workflow.WorkflowEngineTests \
 	    tests.test_usage.UsageTests tests.test_usage.RoutingTests \
 	    tests.test_todos.ProjectStateTests tests.test_worktrees tests.test_herdr
 	python3 linux/smoke.py ./build/wranglr

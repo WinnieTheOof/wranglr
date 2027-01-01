@@ -321,6 +321,40 @@ class CLITests(unittest.TestCase):
         self.assertEqual(code, 0, err)
         attach.assert_called_once_with(literal_dir, False, True)
 
+    def test_new_project_cli_flags(self):
+        seen = []
+        code, _, err = self._run_cli(["--new", "brand-new"], native=lambda s, p, path, u: seen.append(path))
+        self.assertEqual(code, 0, err)
+        expected = (self.cwd / "brand-new").resolve()
+        self.assertEqual([expected], seen)
+        self.assertTrue(expected.is_dir())
+        self.assertTrue((expected / ".git").exists())
+
+        seen.clear()
+        code, _, err = self._run_cli(
+            ["-n", "~/Projects/no-git-app", "--no-git"],
+            native=lambda s, p, path, u: seen.append(path),
+        )
+        self.assertEqual(code, 0, err)
+        expected_plain = (self.home / "Projects" / "no-git-app").resolve()
+        self.assertEqual([expected_plain], seen)
+        self.assertTrue(expected_plain.is_dir())
+        self.assertFalse((expected_plain / ".git").exists())
+
+        # Validation errors for invalid combinations and blocking files.
+        blocker = self.cwd / "existing-file"
+        blocker.write_text("file")
+        for argv in (
+            ["--new"],
+            ["--no-git", "some-app"],
+            ["--new", "--demo", "some-app"],
+            ["--new", "--list", "some-app"],
+            ["--new", str(blocker)],
+        ):
+            code, _, err = self._run_cli(argv, native=lambda *a: self.fail("should not launch"))
+            self.assertNotEqual(code, 0, f"expected failure for {argv}")
+            self.assertTrue(err)
+
 
 if __name__ == "__main__":
     unittest.main()

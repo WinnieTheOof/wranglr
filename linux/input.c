@@ -169,15 +169,26 @@ void open_project(App *a) {
     a->pending_open = !a->matches;
     if (a->pending_open) return;
     Json *match = at(a->matches,a->choice);
+    if (match && num(match,"create")) {
+        g_free(a->create_path);
+        g_free(a->create_display);
+        a->create_path = g_strdup(str(match,"path"));
+        a->create_display = g_strdup(str(match,"display"));
+        a->dialog = CREATE_PROJECT;
+        a->choice = 0;
+        return;
+    }
     command(a,"open",match ? str(match,"path") : a->field.text->str,a->search_seq);
 }
 
 static void show(App *a, Dialog dialog) {
     a->ctrl_t_chord = false;
     if (a->dialog == PANEL) g_clear_pointer(&a->panel,json_object_put);
-    if (a->dialog == OPEN) {
+    if (a->dialog == OPEN || a->dialog == CREATE_PROJECT) {
         g_clear_pointer(&a->matches,json_object_put);
         g_clear_pointer(&a->picker_error,g_free);
+        g_clear_pointer(&a->create_path,g_free);
+        g_clear_pointer(&a->create_display,g_free);
         a->pending_open = false;
     }
     a->dialog = dialog;
@@ -285,6 +296,7 @@ int options(App *a) {
     case SETTINGS: return 10;
     case ALLOW_KEY: return ALLOW_KEY_COUNT;
     case DELETE_GLOBAL_TODO: case DELETE_PROJECT_TODO: case REMOVE_PROJECT: return 2;
+    case CREATE_PROJECT: return 3;
     case QUEUE: return count(queue_items(a));
     case POLICY: return 3+a->providers->len;
     default: return 0;
@@ -367,6 +379,14 @@ static void choose(App *a) {
         command(a,"queue.run",NULL,0);
         break;
     case OPEN: open_project(a); return;
+    case CREATE_PROJECT:
+        if (i == 0 || i == 1) {
+            command(a,"create",a->create_path,i == 0 ? 1 : 0);
+            return;
+        }
+        a->dialog = OPEN;
+        a->choice = CLAMP(a->choice, 0, MAX(0, count(a->matches)-1));
+        return;
     case SWITCH:
         if (i == options(a)-1) show(a,OPEN);
         else select_project(a,switch_index(a,i));
@@ -590,6 +610,11 @@ void input(App *a, wint_t key, bool special) {
         return;
     }
     if (k == 27) {
+        if (a->dialog == CREATE_PROJECT) {
+            a->dialog = OPEN;
+            a->choice = CLAMP(a->choice, 0, MAX(0, count(a->matches)-1));
+            return;
+        }
         if (a->dialog == DETAILS) command(a,"cancel_ask",NULL,0);
         if (a->dialog) show(a,NONE);
         else a->focus=CHAT;

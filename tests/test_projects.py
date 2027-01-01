@@ -6,9 +6,12 @@ from pathlib import Path
 from unittest.mock import patch
 
 from wranglr.projects import (
+    create_project_directory,
+    default_project_root,
     discover_projects,
     fuzzy_score,
     resolve_directory,
+    resolve_new_project_path,
     search_projects,
     shorten_path,
 )
@@ -190,6 +193,73 @@ class DirectoryTests(unittest.TestCase):
         self.assertTrue(matches[0]["open"])
         self.assertEqual(str(hidden), search_projects("~/.pri", [])[0]["path"])
         self.assertNotIn(str(hidden), [p["path"] for p in search_projects("~/", [])])
+
+    def test_resolve_new_project_path_and_default_root(self):
+        self.assertEqual(self.current.parent, default_project_root(self.current))
+        projects_dir = self.mkdir("home/Projects")
+        self.assertEqual(projects_dir, default_project_root(None))
+
+        # Bare name uses current.parent; explicit paths resolve directly.
+        self.assertEqual(self.current.parent / "fresh-app",
+                         resolve_new_project_path("fresh-app", self.current))
+        self.assertEqual(projects_dir / "new-tool",
+                         resolve_new_project_path("~/Projects/new-tool/", self.current))
+        self.assertEqual(self.root / "abs-proj",
+                         resolve_new_project_path(str(self.root / "abs-proj"), self.current))
+
+        # Existing dirs, files, children of files, and invalid names are rejected.
+        blocker = self.home / "blocker"
+        blocker.write_text("file")
+        for query in ("", "  ", ".", "..", "~", "/", "current", "~/blocker", "~/blocker/sub", "bad\x00name"):
+            with self.subTest(query=query):
+                self.assertIsNone(resolve_new_project_path(query, self.current))
+
+    def test_search_projects_include_create_option(self):
+        repo = self.mkdir("work/app-existing")
+        (self.home / "afile").write_text("x")
+        candidates = discover_projects(self.current)
+
+        # Non-existent query appends create candidate after existing fuzzy matches.
+        results = search_projects("app", candidates, self.current, include_create=True)
+        self.assertEqual(str(repo), results[0]["path"])
+        self.assertTrue(results[-1].get("create"))
+        self.assertEqual(str(self.current.parent / "app"), results[-1]["path"])
+
+        # Exact existing path or file path does not offer create.
+        exact_results = search_projects("./app-existing", candidates, self.current, include_create=True)
+        self.assertFalse(any(item.get("create") for item in exact_results))
+        file_results = search_projects("~/afile", candidates, self.current, include_create=True)
+        self.assertEqual([], file_results)
+        # Empty query does not offer create.
+        self.assertFalse(any(item.get("create") for item in search_projects("", candidates, self.current, include_create=True)))
+
+    def test_create_project_directory_with_and_without_git(self):
+        with_git = self.home / "Projects" / "alpha-new"
+        created, git_ok = create_project_directory(with_git, init_git=True)
+        self.assertEqual(with_git.resolve(), created)
+        self.assertTrue(created.is_dir())
+        if git_ok:
+            self.assertTrue((created / ".git").exists())
+
+        # Re-running on an existing directory is idempotent and does not re-init.
+        same, git_again = create_project_directory(with_git, init_git=True)
+        self.assertEqual(created, same)
+        self.assertFalse(git_again)
+
+        # Folder-only skips git init.
+        plain = self.home / "Projects" / "plain-new"
+        created_plain, plain_git = create_project_directory(plain, init_git=False)
+        self.assertEqual(plain.resolve(), created_plain)
+        self.assertFalse(plain_git)
+        self.assertFalse((created_plain / ".git").exists())
+
+        # Rejects existing file and child of file.
+        blocker = self.home / "file.txt"
+        blocker.write_text("hi")
+        with self.assertRaises(ValueError):
+            create_project_directory(blocker)
+        with self.assertRaises(ValueError):
+            create_project_directory(blocker / "nested")
 
 
 class RemoveProjectTests(unittest.TestCase):

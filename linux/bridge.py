@@ -13,7 +13,9 @@ from wranglr.__main__ import main
 from wranglr.control import COMMANDS, Controller, complete_command
 from wranglr.demo import simulate
 from wranglr.engine import Engine, MAX_BATCH, SKILL
-from wranglr.projects import discover_projects, resolve_directory, search_projects, shorten_path
+from wranglr.projects import (
+    create_project_directory, discover_projects, resolve_directory, search_projects, shorten_path,
+)
 from wranglr.providers import ProviderError, run_cli, short_model
 from wranglr import repo_config
 from wranglr.state import Project, Turn, allow_key_label, normalize_allow_key
@@ -86,7 +88,8 @@ class Session:
                 if seq != self.search_id:
                     continue
             matches = await asyncio.to_thread(search_projects, query, self.candidates,
-                                              current=current, limit=30)
+                                              current=current, limit=30,
+                                              include_create=not self.demo)
             if seq == self.search_id:
                 emit(event="matches", id=seq, items=matches)
 
@@ -248,6 +251,20 @@ class Session:
                 return
             self.select(path)
             emit(event="opened", id=data.get("id", 0))
+        elif op == "create":
+            if self.demo:
+                emit(event="picker_error", id=self.search_id, text="Project creation is disabled in demo mode.")
+                return
+            init_git = bool(data.get("id", 1))
+            try:
+                path, git_ok = create_project_directory(Path(arg), init_git=init_git)
+            except ValueError as exc:
+                emit(event="picker_error", id=self.search_id, text=str(exc))
+                return
+            self.select(path)
+            emit(event="opened", id=self.search_id)
+            label = "Created & initialized Git" if git_ok else "Created project"
+            emit(event="notice", text=f"{label} · {shorten_path(path)}")
         elif op == "remove_project":
             index = data["id"]
             if len(self.projects) <= 1:

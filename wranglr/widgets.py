@@ -17,7 +17,8 @@ from textual.widgets.option_list import Option
 
 from .acp import PermissionRequest
 from .projects import (
-    discover_projects, fuzzy_score, resolve_directory, search_projects, shorten_path,
+    create_project_directory, discover_projects, fuzzy_score, resolve_directory, search_projects,
+    shorten_path,
 )
 from .providers import ProviderError, short_model
 from .state import (
@@ -452,10 +453,11 @@ class ProjectSwitcher(Dialog):
 
 
 class AddProject(Dialog):
-    def __init__(self, current: Path, known: Iterable[Path] = ()):
+    def __init__(self, current: Path, known: Iterable[Path] = (), *, allow_create: bool = True):
         super().__init__()
         self.current = current
         self.known = tuple(known)
+        self.allow_create = allow_create
         self.candidates = self._seed_candidates()
         self.matches: list[dict] = []
         self._last_query: str | None = None
@@ -493,10 +495,10 @@ class AddProject(Dialog):
     def compose(self) -> ComposeResult:
         with Vertical(classes="dialog wide fuzzy-dialog"):
             yield Static("Open project", classes="heading")
-            yield Input("", placeholder="Search projects or enter path…", select_on_focus=False)
+            yield Input("", placeholder="Search projects, enter path, or type a new name…", select_on_focus=False)
             yield FilterOptions(id="project-options")
             yield Static("", id="path-note", markup=False)
-            yield Static("↑↓  Select    Tab  Complete    Enter  Open    Esc  Back", classes="keys")
+            yield Static("↑↓  Select    Tab  Complete    Enter  Open / Create    Esc  Back", classes="keys")
 
     def on_mount(self) -> None:
         self.refresh_matches("")
@@ -521,6 +523,12 @@ class AddProject(Dialog):
 
     @staticmethod
     def _format_candidate(item: dict) -> Text:
+        if item.get("create"):
+            line = Text.assemble(("+ ", MINT), (item["name"], "bold " + PAPER))
+            line.append("  ")
+            line.append("new", MINT)
+            line.append("   " + item["display"], MUTED)
+            return line
         glyph, color = ("◆ ", PEACH) if item.get("open") else ("◇ ", DIM)
         line = Text.assemble((glyph, color), (item["name"], "bold " + PAPER))
         tags = []
@@ -564,7 +572,8 @@ class AddProject(Dialog):
         previous = None
         if self.matches and options.highlighted is not None and 0 <= options.highlighted < len(self.matches):
             previous = self.matches[options.highlighted]["path"]
-        self.matches = search_projects(query, self.candidates, current=self.current, limit=30)
+        self.matches = search_projects(query, self.candidates, current=self.current,
+                                       limit=30, include_create=self.allow_create)
         self._last_query = query
         options.clear_options()
         if self.matches:
@@ -619,6 +628,32 @@ class AddProject(Dialog):
             else:
                 self._show_error("No matching folder.")
 
+    def _confirm_create(self, item: dict) -> None:
+        options = [
+            Option("Create & initialize Git"),
+            Option("Create folder only"),
+            Option("Cancel"),
+        ]
+
+        def finish(choice: int | None) -> None:
+            if choice in (0, 1):
+                try:
+                    path, git_ok = create_project_directory(Path(item["path"]), init_git=(choice == 0))
+                except ValueError as exc:
+                    self._show_error(str(exc))
+                    self.query_one(Input).focus()
+                    return
+                label = "Created & initialized Git" if git_ok else "Created project"
+                self.app.notify(f"{label} · {shorten_path(path)}")
+                self.dismiss(path)
+                return
+            self.query_one(Input).focus()
+
+        self.app.push_screen(
+            Picker("Create project?", options, 0, f"Directory: {item['display']}"),
+            finish,
+        )
+
     @on(Input.Submitted)
     def open(self, event: Input.Submitted) -> None:
         value = event.value
@@ -627,7 +662,11 @@ class AddProject(Dialog):
         options = self.query_one(OptionList)
         idx = options.highlighted
         if self.matches and idx is not None and 0 <= idx < len(self.matches):
-            path = resolve_directory(self.matches[idx]["path"], self.current)
+            item = self.matches[idx]
+            if item.get("create"):
+                self._confirm_create(item)
+                return
+            path = resolve_directory(item["path"], self.current)
             if path is not None:
                 self.dismiss(path)
                 return
@@ -641,7 +680,11 @@ class AddProject(Dialog):
     def choose_option(self, event: OptionList.OptionSelected) -> None:
         idx = event.option_index
         if 0 <= idx < len(self.matches):
-            path = resolve_directory(self.matches[idx]["path"], self.current)
+            item = self.matches[idx]
+            if item.get("create"):
+                self._confirm_create(item)
+                return
+            path = resolve_directory(item["path"], self.current)
             if path is not None:
                 self.dismiss(path)
                 return

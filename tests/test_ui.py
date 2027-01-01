@@ -253,16 +253,32 @@ class InterfaceTests(unittest.IsolatedAsyncioTestCase):
                     await pilot.press("enter")
                     self.assertEqual(nested, app.current.path)
 
+                    # Existing regular file cannot be opened or created.
+                    blocker = root / "not-a-dir"
+                    blocker.write_text("file")
                     await pilot.press("ctrl+n")
                     await pilot.pause()
-                    app.screen.query_one(Input).value = str(root / "does-not-exist")
+                    app.screen.query_one(Input).value = str(blocker)
                     await pilot.press("enter")
                     self.assertIsInstance(app.screen, AddProject)
                     note = app.screen.query_one("#path-note")
                     self.assertTrue(note.has_class("error"))
                     self.assertIn("existing directory", str(note.content).lower())
+
+                    # Typing a new path offers + new with a confirmation picker (Esc cancels, Enter creates).
+                    brand_new = root / "brand-new-app"
+                    app.screen.query_one(Input).value = str(brand_new)
+                    await pilot.pause()
+                    await pilot.press("enter")
+                    self.assertIsInstance(app.screen, Picker)
                     await pilot.press("escape")
-                    self.assertNotIsInstance(app.screen, AddProject)
+                    self.assertIsInstance(app.screen, AddProject)
+                    self.assertFalse(brand_new.exists())
+                    await pilot.press("enter")
+                    self.assertIsInstance(app.screen, Picker)
+                    await pilot.press("enter")
+                    self.assertTrue(brand_new.is_dir())
+                    self.assertEqual(brand_new, app.current.path)
 
     async def test_fuzzy_project_switcher_ctrl_o(self):
         app = demo_app()

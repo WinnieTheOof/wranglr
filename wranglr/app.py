@@ -867,7 +867,10 @@ class Wranglr(App):
         def choose(path):
             if path:
                 self.select(self.project(path))
-        self.push_screen(AddProject(self.current.path, [p.path for p in self.projects]), choose)
+        self.push_screen(
+            AddProject(self.current.path, [p.path for p in self.projects], allow_create=not self.demo),
+            choose,
+        )
 
     def remove_project(self, project: Project):
         if project not in self.projects:
@@ -1006,7 +1009,7 @@ class Wranglr(App):
             (f"{allow_key_label(self.allow_key)} / ^A / Esc", "Allow once, session, or decline (F4 → Allow key)"),
             ("Vim mode (F4)", "Optional Normal/Insert editing in chatbox (Esc, hjkl, w/b/e, d/c/u)"),
             ("F5", "Refresh 5h / 7d remaining. — means unknown."),
-            ("Ctrl+O / N", "Switch / open project"), ("Ctrl+P", "Choose orchestrator"),
+            ("Ctrl+O / N", "Switch / open or create project"), ("Ctrl+P", "Choose orchestrator"),
             ("Ctrl+T t / ^T", "Toggle bottom project to-do drawer"),
             ("Ctrl+T a / g", "Add project to-do / add global Today item"),
             ("Ctrl+T h / q", "Draft Today helper prompt / open queued messages"),
