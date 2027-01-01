@@ -70,9 +70,11 @@ class Job:
     messages: list[dict[str, str]] = field(default_factory=list)
     worktree: str = ""
     model: str = ""
+    requested_model: str = ""
     worker_name: str = ""
     specialist: str = ""
     calls: list[dict] = field(default_factory=list)
+    report_file: str = ""
 
     @classmethod
     def load(cls, data: dict) -> "Job":
@@ -80,6 +82,8 @@ class Job:
         values = {k: v for k, v in data.items() if k in allowed}
         values["children"] = [cls.load(child) for child in values.get("children", [])]
         values["model"] = values.get("model") or ""
+        values["requested_model"] = values.get("requested_model") or ""
+        values["report_file"] = values.get("report_file") or ""
         return cls(**values)
 
 

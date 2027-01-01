@@ -6,6 +6,7 @@ import sys
 import tempfile
 from pathlib import Path
 
+from . import tailnet
 from .providers import ProviderError, discover, run_cli
 from .state import Store
 from .usage import save_claude_status
@@ -18,8 +19,8 @@ def data_dir(root: Path, filename: str) -> Path:
 
 
 async def check_provider(provider):
-    if not provider.command:
-        raise ProviderError(f"{provider.label} unavailable. Check your PATH.")
+    if not provider.installed:
+        raise ProviderError(f"{provider.label} unavailable. Check your PATH or providers.toml.")
     with tempfile.TemporaryDirectory() as workdir:
         try:
             async with asyncio.timeout(60):
@@ -138,18 +139,29 @@ def main(native=None, argv=None):
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--demo", action="store_true", help="open a simulated offline workspace")
     mode.add_argument("--doctor", nargs="?", const="all", metavar="PROVIDER",
-                      help="list provider executables, or specify an ID to send one small diagnostic prompt")
+                      help="list provider executables/endpoints, or specify an ID to send one small diagnostic prompt")
+    mode.add_argument("--tailnet", action="store_true",
+                      help="scan online Tailscale peers for local OpenAI/Ollama inference servers")
     mode.add_argument("--claude-status", action="store_true", help="read Claude status-line quota JSON from stdin")
     mode.add_argument("-l", "--list", action="store_true", help="list saved projects")
     args = parser.parse_args(argv)
     if args.herdr:
         from .herdr import attach
-        if args.doctor or args.claude_status or args.list or (args.project and args.demo):
+        if args.doctor or args.tailnet or args.claude_status or args.list or (args.project and args.demo):
             parser.error("--herdr takes a project directory or --demo")
         try:
             return attach(args.project, args.demo, native is not None)
         except (ValueError, KeyError, TypeError, OSError) as exc:
             parser.exit(1, f"Could not open Herdr session: {exc}\n")
+    if args.tailnet:
+        if args.project:
+            parser.error("--tailnet does not take a project argument")
+        try:
+            peers, endpoints = tailnet.scan()
+        except ValueError as exc:
+            parser.exit(1, f"{exc}\n")
+        print(tailnet.describe_scan(peers, endpoints))
+        return
     state = data_dir(Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state"), "chat.sqlite3")
     if args.claude_status:
         save_claude_status(state, json.load(sys.stdin))
@@ -193,7 +205,8 @@ def main(native=None, argv=None):
             return
         if args.doctor:
             for name, provider in providers.items():
-                print(f"{name:15} {provider.command[0] if provider.command else 'unavailable'}")
+                target = provider.endpoint or (provider.command[0] if provider.command else "unavailable")
+                print(f"{name:15} {target}")
             return
         store = Store(state)
         try:

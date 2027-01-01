@@ -14,7 +14,7 @@ from wranglr.projects import shorten_path
 from wranglr.providers import Provider
 from wranglr.state import Store
 from wranglr.widgets import (
-    AddProject, Approval, Details, JobView, Picker, ProjectSwitcher, QueueDialog,
+    AddProject, Approval, CommandPalette, Details, JobView, Picker, ProjectSwitcher, QueueDialog,
 )
 
 PLAN = json.dumps({"tasks": [{"provider": "claude", "title": "Review", "task": "Check docs"}]})
@@ -494,3 +494,188 @@ class InterfaceTests(unittest.IsolatedAsyncioTestCase):
 
             gate3.set()
             await pilot.pause()
+
+    async def test_vim_mode_f4_persistence_badge_and_guide(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = Path(tmp) / "store"
+            proj_dir = Path(tmp) / "proj"
+            proj_dir.mkdir()
+            providers = {k: Provider(k.capitalize(), ("fake",)) for k in ("codex", "claude")}
+
+            app = Wranglr(Store(data_dir), providers, path=proj_dir, runner=AsyncMock())
+            self.addCleanup(app.store.close)
+            async with app.run_test(size=(128, 36)) as pilot, asyncio.timeout(8):
+                self.assertFalse(app.vim_mode)
+                self.assertFalse(app.store.setting("vim", False))
+                self.assertFalse(app.query_one("#vim-mode").display)
+
+                # Toggle Vim mode on via F4 Settings (index 9, at the end).
+                await pilot.press("f4")
+                self.assertIsInstance(app.screen, Picker)
+                options = app.screen.query_one(OptionList)
+                self.assertEqual(10, options.option_count)
+                self.assertIn("Vim mode", str(options.get_option_at_index(9).prompt))
+                await pilot.press(*(["down"] * 9), "enter")
+                self.assertTrue(app.vim_mode)
+                self.assertTrue(app.store.setting("vim", False))
+                self.assertTrue(app.query_one("#vim-mode").display)
+                self.assertIn("INSERT", str(app.query_one("#vim-mode").content))
+
+                # Click badge to toggle between Insert and Normal mode.
+                await pilot.click("#vim-mode")
+                self.assertEqual("normal", app.editor.vim.mode)
+                self.assertTrue(app.query_one("#compose").has_class("vim-normal"))
+                self.assertIn("NORMAL", str(app.query_one("#vim-mode").content))
+                await pilot.click("#vim-mode")
+                self.assertEqual("insert", app.editor.vim.mode)
+                self.assertFalse(app.query_one("#compose").has_class("vim-normal"))
+
+                # Guide mentions Vim mode.
+                await pilot.press("f1")
+                self.assertIsInstance(app.screen, Details)
+                self.assertIn("Vim mode", str(app.screen.body))
+                await pilot.press("escape")
+
+            # Re-open app against the same Store: Vim mode persists enabled.
+            reloaded = Wranglr(Store(data_dir), providers, path=proj_dir, runner=AsyncMock())
+            self.addCleanup(reloaded.store.close)
+            async with reloaded.run_test(size=(128, 36)) as pilot, asyncio.timeout(8):
+                self.assertTrue(reloaded.vim_mode)
+                self.assertTrue(reloaded.editor.vim.enabled)
+                self.assertTrue(reloaded.query_one("#vim-mode").display)
+
+    async def test_vim_mode_motions_insert_entries_and_resets(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            first_dir = root / "first"
+            second_dir = root / "second"
+            first_dir.mkdir()
+            second_dir.mkdir()
+            app = self.make_app(AsyncMock(return_value="Done."), path=first_dir)
+            second = app.project(second_dir)
+            app.store.configure("vim", True)
+            app.vim_mode = True
+            async with app.run_test(size=(128, 36)) as pilot, asyncio.timeout(20):
+                app.editor.set_vim_enabled(True)
+                app.editor.load_text("  alpha beta gamma\nsecond line")
+                app.editor.move_cursor((0, 7))
+                await pilot.press("escape")
+                self.assertEqual("normal", app.editor.vim.mode)
+                self.assertEqual((0, 6), app.editor.cursor_location)
+                self.assertTrue(app.query_one("#compose").has_class("vim-normal"))
+
+                # Motions: 0, ^, 2w, b, e, $, G, gg.
+                await pilot.press("0")
+                self.assertEqual((0, 0), app.editor.cursor_location)
+                await pilot.press("^")
+                self.assertEqual((0, 2), app.editor.cursor_location)
+                await pilot.press("2", "w")
+                self.assertEqual((0, 13), app.editor.cursor_location)
+                await pilot.press("b")
+                self.assertEqual((0, 8), app.editor.cursor_location)
+                await pilot.press("e")
+                self.assertEqual((0, 11), app.editor.cursor_location)
+                await pilot.press("$")
+                self.assertEqual((0, 17), app.editor.cursor_location)
+                await pilot.press("G")
+                self.assertEqual((1, 0), app.editor.cursor_location)
+                await pilot.press("g", "g")
+                self.assertEqual((0, 2), app.editor.cursor_location)
+
+                # Unrecognized printable key is consumed (no text insertion) and pending badge works.
+                await pilot.press("2", "d")
+                self.assertIn("NORMAL 2d", str(app.query_one("#vim-mode").content))
+                await pilot.press("escape")
+                self.assertEqual("NORMAL", app.editor.vim.status_label)
+                await pilot.press("z")
+                self.assertEqual("  alpha beta gamma\nsecond line", app.editor.text)
+
+                # Insert entries: i, I, a, A, o, O.
+                await pilot.press("i", "X", "escape")
+                self.assertTrue(app.editor.text.startswith("  Xalpha"))
+                await pilot.press("I", "Y", "escape")
+                self.assertTrue(app.editor.text.startswith("  YXalpha"))
+                await pilot.press("a", "Z", "escape")
+                self.assertTrue(app.editor.text.startswith("  YZ"))
+                await pilot.press("A", "!", "escape")
+                self.assertTrue(app.editor.text.splitlines()[0].endswith("gamma!"))
+                await pilot.press("o", "m", "escape")
+                self.assertEqual("m", app.editor.text.splitlines()[1])
+                await pilot.press("O", "a", "escape")
+                self.assertEqual("a", app.editor.text.splitlines()[1])
+
+                # select() resets to Insert mode.
+                self.assertEqual("normal", app.editor.vim.mode)
+                app.select(second)
+                await pilot.pause()
+                self.assertEqual("insert", app.editor.vim.mode)
+                self.assertFalse(app.query_one("#compose").has_class("vim-normal"))
+
+                # submit() from Normal mode sends and resets to Insert mode.
+                app.editor.load_text("hello")
+                app.editor.move_cursor((0, 5))
+                await pilot.press("escape")
+                self.assertEqual("normal", app.editor.vim.mode)
+                await pilot.press("enter")
+                await pilot.pause()
+                self.assertEqual("insert", app.editor.vim.mode)
+                self.assertEqual("", app.editor.text)
+
+    async def test_vim_mode_edits_undo_redo_and_shortcuts_non_interference(self):
+        app = self.make_app(AsyncMock(return_value="Done."))
+        app.store.configure("vim", True)
+        app.vim_mode = True
+        async with app.run_test(size=(128, 36)) as pilot, asyncio.timeout(20):
+            app.editor.set_vim_enabled(True)
+            app.editor.load_text("one two three four\nsecond line\nthird line")
+            app.editor.move_cursor((0, 0))
+            await pilot.press("escape")
+            self.assertEqual("normal", app.editor.vim.mode)
+
+            # x + u + ctrl+r (redo in normal mode, NOT roster).
+            await pilot.press("x")
+            self.assertTrue(app.editor.text.startswith("ne two"))
+            await pilot.press("u")
+            self.assertTrue(app.editor.text.startswith("one two"))
+            await pilot.press("ctrl+r")
+            self.assertIs(app.focused, app.editor)
+            self.assertTrue(app.editor.text.startswith("ne two"))
+            await pilot.press("u")
+            self.assertTrue(app.editor.text.startswith("one two"))
+
+            # 2dw / dw / cw / D / C / dd
+            await pilot.press("2", "d", "w")
+            self.assertEqual("three four", app.editor.text.splitlines()[0])
+            await pilot.press("c", "w", "3", "escape")
+            self.assertEqual("3 four", app.editor.text.splitlines()[0])
+            await pilot.press("w", "D")
+            self.assertEqual("3 ", app.editor.text.splitlines()[0])
+            await pilot.press("0", "C", "f", "escape")
+            self.assertEqual("f", app.editor.text.splitlines()[0])
+            await pilot.press("j", "d", "d")
+            self.assertEqual(["f", "third line"], app.editor.text.splitlines())
+
+            # Wranglr shortcuts still work in Normal mode.
+            await pilot.press("ctrl+k")
+            self.assertIsInstance(app.screen, CommandPalette)
+            await pilot.press("escape")
+            await pilot.press("ctrl+t", "t")
+            self.assertTrue(app.show_project_todos)
+            await pilot.press("escape")
+            self.assertIs(app.focused, app.editor)
+            self.assertEqual("normal", app.editor.vim.mode)
+            await pilot.press("tab")
+            self.assertIs(app.focused, app.project_todos)
+            await pilot.press("escape")
+            self.assertIs(app.focused, app.editor)
+
+            # ctrl+j inserts newline in Normal mode.
+            before_lines = len(app.editor.text.splitlines())
+            await pilot.press("ctrl+j")
+            self.assertEqual(before_lines + 1, len(app.editor.text.splitlines()))
+
+            # In Insert mode, ctrl+r still opens worker roster.
+            await pilot.press("i")
+            self.assertEqual("insert", app.editor.vim.mode)
+            await pilot.press("ctrl+r")
+            self.assertIs(app.focused, app.team)

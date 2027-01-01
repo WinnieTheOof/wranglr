@@ -1,11 +1,15 @@
 """One set of chat commands and run lifecycle rules for both terminal clients."""
 
 import asyncio
+import os
 import re
+import shlex
 import time
+from dataclasses import replace
 from pathlib import Path
 
-from . import checkpoints, diffview, economics, journal, repo_config, specialists, worktrees
+from . import auth, checkpoints, diffview, economics, journal, local_models, repo_config, specialists, tailnet, worktrees
+from .providers import Provider
 from .state import ALLOW_KEYS, PERMISSION_MODES, Project, Turn, allow_key_label, normalize_allow_key
 
 MAX_ACTIVE = 4
@@ -32,6 +36,11 @@ COMMANDS: tuple[tuple[str, str, str, bool], ...] = (
     ("/fire", "/fire name", "Remove a hired specialist", True),
     ("/stats", "/stats", "Inspect measured usage, duration and USD costs", False),
     ("/config", "/config", "Show active .wranglr.toml and provider config", False),
+    ("/connect", "/connect name url|preset [model|-] [key|ENV]", "Connect any OpenAI-compatible inference server privately", False),
+    ("/disconnect", "/disconnect name", "Remove a connected inference endpoint and its saved key", True),
+    ("/models", "/models [provider | folder ... | switch ...]", "List local models or configure folder/switch commands", False),
+    ("/model", "/model provider model|auto", "Switch or set the default model for an inference provider", True),
+    ("/tailnet", "/tailnet [scan | add name url [model]]", "Discover or add local Tailscale inference servers", False),
     ("/review", "/review on|off|task", "Toggle peer review or run a reviewed task", True),
     ("/goal", "/goal task|off", "Run autonomously until verified complete", True),
     ("/permissions", "/permissions ask|workspace|auto", "Set tool permission policy for this project", True),
@@ -74,6 +83,11 @@ PROJECT
 /fire name           Remove a specialist
 /stats               Inspect measured usage, time and costs
 /config              Show active .wranglr.toml and provider config
+/connect [name url|preset [model|-] [key|ENV]]  Connect any inference server
+/disconnect name     Remove a connected inference server and saved API key
+/models [provider]   List loaded & downloaded models (or configure folder/switch)
+/model provider name Switch active local model (or 'auto' for orchestrator choice)
+/tailnet             Scan Tailscale peers for local inference servers
 /review task         Run with an independent review
 /review on|off       Set the default for this project
 /goal task           Run autonomously until verified complete (auto-checkpoints)
@@ -219,6 +233,45 @@ def suggest_commands(text: str, project: Project, available: dict | None = None,
         for n in range(1, min(MAX_AUTO, open_count) + 1):
             add(f"/auto {n}", str(n), f"Run first {n} open project to-do{'s' if n != 1 else ''}", immediate=True)
         add("/auto off", "off", "Stop autonomy after the current item", immediate=True)
+    elif cmd == "/connect":
+        parts = arg.split()
+        if len(parts) <= 1 and not rest.endswith(" "):
+            for preset, (url, label, desc) in tailnet.CONNECT_PRESETS.items():
+                add(f"/connect {preset} {preset} ", f"{preset} ({label})", f"{desc} · {url}")
+        elif len(parts) == 1 and rest.endswith(" "):
+            for preset, (url, label, desc) in tailnet.CONNECT_PRESETS.items():
+                add(f"/connect {parts[0]} {preset} ", preset, f"{desc} · {url}")
+    elif cmd == "/disconnect":
+        for key in sorted(available or ()):
+            add(f"/disconnect {key}", key, "Disconnect provider and delete saved API key", immediate=True)
+    elif cmd == "/models":
+        parts = arg.split()
+        if len(parts) <= 1 and not rest.endswith(" "):
+            for opt, desc in (
+                ("folder ", "Configure local/SSH models folder: /models folder provider /path [ssh_host]"),
+                ("scan ", "Configure models listing command: /models scan provider cmd..."),
+                ("switch ", "Configure model switch command: /models switch provider cmd... {model_path}"),
+            ):
+                add(f"/models {opt}", opt.strip(), desc)
+            for key in sorted(available or ()):
+                add(f"/models {key}", key, "Refresh & inspect models for this provider", immediate=True)
+        elif len(parts) == 1 and rest.endswith(" ") and parts[0].lower() in ("folder", "scan", "switch"):
+            sub = parts[0].lower()
+            for key in sorted(available or ()):
+                add(f"/models {sub} {key} ", f"{sub} {key}", f"Configure {sub} for @{key}")
+    elif cmd == "/model":
+        parts = arg.split()
+        if len(parts) <= 1 and not rest.endswith(" "):
+            for key in sorted(available or ()):
+                add(f"/model {key} ", key, "Choose or switch local model for this provider")
+        elif len(parts) == 1 and rest.endswith(" "):
+            add(f"/model {parts[0]} auto", f"{parts[0]} auto", "Let the orchestrator pick the model per task", immediate=True)
+    elif cmd == "/tailnet":
+        for opt, desc in (
+            ("scan", "Scan online Tailscale peers for inference endpoints"),
+            ("add ", "Save and enable an OpenAI/Ollama endpoint: /tailnet add name url [model]"),
+        ):
+            add(f"/tailnet {opt}", opt.strip(), desc, immediate=opt == "scan")
     elif cmd == "/export":
         for kind, desc in (
             ("devlog", "Full devlog, memory, team and stats Markdown"),
@@ -269,15 +322,286 @@ def runs(project):
 
 class Controller:
     def __init__(self, engine, store, *, demo=False, refresh=lambda _: None, notify=lambda _: None,
-                 panel=lambda *_: None, nvim=lambda _: None):
+                 panel=lambda *_: None, nvim=lambda _: None, config_path: Path | None = None,
+                 auth_path: Path | None = None):
         self.engine, self.store, self.demo = engine, store, demo
         self.refresh, self.notify, self.panel, self.nvim = refresh, notify, panel, nvim
+        self.config_path = config_path or (
+            Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "wranglr/providers.toml"
+        )
+        self.auth_path = auth_path
         self.tasks = {}
+        self._bg_tasks: set[asyncio.Task] = set()
         self.auto = {}
         self.paused = set()
         self.redirects = {}
         self._stall_notified: set[tuple[Path, int]] = set()
         self.closing = False
+
+    def _connect_provider(self, project: Project, raw_arg: str) -> None:
+        if not raw_arg:
+            lines = ["Connect any OpenAI-compatible inference server (local, Tailscale, or cloud)", ""]
+            http_provs = [(k, p) for k, p in self.engine.providers.items() if p.protocol == "openai"]
+            if http_provs:
+                lines.append("Connected endpoints:")
+                for key, prov in http_provs:
+                    key_status = (f"env:{prov.api_key_env}" if prov.api_key_env
+                                  else "saved key" if auth.has_key(key, auth_path=self.auth_path)
+                                  else "no key")
+                    model_str = f" · {prov.model}" if prov.model else " · auto-detect model"
+                    lines.append(f"  ● @{key}  {prov.endpoint}{model_str} ({key_status})")
+                lines.append("")
+            lines.append("Presets:")
+            for preset, (url, label, desc) in tailnet.CONNECT_PRESETS.items():
+                lines.append(f"  {preset.ljust(12)} {desc} ({url})")
+            lines.extend([
+                "",
+                "Usage:",
+                "  /connect name url|preset [model|-] [API_KEY_or_ENV_VAR]",
+                "  /disconnect name",
+                "",
+                "API keys are saved privately to ~/.local/state/wranglr/auth.json (0600),",
+                "never to providers.toml, SQLite chat history, or any project repo.",
+            ])
+            self.panel("Connect inference", "\n".join(lines))
+            return
+
+        parts = raw_arg.split()
+        if len(parts) < 2 or len(parts) > 4:
+            raise ValueError("Usage: /connect name url|preset [model|-] [API_KEY_or_ENV_VAR]")
+        name = parts[0].lower().lstrip("@")
+        target_spec = parts[1]
+        preset = tailnet.CONNECT_PRESETS.get(target_spec.lower())
+        url = preset[0] if preset else target_spec
+        label = preset[1] if preset and name == target_spec.lower() else name.capitalize()
+        model_name = "" if len(parts) < 3 or parts[2] == "-" else parts[2]
+        cred = parts[3] if len(parts) >= 4 else ""
+
+        api_key_env = ""
+        saved_secret = False
+        if cred:
+            if re.fullmatch(r"[A-Z][A-Z0-9_]{2,}", cred) and not cred.startswith(("SK_", "OR_")):
+                api_key_env = cred
+            else:
+                auth.set_key(name, cred, auth_path=self.auth_path)
+                saved_secret = True
+
+        tailnet.save_provider(self.config_path, name, url, label=label, model=model_name, api_key_env=api_key_env)
+        existing = self.engine.providers.get(name)
+        prov = Provider(
+            label, (), "openai", model_name,
+            input_price=0.0, output_price=0.0, endpoint=url.rstrip("/"),
+            api_key_env=api_key_env, key=name,
+            models=existing.models if existing and existing.protocol == "openai" else (),
+            models_dir=existing.models_dir if existing and existing.protocol == "openai" else "",
+            models_command=existing.models_command if existing and existing.protocol == "openai" else (),
+            switch_command=existing.switch_command if existing and existing.protocol == "openai" else (),
+        )
+        self.engine.register_provider(name, prov)
+        slots = project.slots.copy()
+        slots.setdefault(name, 1)
+        project.roster = slots
+        self.store.visit(project)
+        auth_note = " · key saved in auth.json (0600)" if saved_secret else (
+            f" · using ${api_key_env}" if api_key_env else ""
+        )
+        self.notify(f"Connected @{name} ({prov.endpoint}){auth_note}")
+
+    def _disconnect_provider(self, project: Project, name: str) -> None:
+        if self.busy(project):
+            raise ValueError("Stop active runs before disconnecting a provider.")
+        key = require(name, "/disconnect name").lower().lstrip("@")
+        removed_cfg = tailnet.remove_provider(self.config_path, key)
+        removed_key = auth.delete_key(key, auth_path=self.auth_path)
+        prov = self.engine.providers.get(key)
+        if prov and prov.protocol == "openai":
+            self.engine.unregister_provider(key)
+            if project.roster is not None and key in project.roster:
+                slots = project.roster.copy()
+                slots.pop(key, None)
+                project.roster = slots
+                self.store.visit(project)
+        if not (removed_cfg or removed_key or (prov and prov.protocol == "openai")):
+            raise ValueError(f"No connected inference provider named @{key}.")
+        self.notify(f"Disconnected @{key} and removed saved credentials.")
+
+    def _scan_tailnet(self, peer_filter: str = "") -> None:
+        async def run():
+            try:
+                peers, endpoints = await asyncio.to_thread(tailnet.scan, peer_filter)
+            except ValueError as exc:
+                self.notify(str(exc))
+                return
+            if not self.closing:
+                self.panel("Tailnet inference", tailnet.describe_scan(peers, endpoints))
+
+        self.notify("Scanning tailnet for inference servers…")
+        task = asyncio.create_task(run())
+        self._bg_tasks.add(task)
+        task.add_done_callback(self._bg_tasks.discard)
+
+    def _require_openai_provider(self, raw_key: str) -> tuple[str, Provider]:
+        key = raw_key.strip().lower().lstrip("@")
+        prov = self.engine.providers.get(key)
+        if prov is None or prov.protocol != "openai":
+            raise ValueError(f"@{key} is not a connected OpenAI-compatible inference provider.")
+        return key, prov
+
+    def _show_models_panel(self, only: str = "") -> None:
+        target_keys = [only] if only else None
+
+        async def run():
+            catalogs = await self.engine.refresh_models(target_keys, force=True, timeout=5.0)
+            if not self.closing:
+                self.panel(
+                    f"Models · @{only}" if only else "Local models",
+                    local_models.describe_models(
+                        self.engine.providers, catalogs, self.engine.models, only=only
+                    ),
+                )
+
+        self.notify(f"Refreshing models for @{only}…" if only else "Refreshing local models…")
+        task = asyncio.create_task(run())
+        self._bg_tasks.add(task)
+        task.add_done_callback(self._bg_tasks.discard)
+
+    def _models_command(self, project: Project, raw_arg: str) -> None:
+        if not raw_arg:
+            self._show_models_panel()
+            return
+        try:
+            parts = shlex.split(raw_arg)
+        except ValueError as exc:
+            raise ValueError(f"Invalid command quoting: {exc}") from exc
+        if not parts:
+            self._show_models_panel()
+            return
+        sub = parts[0].lower()
+        if sub == "folder":
+            if len(parts) not in (3, 4):
+                raise ValueError("Usage: /models folder provider /path/to/models [ssh_host|off]")
+            key, prov = self._require_openai_provider(parts[1])
+            folder = parts[2].strip()
+            if folder.lower() == "off":
+                new_dir, new_cmd = "", ()
+            elif len(parts) == 4:
+                ssh_host = parts[3].strip()
+                if ssh_host.startswith("-") or any(c.isspace() for c in ssh_host):
+                    raise ValueError("Invalid SSH host name.")
+                new_dir = folder
+                new_cmd = ("ssh", ssh_host, "ls", "-1", folder)
+            else:
+                new_dir = folder
+                new_cmd = ()
+            tailnet.save_provider(
+                self.config_path, key, prov.endpoint,
+                label=prov.label, model=prov.model, api_key_env=prov.api_key_env,
+                models_dir=new_dir, models_command=new_cmd,
+            )
+            self.engine.register_provider(key, replace(prov, models_dir=new_dir, models_command=new_cmd))
+            if new_dir:
+                self.notify(f"Configured models folder for @{key} ({new_dir}).")
+                self._show_models_panel(key)
+            else:
+                self.notify(f"Cleared models folder for @{key}.")
+            return
+        if sub == "scan":
+            if len(parts) < 3:
+                raise ValueError("Usage: /models scan provider cmd [args...] | /models scan provider off")
+            key, prov = self._require_openai_provider(parts[1])
+            new_cmd = () if (len(parts) == 3 and parts[2].lower() == "off") else tuple(parts[2:])
+            tailnet.save_provider(
+                self.config_path, key, prov.endpoint,
+                label=prov.label, model=prov.model, api_key_env=prov.api_key_env,
+                models_command=new_cmd,
+            )
+            self.engine.register_provider(key, replace(prov, models_command=new_cmd))
+            if new_cmd:
+                self.notify(f"Configured models scan command for @{key}.")
+                self._show_models_panel(key)
+            else:
+                self.notify(f"Cleared models scan command for @{key}.")
+            return
+        if sub == "switch":
+            if len(parts) < 3:
+                raise ValueError("Usage: /models switch provider cmd ... {model_path} | /models switch provider off")
+            key, prov = self._require_openai_provider(parts[1])
+            new_cmd = () if (len(parts) == 3 and parts[2].lower() == "off") else tuple(parts[2:])
+            tailnet.save_provider(
+                self.config_path, key, prov.endpoint,
+                label=prov.label, model=prov.model, api_key_env=prov.api_key_env,
+                switch_command=new_cmd,
+            )
+            self.engine.register_provider(key, replace(prov, switch_command=new_cmd))
+            if new_cmd:
+                self.notify(f"Configured model switch command for @{key}.")
+            else:
+                self.notify(f"Cleared model switch command for @{key}.")
+            return
+        if len(parts) == 1:
+            key, _ = self._require_openai_provider(parts[0])
+            self._show_models_panel(key)
+            return
+        raise ValueError("Usage: /models [provider | folder ... | scan ... | switch ...]")
+
+    def _switch_model(self, project: Project, raw_arg: str) -> None:
+        parts = raw_arg.split(maxsplit=1)
+        if len(parts) != 2:
+            raise ValueError("Usage: /model provider model|auto")
+        key, prov = self._require_openai_provider(parts[0])
+        target_model = parts[1].strip()
+        if target_model.lower() in ("auto", "-"):
+            tailnet.save_provider(
+                self.config_path, key, prov.endpoint,
+                label=prov.label, model="", api_key_env=prov.api_key_env,
+            )
+            self.engine.register_provider(key, replace(prov, model=""))
+            self.engine.sessions.reset(project.path)
+            self.notify(f"@{key} set to auto model selection (orchestrator chooses per task).")
+            return
+
+        safe_model = local_models.validate_model_id(target_model)
+        cat = self.engine.model_catalogs.get(key)
+        if cat is not None:
+            resolved = cat.resolve(safe_model)
+            if resolved is not None:
+                safe_model = resolved.id
+
+        if prov.switch_command:
+            async def run_switch():
+                try:
+                    active = await local_models.ensure_model(
+                        prov, safe_model, provider_key=key,
+                        activity=lambda msg: self.notify(f"@{key} {msg}"),
+                    )
+                except (RuntimeError, ValueError) as exc:
+                    if not self.closing:
+                        self.notify(f"Model switch failed for @{key}: {exc}")
+                    return
+                if self.closing:
+                    return
+                tailnet.save_provider(
+                    self.config_path, key, prov.endpoint,
+                    label=prov.label, model=active, api_key_env=prov.api_key_env,
+                )
+                self.engine.register_provider(key, replace(prov, model=active))
+                self.engine.sessions.reset(project.path)
+                self.notify(f"Switched @{key} to {active}.")
+                self.refresh(project)
+
+            self.notify(f"Switching @{key} to {safe_model}…")
+            task = asyncio.create_task(run_switch())
+            self._bg_tasks.add(task)
+            task.add_done_callback(self._bg_tasks.discard)
+            return
+
+        tailnet.save_provider(
+            self.config_path, key, prov.endpoint,
+            label=prov.label, model=safe_model, api_key_env=prov.api_key_env,
+        )
+        self.engine.register_provider(key, replace(prov, model=safe_model))
+        self.engine.sessions.reset(project.path)
+        self.notify(f"Set default model for @{key} to {safe_model}.")
 
     def check_stalls(self, projects: list[Project], *, threshold: float = 300.0) -> list[tuple[Project, Turn]]:
         """Notify once when an active non-waiting run has had no activity for >= threshold seconds."""
@@ -678,6 +1002,22 @@ class Controller:
             )
             rel = out_path.relative_to(project.path.resolve())
             self.notify(f"Exported Markdown to {rel}")
+        elif cmd == "/connect":
+            self._connect_provider(project, arg)
+        elif cmd == "/disconnect":
+            self._disconnect_provider(project, arg)
+        elif cmd == "/models":
+            self._models_command(project, arg)
+        elif cmd == "/model":
+            self._switch_model(project, arg)
+        elif cmd == "/tailnet":
+            if not arg or arg.lower() == "scan" or arg.lower().startswith("scan "):
+                _, _, filt = arg.partition(" ")
+                self._scan_tailnet(filt.strip())
+            elif arg.lower().startswith("add "):
+                self._connect_provider(project, arg[4:].strip())
+            else:
+                raise ValueError("Usage: /tailnet [scan [peer] | add name url [model|-] [key|ENV]]")
         elif cmd == "/help":
             self.panel("Wranglr commands", HELP)
         elif cmd in ("/runs", "/memory", "/devlog", "/team", "/stats", "/config", "/worktrees", "/checkpoints"):
@@ -698,7 +1038,7 @@ class Controller:
 
     async def close(self):
         self.closing = True
-        tasks = list(self.tasks.values())
+        tasks = [*self.tasks.values(), *self._bg_tasks]
         for task in tasks:
             if not task.cancelling():
                 task.cancel()

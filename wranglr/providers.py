@@ -9,13 +9,14 @@ import signal
 import subprocess
 import tomllib
 from collections.abc import Callable
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from .acp import ACPConnection, PermissionHandler
 from .activity import Stream, quota_error
+from .openai_http import run_openai, validate_endpoint
 
-TIMEOUT = 15 * 60
+TIMEOUT: float | None = None
 MAX_OUTPUT = 2 * 1024 * 1024
 
 
@@ -40,11 +41,22 @@ class Provider:
     disk_args: tuple[str, ...] = ()
     input_price: float | None = None
     output_price: float | None = None
+    endpoint: str = ""
+    api_key_env: str = ""
+    key: str = ""
+    models: tuple[str, ...] = ()
+    models_dir: str = ""
+    models_command: tuple[str, ...] = ()
+    switch_command: tuple[str, ...] = ()
+
+    @property
+    def installed(self) -> bool:
+        return bool(self.command or self.endpoint)
 
     def reusable(self, mode: str) -> bool:
         if mode == "off" or (self.disk_args and mode != "disk"):
             return False
-        return self.protocol == "acp" or bool(self.resume_args)
+        return self.protocol in ("acp", "openai") or bool(self.resume_args)
 
 
 _CODEX = ("exec", "--json", "--color", "never", "--skip-git-repo-check", "--sandbox", "workspace-write")
@@ -60,20 +72,22 @@ BUILTINS = {
 
 @dataclass
 class Session:
-    """An ACP process or an exact CLI session handle. Never written to Wranglr's store."""
+    """An ACP process, exact CLI session handle, or in-memory HTTP conversation."""
 
     connection: ACPConnection | None = None
     session_id: str = ""
+    messages: list[dict[str, str]] = field(default_factory=list)
 
     @property
     def alive(self) -> bool:
-        return self.connection.alive if self.connection else bool(self.session_id)
+        return self.connection.alive if self.connection else bool(self.session_id or self.messages)
 
     async def close(self):
         if self.connection:
             await self.connection.close()
         self.connection = None
         self.session_id = ""
+        self.messages.clear()
 
 
 def extract_command_model(command) -> str:
@@ -225,6 +239,50 @@ def discover(config: Path) -> dict[str, Provider]:
                     disk_args=disk_args, input_price=in_price, output_price=out_price,
                 )
                 continue
+            protocol = entry.get("protocol", "openai" if "endpoint" in entry and "command" not in entry else "plain")
+            if protocol not in ("plain", "jsonl", "acp", "openai"):
+                raise ValueError(f"Expected protocol plain, jsonl, acp or openai for {key}")
+            if protocol == "openai":
+                label = entry.get("label", key.capitalize())
+                if not isinstance(label, str) or not label.strip():
+                    raise ValueError(f"Expected a non-empty label for {key}")
+                endpoint = validate_endpoint(entry.get("endpoint", ""))
+                model = entry.get("model", "")
+                if not isinstance(model, str):
+                    raise ValueError(f"Expected a string model for {key}")
+                api_key_env = entry.get("api_key_env", "")
+                if not isinstance(api_key_env, str) or (api_key_env and not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", api_key_env)):
+                    raise ValueError(f"Expected a valid environment variable name for api_key_env in {key}")
+                usage = entry.get("usage_command", [])
+                if not isinstance(usage, list) or not all(isinstance(s, str) and s for s in usage):
+                    raise ValueError(f"Expected a usage_command array for {key}")
+                if usage:
+                    probe = shutil.which(os.path.expanduser(usage[0]))
+                    usage = [os.path.abspath(probe), *usage[1:]] if probe else []
+                raw_models = entry.get("models", [])
+                if not isinstance(raw_models, list) or not all(isinstance(s, str) and s.strip() for s in raw_models):
+                    raise ValueError(f"Expected a models string array for {key}")
+                models = tuple(dict.fromkeys(s.strip() for s in raw_models))
+                models_dir = entry.get("models_dir", "")
+                if not isinstance(models_dir, str):
+                    raise ValueError(f"Expected a string models_dir for {key}")
+                models_cmd = entry.get("models_command", [])
+                if not isinstance(models_cmd, list) or not all(isinstance(s, str) and s for s in models_cmd):
+                    raise ValueError(f"Expected a models_command array for {key}")
+                switch_cmd = entry.get("switch_command", [])
+                if not isinstance(switch_cmd, list) or not all(isinstance(s, str) and s for s in switch_cmd):
+                    raise ValueError(f"Expected a switch_command array for {key}")
+                if switch_cmd and not any(("{model}" in arg or "{model_path}" in arg) for arg in switch_cmd):
+                    raise ValueError(f"Expected {{model}} or {{model_path}} placeholder in switch_command for {key}")
+                in_price, out_price = _parse_prices(entry, key, (0.0, 0.0))
+                providers[key] = Provider(
+                    label.strip(), (), "openai", model.strip(),
+                    usage_command=tuple(usage), input_price=in_price, output_price=out_price,
+                    endpoint=endpoint, api_key_env=api_key_env.strip(), key=key,
+                    models=models, models_dir=models_dir.strip(),
+                    models_command=tuple(models_cmd), switch_command=tuple(switch_cmd),
+                )
+                continue
             argv = entry.get("command")
             label = entry.get("label", key.capitalize())
             if (not isinstance(label, str) or not label.strip() or not isinstance(argv, list)
@@ -235,9 +293,6 @@ def discover(config: Path) -> dict[str, Provider]:
             if not isinstance(model, str):
                 raise ValueError(f"Expected a string model for {key}")
             model = model.strip() or extract_command_model(argv)
-            protocol = entry.get("protocol", "plain")
-            if protocol not in ("plain", "jsonl", "acp"):
-                raise ValueError(f"Expected protocol plain, jsonl or acp for {key}")
             if protocol == "acp" and "{prompt}" in argv:
                 raise ValueError(f"ACP uses stdio. Remove {{prompt}} from {key}")
             resume = entry.get("resume_args", [])
@@ -302,6 +357,14 @@ def _claude_permission_args(command: tuple[str, ...], permission_mode: str) -> t
     return (command[0], *extra, *command[1:])
 
 
+def _timeout_message(label: str, timeout: float | None) -> str:
+    if timeout is None:
+        return f"{label} timed out."
+    if timeout >= 60:
+        return f"{label} timed out after {int(timeout // 60)} minutes."
+    return f"{label} timed out after {timeout:g}s."
+
+
 async def run_cli(provider: Provider, prompt: str, cwd: Path, *,
                   activity: Callable[[str], None] = lambda _: None,
                   usage: Callable[[dict], None] = lambda _: None,
@@ -309,7 +372,18 @@ async def run_cli(provider: Provider, prompt: str, cwd: Path, *,
                   metrics: Callable[[dict], None] | None = None,
                   permit: PermissionHandler | None = None,
                   permission_mode: str = "ask",
-                  isolated: bool = False, session: Session | None = None) -> str:
+                  isolated: bool = False, session: Session | None = None,
+                  requested_model: str = "") -> str:
+    effective_timeout = TIMEOUT if (TIMEOUT is not None and TIMEOUT > 0) else None
+    if provider.protocol == "openai":
+        return await run_openai(
+            provider, prompt, cwd,
+            provider_key=provider.key,
+            requested_model=requested_model,
+            activity=activity, model=model, metrics=metrics,
+            session=session, timeout=effective_timeout, max_output=MAX_OUTPUT,
+            error_cls=ProviderError,
+        )
     if not provider.command:
         raise ProviderError(f"{provider.label} is unavailable. Check your PATH or switch with Ctrl+P.")
     command = provider.command
@@ -343,7 +417,7 @@ async def run_cli(provider: Provider, prompt: str, cwd: Path, *,
     async def exchange(connection: ACPConnection) -> str:
         completed = False
         try:
-            async with asyncio.timeout(TIMEOUT):
+            async with asyncio.timeout(effective_timeout):
                 reply = await connection.prompt(
                     prompt, cwd, label=provider.label, max_output=MAX_OUTPUT,
                     failure=failure, quota_exc=QuotaExceeded,
@@ -352,7 +426,7 @@ async def run_cli(provider: Provider, prompt: str, cwd: Path, *,
             completed = True
             return reply
         except TimeoutError as exc:
-            raise ProviderError(f"{provider.label} timed out after {TIMEOUT // 60} minutes.") from exc
+            raise ProviderError(_timeout_message(provider.label, effective_timeout)) from exc
         finally:
             if session is None or not completed:
                 if session:
@@ -399,7 +473,7 @@ async def run_cli(provider: Provider, prompt: str, cwd: Path, *,
         output(), _read(proc.stderr), write_prompt(), proc.wait()
     )]
     try:
-        async with asyncio.timeout(TIMEOUT):
+        async with asyncio.timeout(effective_timeout):
             stdout, stderr, _, code = await asyncio.gather(*tasks)
     except BaseException as exc:
         for task in tasks:
@@ -407,7 +481,7 @@ async def run_cli(provider: Provider, prompt: str, cwd: Path, *,
         await asyncio.gather(*tasks, return_exceptions=True)
         await _stop(proc)
         if isinstance(exc, TimeoutError):
-            raise ProviderError(f"{provider.label} timed out after {TIMEOUT // 60} minutes.") from exc
+            raise ProviderError(_timeout_message(provider.label, effective_timeout)) from exc
         raise
 
     if code != 0 or not stdout:

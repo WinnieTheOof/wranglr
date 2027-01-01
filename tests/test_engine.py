@@ -1,13 +1,26 @@
 import asyncio
+import hashlib
 import json
+import stat
+import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import AsyncMock
 
+from wranglr import journal
 from wranglr.demo import demo_data
-from wranglr.engine import Engine, apply_todo_updates, extract_todo_updates, parse_plan
+from wranglr.engine import (
+    REPORT_INLINE_LIMIT,
+    Engine,
+    _persist_full_report,
+    apply_todo_updates,
+    extract_todo_updates,
+    lead_prompt,
+    parse_plan,
+    reports,
+)
 from wranglr.providers import Provider, ProviderError, QuotaExceeded
 from wranglr.state import Job, Project, Store, Todo, Turn
 
@@ -350,3 +363,176 @@ class StoreTests(unittest.TestCase):
             self.assertEqual(projects[a.path].lead, a.lead)
             self.assertEqual(projects[b.path].turns[0].status, "stopped")
             self.assertEqual(projects[b.path].turns[0].jobs[0].status, "stopped")
+
+
+class ReportPreservationTests(unittest.IsolatedAsyncioTestCase):
+    def test_short_report_omits_truncation_fields_and_writes_no_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            project = Project(Path(tmp), "codex")
+            turn = Turn("check", "codex", id=7)
+            short_text = "x" * REPORT_INLINE_LIMIT
+            job = Job("nalle", "Review", "Check file", status="done", result=short_text)
+
+            self.assertEqual("", _persist_full_report(project, turn, job))
+            self.assertEqual("", job.report_file)
+
+            digest = hashlib.sha256(str(project.path.resolve()).encode()).hexdigest()[:12]
+            temp_reports = Path(tempfile.gettempdir()) / "wranglr-reports" / digest
+            self.assertFalse(temp_reports.exists())
+
+            payload = reports([job])
+            self.assertEqual(1, len(payload))
+            self.assertEqual(short_text, payload[0]["report"])
+            self.assertNotIn("truncated", payload[0])
+            self.assertNotIn("total_chars", payload[0])
+            self.assertNotIn("report_file", payload[0])
+
+    def test_long_report_persists_in_git_repo_without_dirtying_status(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+            project = Project(repo, "codex")
+            turn = Turn("check", "codex", id=12)
+            full_text = "BEGIN\n" + ("patch line\n" * 300) + "END-SENTINEL"
+            self.assertGreater(len(full_text), REPORT_INLINE_LIMIT)
+            job = Job("nalle", "Patch", "Generate patch", status="done", result=full_text)
+
+            saved = _persist_full_report(project, turn, job)
+            self.assertTrue(saved)
+            self.assertEqual(saved, job.report_file)
+            saved_path = Path(saved)
+            expected_dir = (repo / ".git" / "wranglr" / "reports").resolve()
+            self.assertEqual(expected_dir, saved_path.parent)
+            self.assertTrue(saved_path.name.startswith("turn-12-nalle-"))
+            self.assertTrue(saved_path.name.endswith(".md"))
+            self.assertEqual(full_text, saved_path.read_text(encoding="utf-8"))
+            self.assertEqual(0o600, stat.S_IMODE(saved_path.stat().st_mode))
+
+            status = subprocess.run(
+                ["git", "status", "--porcelain"],
+                cwd=repo,
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual("", status.stdout.strip())
+
+            # Second job in the same turn gets a distinct file path.
+            job2 = Job("nalle", "Patch 2", "Generate patch 2", status="done", result=full_text)
+            saved2 = _persist_full_report(project, turn, job2)
+            self.assertTrue(saved2)
+            self.assertNotEqual(saved, saved2)
+
+    def test_long_report_falls_back_to_temp_dir_for_non_git_directory(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            project = Project(Path(tmp), "codex")
+            turn = Turn("check", "codex", id=None)
+            full_text = "A" * (REPORT_INLINE_LIMIT + 500) + "TAIL"
+            job = Job("nalle", "Analyze", "Analyze code", status="done", result=full_text)
+
+            saved = _persist_full_report(project, turn, job)
+            self.assertTrue(saved)
+            saved_path = Path(saved)
+            try:
+                digest = hashlib.sha256(str(project.path.resolve()).encode()).hexdigest()[:12]
+                expected_dir = (Path(tempfile.gettempdir()) / "wranglr-reports" / digest).resolve()
+                self.assertEqual(expected_dir, saved_path.parent)
+                self.assertTrue(saved_path.name.startswith("turn-0-nalle-"))
+                self.assertEqual(full_text, saved_path.read_text(encoding="utf-8"))
+                self.assertEqual(0o600, stat.S_IMODE(saved_path.stat().st_mode))
+            finally:
+                if saved_path.exists():
+                    saved_path.unlink()
+
+    async def test_reports_and_engine_execute_pass_report_file_to_orchestrator(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+            full_text = "HEADER\n" + ("detailed line\n" * 250) + "FINAL-TAIL"
+            self.assertGreater(len(full_text), REPORT_INLINE_LIMIT)
+
+            captured_prompts = []
+
+            async def run(provider, prompt, cwd):
+                if provider.label == "codex":
+                    captured_prompts.append(prompt)
+                    if len(captured_prompts) == 1:
+                        return plan("nalle")
+                    return "Synthesized using full report."
+                return full_text
+
+            providers = {
+                "codex": Provider("codex", ("fake",)),
+                "nalle": Provider("nalle", ("fake",)),
+            }
+            project = Project(repo, "codex", roster={"codex": 1, "nalle": 1})
+            engine = Engine(providers, lambda *_: None, AsyncMock(return_value=True), run)
+            turn = Turn("Delegate long output", "codex", id=5)
+            project.turns.append(turn)
+
+            await engine.execute(project, turn)
+
+            self.assertEqual("Synthesized using full report.", turn.reply)
+            self.assertEqual(1, len(turn.jobs))
+            job = turn.jobs[0]
+            self.assertTrue(job.report_file)
+            self.assertEqual(full_text, Path(job.report_file).read_text(encoding="utf-8"))
+
+            rep = reports(turn.jobs)[0]
+            self.assertEqual(full_text[:REPORT_INLINE_LIMIT], rep["report"])
+            self.assertTrue(rep["truncated"])
+            self.assertEqual(len(full_text), rep["total_chars"])
+            self.assertEqual(job.report_file, rep["report_file"])
+
+            self.assertEqual(2, len(captured_prompts))
+            synth_prompt = captured_prompts[1]
+            self.assertIn("report_file", synth_prompt)
+            payload = json.loads(synth_prompt.splitlines()[-1])
+            worker_report = payload["workers"][0]
+            self.assertTrue(worker_report["truncated"])
+            self.assertEqual(len(full_text), worker_report["total_chars"])
+            self.assertEqual(job.report_file, worker_report["report_file"])
+
+            # Resumed prompt also includes the report_file guidance.
+            resumed = lead_prompt(project, turn, "Finish directly.", resumed=True, reported=0)
+            self.assertIn("report_file", resumed)
+
+            # Journal recovery and devlog entry surface report_file when present.
+            snap = journal.recovery(turn)
+            self.assertEqual(job.report_file, snap["completed"][0]["report_file"])
+            self.assertIn(job.report_file, journal._entry(turn))
+
+    def test_job_load_backwards_compatible_without_report_file(self):
+        legacy = {
+            "provider": "nalle",
+            "title": "Legacy",
+            "task": "Old row",
+            "status": "done",
+            "result": "ok",
+            "children": [
+                {"provider": "codex", "title": "Child", "task": "Subtask", "status": "done"}
+            ],
+        }
+        job = Job.load(legacy)
+        self.assertEqual("", job.report_file)
+        self.assertEqual("", job.children[0].report_file)
+
+        # Also verify SQLite Turn.load when report_file is missing in stored JSON.
+        store = Store()
+        try:
+            proj = Project(Path("/legacy"), "codex")
+            store.visit(proj)
+            row_data = json.dumps({
+                "request": "old",
+                "lead": "codex",
+                "ended": 100,
+                "status": "done",
+                "reply": "done",
+                "jobs": [legacy],
+            })
+            with store.db:
+                store.db.execute("INSERT INTO turns(project,data) VALUES (?,?)", (str(proj.path), row_data))
+            loaded = store.projects()[0].turns[0]
+            self.assertEqual("", loaded.jobs[0].report_file)
+        finally:
+            store.close()

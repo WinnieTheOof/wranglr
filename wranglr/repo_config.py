@@ -165,7 +165,14 @@ def describe(project: Project, providers: dict[str, Any] | None = None) -> str:
     if providers:
         lines.extend(["", "Providers:"])
         for key, prov in providers.items():
-            state = "installed" if prov.command else "unavailable"
+            state = prov.endpoint if prov.endpoint else ("installed" if prov.command else "unavailable")
+            auth_note = ""
+            if prov.protocol == "openai":
+                from . import auth
+                if prov.api_key_env:
+                    auth_note = f" · env:{prov.api_key_env}"
+                elif auth.has_key(key):
+                    auth_note = " · key saved"
             model = f" · {prov.model}" if prov.model else ""
             rates = []
             if prov.input_price is not None:
@@ -173,5 +180,13 @@ def describe(project: Project, providers: dict[str, Any] | None = None) -> str:
             if prov.output_price is not None:
                 rates.append(f"${prov.output_price:g}/M out")
             rate_str = f" · {', '.join(rates)}" if rates else ""
-            lines.append(f"  @{key} ({prov.label}) [{prov.protocol}] · {state}{model}{rate_str}")
+            lines.append(f"  @{key} ({prov.label}) [{prov.protocol}] · {state}{model}{auth_note}{rate_str}")
+            if getattr(prov, "models", ()):
+                lines.append(f"    models: {', '.join(prov.models)}")
+            if getattr(prov, "models_dir", ""):
+                lines.append(f"    models_dir: {prov.models_dir}")
+            if getattr(prov, "models_command", ()):
+                lines.append(f"    models_command: {' '.join(prov.models_command)}")
+            if getattr(prov, "switch_command", ()):
+                lines.append(f"    switch_command: {' '.join(prov.switch_command)}")
     return "\n".join(lines)
