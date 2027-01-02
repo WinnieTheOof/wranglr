@@ -880,7 +880,10 @@ class Handoff(ConfirmDialog):
 
 
 class ToolPermission(ConfirmDialog):
-    BINDINGS = [("ctrl+a", "allow_always", "Allow session")]
+    BINDINGS = [
+        ("ctrl+a", "allow_always", "Allow session"),
+        ("ctrl+s", "suspend", "Suspend TUI"),
+    ]
 
     def __init__(self, project, provider_key: str, label: str, request: PermissionRequest,
                  allow_key: str = DEFAULT_ALLOW_KEY):
@@ -890,32 +893,61 @@ class ToolPermission(ConfirmDialog):
         self.label = label
         self.request = request
 
+    @property
+    def _is_suspend(self) -> bool:
+        return self.request.kind == "suspend"
+
     def compose(self):
-        heading = self.request.title or "Tool action"
-        if self.request.kind and self.request.kind.lower() not in heading.lower():
+        is_suspend = self._is_suspend
+        heading = self.request.title or ("Interactive permission" if is_suspend else "Tool action")
+        if not is_suspend and self.request.kind and self.request.kind.lower() not in heading.lower():
             heading = f"{heading} [{self.request.kind}]"
         with Vertical(classes="dialog wide"):
-            yield Static("Permission required", classes="heading")
+            yield Static("Interactive permission fallback" if is_suspend else "Permission required", classes="heading")
             with VerticalScroll():
-                body = Text.assemble(
-                    (shorten(self.project.path) + "\n\n", MUTED),
-                    (f"@{self.provider_key} ({self.label})", PEACH),
-                    (" requests tool permission:\n\n", PAPER),
-                    (heading, "bold " + PAPER),
-                )
+                if is_suspend:
+                    body = Text.assemble(
+                        (shorten(self.project.path) + "\n\n", MUTED),
+                        (f"@{self.provider_key} ({self.label})", PEACH),
+                        (" needs interactive terminal approval:\n\n", PAPER),
+                        (heading, "bold " + PAPER),
+                    )
+                    if self.request.command:
+                        body.append(f"\n\nCommand: {self.request.command}", ICE)
+                else:
+                    body = Text.assemble(
+                        (shorten(self.project.path) + "\n\n", MUTED),
+                        (f"@{self.provider_key} ({self.label})", PEACH),
+                        (" requests tool permission:\n\n", PAPER),
+                        (heading, "bold " + PAPER),
+                    )
                 if self.request.detail:
                     body.append("\n\n" + self.request.detail, MUTED)
                 yield Static(body)
             with Horizontal(classes="keys"):
-                yield Link(f" {self.allow_hint}  Allow once ", self.action_allow)
-                yield Link(" ^A  Allow session ", self.action_allow_always)
-                yield Link(" Esc  Decline ", self.action_close)
+                if is_suspend:
+                    yield Link(f" {self.allow_hint}/^S  Suspend TUI ", self.action_suspend)
+                    yield Link(" Esc  Decline ", self.action_close)
+                else:
+                    yield Link(f" {self.allow_hint}  Allow once ", self.action_allow)
+                    yield Link(" ^A  Allow session ", self.action_allow_always)
+                    if self.request.can_suspend:
+                        yield Link(" ^S  Suspend ", self.action_suspend)
+                    yield Link(" Esc  Decline ", self.action_close)
 
     def action_allow(self):
-        self.dismiss("once")
+        if self._is_suspend:
+            self.action_suspend()
+        else:
+            self.dismiss("once")
 
     def action_allow_always(self):
-        self.dismiss("always")
+        if not self._is_suspend:
+            self.dismiss("always")
+
+    def action_suspend(self):
+        if self._is_suspend or self.request.can_suspend:
+            self.dismiss("suspend")
 
     def action_close(self):
         self.dismiss("deny")

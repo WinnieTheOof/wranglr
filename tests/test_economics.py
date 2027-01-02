@@ -370,7 +370,7 @@ class RecordAndStatsTests(unittest.TestCase):
         self.assertIsNone(economics.estimate_cost({}, provider))
 
     def test_record_appends_serializable_dict_and_stats_separates_reported_and_estimated(self) -> None:
-        project = Project(Path("/tmp/demo"), lead="claude")
+        project = Project(Path("/tmp/sample"), lead="claude")
         child = Job(provider="codex", title="Subtask", task="check")
         worker = Job(provider="codex", title="Worker", task="edit", children=[child])
         turn = Turn(request="Build feature", lead="claude", jobs=[worker])

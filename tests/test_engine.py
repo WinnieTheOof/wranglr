@@ -10,15 +10,16 @@ from pathlib import Path
 from unittest.mock import AsyncMock
 
 from wranglr import journal
-from wranglr.demo import demo_data
 from wranglr.engine import (
     REPORT_INLINE_LIMIT,
+    DelegationJSONError,
     Engine,
     _persist_full_report,
     apply_todo_updates,
     extract_todo_updates,
     lead_prompt,
     parse_plan,
+    parse_question,
     reports,
 )
 from wranglr.providers import Provider, ProviderError, QuotaExceeded
@@ -120,6 +121,88 @@ class EngineTests(unittest.IsolatedAsyncioTestCase):
                 parse_plan(malformed, self.engine.available, 4)
         self.assertEqual(1, len(parse_plan("```json\n" + plan("agy") + "\n```",
                                            self.engine.available, 1)))
+
+    async def test_tolerant_json_extraction_repair_and_false_positive_protection(self):
+        # Trailing commas, comments, BOM, invalid backslash escapes, and raw newlines inside strings.
+        repaired = '\ufeff{"tasks": [["agy", "Check", "Line 1\nMatch \\s+ and \\d+ in C:\\Users",],], // delegate\n}'
+        jobs = parse_plan(repaired, self.engine.available, 4)
+        self.assertEqual(1, len(jobs))
+        self.assertEqual("Line 1\nMatch \\s+ and \\d+ in C:\\Users", jobs[0].task)
+
+        # Brief prose wrapping a fenced JSON block or raw JSON object.
+        wrapped_fence = 'I will delegate this:\n```jsonc\n{"tasks":[["claude","Audit","Inspect API",],]}\n```'
+        self.assertEqual(["claude"], [j.provider for j in parse_plan(wrapped_fence, self.engine.available, 4)])
+        wrapped_raw = 'Delegating now: {"tasks":[["agy","Tests","Run unit tests"]]}'
+        self.assertEqual(["agy"], [j.provider for j in parse_plan(wrapped_raw, self.engine.available, 4)])
+
+        # Delegation JSON combined with a wranglr-todos block.
+        combo = plan("claude") + '\n\n```wranglr-todos\n[{"action":"add","text":"Track check",}]\n```'
+        self.assertEqual(["claude"], [j.provider for j in parse_plan(combo, self.engine.available, 4)])
+        cleaned, todo_ops = extract_todo_updates('Done.\n```wranglr-todos\n[{"action":"add","text":"Ship",}]\n```')
+        self.assertEqual("Done.", cleaned)
+        self.assertEqual([{"action": "add", "text": "Ship"}], todo_ops)
+
+        # Wrapped & trailing-comma question JSON.
+        self.assertEqual("Which branch?", parse_question('Quick check:\n```json\n{"question": "Which branch?",}\n```'))
+
+        # Prose mentioning "tasks": or non-Wranglr JSON examples (including standalone JSON) must NOT crash.
+        prose_samples = [
+            'I updated the endpoint so empty lists return "tasks": [] cleanly.',
+            'Add this to VS Code `tasks.json`:\n```json\n{"version": "2.0.0", "tasks": [{"label": "build", "type": "shell"}]}\n```',
+            '```json\n{"version": "2.0.0", "tasks": [{"label": "build", "type": "shell"}]}\n```',
+            '{"version": "2.0.0", "tasks": [{"label": "build", "type": "shell"}]}',
+            '# Protocol\n' + ('Explanation text. ' * 25) + '\n{"question":"one concise question"}',
+        ]
+        for sample in prose_samples:
+            with self.subTest(sample=sample[:40]):
+                self.assertEqual([], parse_plan(sample, self.engine.available, 4))
+        self.assertEqual("", parse_question(prose_samples[4]))
+
+        # Genuinely truncated delegation JSON still raises DelegationJSONError (subclass of ProviderError).
+        with self.assertRaises(DelegationJSONError):
+            parse_plan('{"tasks":[["agy","Broken"', self.engine.available, 4)
+
+        # A `tasks` mention in a value or nested example is not a malformed root directive.
+        self.assertEqual([], parse_plan('{"note":"the word tasks: is here"}', self.engine.available, 4))
+        self.assertEqual([], parse_plan('{"example":{"tasks":[42]}}', self.engine.available, 4))
+
+    async def test_malformed_delegation_json_auto_repairs_for_lead_and_domain_lead(self):
+        # Top-level lead emits broken JSON once, then repairs cleanly.
+        self.project.roster = {"codex": 1, "agy": 1, "claude": 1}
+        self.runner.side_effect = [
+            '{"tasks":[["agy","Review","Check auth"',
+            plan("agy"),
+            "Auth verified.",
+            "All checks passed.",
+        ]
+        turn = await self.execute("Review auth")
+        self.assertEqual("done", turn.status)
+        self.assertEqual("All checks passed.", turn.reply)
+        self.assertEqual(1, len(turn.jobs))
+        self.assertTrue(any("Repairing invalid JSON" in line for line in turn.activity))
+
+        # Domain lead emits broken JSON once, then repairs cleanly.
+        self.runner.reset_mock()
+        self.runner.side_effect = [
+            json.dumps({"tasks": [["claude", "Backend", "Check backend", "lead"]]}),
+            '{"tasks":[["agy","Tests","Run tests"',
+            json.dumps({"tasks": [["agy", "Tests", "Run tests"]]}),
+            "Tests green.",
+            "Backend healthy.",
+            "Everything looks good.",
+        ]
+        turn2 = await self.execute("Audit backend")
+        self.assertEqual("done", turn2.status)
+        self.assertEqual("Everything looks good.", turn2.reply)
+        self.assertEqual(1, len(turn2.jobs[0].children))
+
+        # Repeatedly broken JSON stops after MAX_JSON_REPAIRS instead of looping forever.
+        self.runner.reset_mock()
+        self.runner.side_effect = ['{"tasks":['] * 5
+        turn3 = await self.execute("Broken loop")
+        self.assertEqual("failed", turn3.status)
+        self.assertIn("Invalid delegation JSON", turn3.reply)
+        self.assertEqual(3, self.runner.await_count)
 
     async def test_real_process_round_trip_and_history(self):
         script = """
@@ -323,24 +406,6 @@ send({'jsonrpc': '2.0', 'id': req['id'], 'result': {'stopReason': 'end_turn'}})
             self.assertTrue(any("Permission · Run command" in line for line in turn.activity))
             self.assertTrue(any("Allowed · Run command" in line for line in turn.activity))
 
-    def test_demo_data_seeds_models_and_global_todos(self):
-        store, providers, _ = demo_data()
-        try:
-            self.assertEqual("gpt-5.3-codex", providers["codex"].model)
-            self.assertEqual("claude-sonnet-4", providers["claude"].model)
-            self.assertEqual("gemini-2.5-pro", providers["agy"].model)
-            self.assertEqual(2, len(store.global_todos()))
-            atlas = store.projects()[0]
-            self.assertEqual("atlas", atlas.name)
-            self.assertEqual(3, len(atlas.todos))
-            self.assertEqual("gpt-5.3-codex", atlas.turns[0].model)
-            self.assertEqual("gpt-5.3-codex", atlas.turns[1].model)
-            lead_job = atlas.turns[1].jobs[0]
-            self.assertEqual("claude-sonnet-4", lead_job.model)
-            self.assertEqual(["gemini-2.5-pro", "gpt-5.3-codex"], [j.model for j in lead_job.children])
-        finally:
-            store.close()
-
 
 class StoreTests(unittest.TestCase):
     def test_reload_and_isolation(self):
@@ -363,6 +428,21 @@ class StoreTests(unittest.TestCase):
             self.assertEqual(projects[a.path].lead, a.lead)
             self.assertEqual(projects[b.path].turns[0].status, "stopped")
             self.assertEqual(projects[b.path].turns[0].jobs[0].status, "stopped")
+
+    def test_corrupted_json_rows_are_skipped_gracefully(self):
+        store = Store()
+        self.addCleanup(store.close)
+        proj = Project(Path("/corrupt"), "codex")
+        store.visit(proj)
+        store.save(proj, Turn("good", "codex", status="done", reply="ok", ended=10))
+        with store.db:
+            store.db.execute("INSERT INTO turns(project,data) VALUES (?,?)", (str(proj.path), "{not valid json"))
+            store.db.execute("INSERT OR REPLACE INTO settings VALUES (?,?)", ("todos:" + str(proj.path), "{bad"))
+        self.assertEqual("fallback", store.setting("todos:" + str(proj.path), "fallback"))
+        loaded = store.projects()
+        self.assertEqual(1, len(loaded))
+        self.assertEqual(1, len(loaded[0].turns))
+        self.assertEqual("good", loaded[0].turns[0].request)
 
 
 class ReportPreservationTests(unittest.IsolatedAsyncioTestCase):

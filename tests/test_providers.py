@@ -566,11 +566,59 @@ send({'jsonrpc': '2.0', 'id': req['id'], 'result': {'stopReason': 'end_turn'}})
         stream.process({"type": "content_block_start", "content_block": {"type": "thinking"}})
         stream.process({"type": "assistant", "message": {"content": [
             {"type": "thinking", "thinking": "private chain"},
-            {"type": "tool_use", "name": "read_file", "input": {"file_path": "/tmp/demo.py"}},
+            {"type": "tool_use", "name": "read_file", "input": {"file_path": "/tmp/sample.py"}},
             {"type": "text", "text": "Done!"},
         ]}})
         self.assertEqual(
-            ["… Thinking", "› Read file · demo.py", "✎ Drafting response"],
+            ["… Thinking", "› Read file · sample.py", "✎ Drafting response"],
             events,
         )
         self.assertNotIn("private", " ".join(events))
+
+    async def test_jsonl_and_acp_streams_tolerate_non_json_noise_and_multiline_json(self):
+        # JSONL CLI emits startup warning, ANSI-wrapped JSON, broken `{` line, and multi-line pretty JSON.
+        script = r"""
+import json, sys
+print("Warning: update available 9.9.9")
+print("\x1b[32m" + json.dumps({"type": "thread.started", "model": "gpt-5.3-codex"}) + "\x1b[0m")
+print("{broken prefix that should not poison next event")
+print(json.dumps({"type": "item.completed", "item": None}))
+print(json.dumps({"type": "assistant", "message": {"content": [42, {"type": "text", "text": "interim"}]}}))
+print(json.dumps({"type": "result", "result": "Recovered reply"}, indent=2))
+"""
+        provider = Provider("Noisy", (sys.executable, "-c", script), protocol="jsonl")
+        models = []
+        reply = await run_cli(provider, "hi", self.root, model=models.append)
+        self.assertEqual("Recovered reply", reply)
+        self.assertEqual(["gpt-5.3-codex"], models)
+
+        # Non-JSON-only stdout failure surfaces the actual CLI text instead of raw JSONDecodeError.
+        plain_err = Provider("Broken", (sys.executable, "-c", "print('Fatal config mismatch')"), protocol="jsonl")
+        with self.assertRaisesRegex(ProviderError, "Fatal config mismatch"):
+            await run_cli(plain_err, "hi", self.root)
+
+        # ACP CLI emits non-JSON startup/interleaved warnings before valid JSON-RPC frames.
+        acp_noisy = self.agy("""
+print("antigravity-cli v1.2 starting...", flush=True)
+init = recv()
+print("[warn] telemetry disabled", flush=True)
+send({'jsonrpc': '2.0', 'id': init['id'], 'result': {'protocolVersion': 1}})
+sess = recv()
+send({'jsonrpc': '2.0', 'id': sess['id'], 'result': {'sessionId': 'sess-noisy'}})
+req = recv()
+print("notice: cached index", flush=True)
+send({'jsonrpc': '2.0', 'method': 'session/update', 'params': {'sessionId': 'sess-noisy', 'update': {
+    'sessionUpdate': 'agent_message_chunk', 'content': {'type': 'text', 'text': 'ACP clean'}
+}}})
+send({'jsonrpc': '2.0', 'id': req['id'], 'result': {'stopReason': 'end_turn'}})
+""")
+        self.assertEqual("ACP clean", await run_cli(acp_noisy, "check", self.root))
+
+        # Runaway non-JSON flood on ACP fails fast with a readable snippet.
+        acp_flood = self.agy("""
+recv()
+for i in range(80):
+    print(f"garbage line {i}", flush=True)
+""")
+        with self.assertRaisesRegex(ProviderError, "ACP non-JSON output"):
+            await run_cli(acp_flood, "check", self.root)

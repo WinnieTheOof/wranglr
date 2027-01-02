@@ -329,6 +329,75 @@ else:
         self.assertFalse(auth.has_key("nalle", auth_path=auth_path))
         self.assertNotIn("[providers.nalle]", config_path.read_text())
 
+    def test_openai_http_json_ndjson_sse_and_error_robustness(self):
+        # NDJSON response (Ollama-style line-delimited JSON without SSE `data:` prefix).
+        ndjson = (
+            '{"model":"llama3","message":{"content":"Hello "}}\n'
+            '{"model":"llama3","message":{"content":"world"},"eval_count":12,"prompt_eval_count":5}\n'
+        )
+        text, metrics, model = openai_http._parse_json_or_ndjson(ndjson)
+        self.assertEqual("Hello world", text)
+        self.assertEqual("llama3", model)
+        self.assertEqual({"input_tokens": 5, "output_tokens": 12}, metrics)
+
+        # Structured error JSON and list-of-parts content.
+        parts_json = '{"model":"m","choices":[{"message":{"content":[{"type":"text","text":"Hi"},{"type":"text","text":"!"}]}}]}'
+        self.assertEqual(("Hi!", {}, "m"), openai_http._parse_json_or_ndjson(parts_json))
+        with self.assertRaisesRegex(ValueError, "context length exceeded"):
+            openai_http._parse_json_or_ndjson('{"error":{"message":"context length exceeded"}}')
+
+        # Non-JSON HTML/plain body surfaces clear contextual error instead of raw JSONDecodeError.
+        with self.assertRaisesRegex(ValueError, "Inference server returned invalid JSON: <html>502"):
+            openai_http._parse_json_or_ndjson("<html>502 Bad Gateway</html>")
+
+        # SSE with `event:` header before `data:` and multi-line `data:` frame (without text/event-stream CT).
+        sse_lines = [
+            b"event: message\n",
+            b'data: {"choices":[{"delta":\n',
+            b'data: {"content":"chunk1"}}]}\n',
+            b"\n",
+            b'data: {"choices":[{"delta":{"content":" chunk2"}}]}\n',
+            b"data: [DONE]\n",
+            b"",
+        ]
+
+        class FakeSSEResp:
+            status = 200
+            def __init__(self, lines):
+                self._it = iter(lines)
+            def getheader(self, _name):
+                return "application/octet-stream"
+            def readline(self, _n=-1):
+                return next(self._it, b"")
+
+        class FakeConn:
+            def __init__(self, *_a, **_kw):
+                self.sock = None
+            def connect(self): pass
+            def request(self, *_a, **_kw): pass
+            def getresponse(self): return FakeSSEResp(sse_lines)
+            def close(self): pass
+
+        with patch("http.client.HTTPConnection", FakeConn):
+            reply, _, _ = openai_http._post_chat(
+                "http://local.test:47832/v1/chat/completions",
+                {"model": "m", "messages": [{"role": "user", "content": "hi"}], "stream": True},
+                "", timeout=5, max_output=65536, on_progress=lambda _: None, cancel_state={},
+            )
+        self.assertEqual("chunk1 chunk2", reply)
+
+        # In-stream SSE error event surfaces real error instead of empty-response error.
+        err_lines = [b'data: {"error":{"message":"model unloaded"}}\n', b"data: [DONE]\n", b""]
+        class FakeErrConn(FakeConn):
+            def getresponse(self): return FakeSSEResp(err_lines)
+        with patch("http.client.HTTPConnection", FakeErrConn):
+            with self.assertRaisesRegex(ValueError, "model unloaded"):
+                openai_http._post_chat(
+                    "http://local.test:47832/v1/chat/completions",
+                    {"model": "m", "messages": [{"role": "user", "content": "hi"}], "stream": True},
+                    "", timeout=5, max_output=65536, on_progress=lambda _: None, cancel_state={},
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

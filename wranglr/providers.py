@@ -1,6 +1,7 @@
 """Headless CLI adapters. Only local configuration chooses executables and flags."""
 
 import asyncio
+import json
 import math
 import os
 import re
@@ -12,15 +13,20 @@ from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
-from .acp import ACPConnection, PermissionHandler
+from .acp import ACPConnection, PermissionHandler, needs_interactive_permission
 from .activity import Stream, quota_error
 from .openai_http import run_openai, validate_endpoint
+from .rpc import ClaudeRPCConnection, CodexRPCConnection
 
 TIMEOUT: float | None = None
 MAX_OUTPUT = 2 * 1024 * 1024
 
 
 class ProviderError(Exception):
+    pass
+
+
+class PermissionPromptError(ProviderError):
     pass
 
 
@@ -48,6 +54,9 @@ class Provider:
     models_dir: str = ""
     models_command: tuple[str, ...] = ()
     switch_command: tuple[str, ...] = ()
+    rpc_protocol: str = ""
+    rpc_command: tuple[str, ...] = ()
+    interactive_command: tuple[str, ...] = ()
 
     @property
     def installed(self) -> bool:
@@ -56,31 +65,63 @@ class Provider:
     def reusable(self, mode: str) -> bool:
         if mode == "off" or (self.disk_args and mode != "disk"):
             return False
-        return self.protocol in ("acp", "openai") or bool(self.resume_args)
+        return self.protocol in ("acp", "codex-rpc", "claude-rpc", "openai") or bool(self.resume_args)
 
 
 _CODEX = ("exec", "--json", "--color", "never", "--skip-git-repo-check", "--sandbox", "workspace-write")
 _CLAUDE = ("--print", "--verbose", "--output-format", "stream-json")
 BUILTINS = {
     "codex": Provider("Codex", ("codex", *_CODEX, "--ephemeral", "-"), "jsonl", usage_source="codex",
-                      disk_args=(*_CODEX, "-"), resume_args=(*_CODEX, "resume", "{session}", "-")),
+                      disk_args=(*_CODEX, "-"), resume_args=(*_CODEX, "resume", "{session}", "-"),
+                      rpc_protocol="codex-rpc", rpc_command=("codex", "app-server", "--stdio"),
+                      interactive_command=("codex",)),
     "claude": Provider("Claude", ("claude", *_CLAUDE), "jsonl", usage_source="claude",
-                       resume_args=(*_CLAUDE, "--resume", "{session}")),
-    "agy": Provider("Agy", ("agy", "acp", "--sandbox", "--stdio"), "acp", usage_source="agy"),
+                       resume_args=(*_CLAUDE, "--resume", "{session}"),
+                       rpc_protocol="claude-rpc",
+                       rpc_command=("claude", *_CLAUDE, "--input-format", "stream-json",
+                                    "--permission-prompt-tool", "stdio"),
+                       interactive_command=("claude",)),
+    "agy": Provider("Agy", ("agy", "acp", "--sandbox", "--stdio"), "acp", usage_source="agy",
+                    interactive_command=("agy",)),
 }
+
+_RPC_PROTOCOLS = ("acp", "codex-rpc", "claude-rpc")
+_PROTOCOLS = ("plain", "jsonl", *_RPC_PROTOCOLS, "openai")
+
+
+def interactive_argv(provider: Provider, cwd: Path, *, session_id: str = "", model: str = "") -> tuple[str, ...]:
+    """Build a terminal invocation using the exact session handle, when available."""
+    if provider.protocol == "openai":
+        return ()
+    command = provider.interactive_command or provider.command[:1]
+    if not command:
+        return ()
+    source = provider.usage_source
+    if source in ("codex", "claude") and len(command) == 1:
+        if source == "codex":
+            args = ("resume", session_id) if session_id else ("-C", str(cwd))
+        else:
+            args = ("--resume", session_id) if session_id else ()
+        selected = model or provider.model
+        return (*command, *args, *(("--model", selected) if selected else ()))
+    return tuple(arg.replace("{cwd}", str(cwd)).replace("{session}", session_id) for arg in command)
 
 
 @dataclass
 class Session:
-    """An ACP process, exact CLI session handle, or in-memory HTTP conversation."""
+    """An RPC process, exact CLI session handle, or in-memory HTTP conversation."""
 
-    connection: ACPConnection | None = None
+    connection: ACPConnection | CodexRPCConnection | ClaudeRPCConnection | None = None
     session_id: str = ""
     messages: list[dict[str, str]] = field(default_factory=list)
 
     @property
     def alive(self) -> bool:
         return self.connection.alive if self.connection else bool(self.session_id or self.messages)
+
+    @property
+    def active_session_id(self) -> str:
+        return self.connection.session_id if self.connection else self.session_id
 
     async def close(self):
         if self.connection:
@@ -174,6 +215,18 @@ def _parse_prices(entry: dict, key: str, defaults: tuple[float | None, float | N
     return result[0], result[1]
 
 
+def _interactive_command(entry: dict, key: str, default: tuple[str, ...] = ()) -> tuple[str, ...]:
+    if "interactive_command" not in entry:
+        return default
+    argv = entry["interactive_command"]
+    if not isinstance(argv, list) or not all(isinstance(arg, str) and arg for arg in argv):
+        raise ValueError(f"Expected an interactive_command array for {key}")
+    if not argv:
+        return ()
+    binary = shutil.which(os.path.expanduser(argv[0]))
+    return (os.path.abspath(binary), *argv[1:]) if binary else ()
+
+
 def discover(config: Path) -> dict[str, Provider]:
     settings = tomllib.loads(config.read_text()) if config.exists() else {}
     builtins = settings.get("builtins", True)
@@ -183,7 +236,9 @@ def discover(config: Path) -> dict[str, Provider]:
     for key, provider in (BUILTINS if builtins else {}).items():
         binary = executable(provider.command[0])
         command = (binary, *provider.command[1:]) if binary else ()
-        providers[key] = replace(provider, command=command)
+        rpc_command = (binary, *provider.rpc_command[1:]) if binary and provider.rpc_command else ()
+        providers[key] = replace(provider, command=command, rpc_command=rpc_command,
+                                 interactive_command=(binary,) if binary else ())
 
     if "providers" in settings:
         entries = settings["providers"]
@@ -192,8 +247,14 @@ def discover(config: Path) -> dict[str, Provider]:
         for key, entry in entries.items():
             if not re.fullmatch(r"[a-z][a-z0-9_-]{0,23}", key) or not isinstance(entry, dict):
                 raise ValueError(f"Invalid provider section {key!r}")
-            if "command" not in entry and key in providers:
-                base = providers[key]
+            base = providers.get(key) if "command" not in entry else None
+            default_protocol = base.protocol if base else "plain"
+            if "endpoint" in entry and "command" not in entry:
+                default_protocol = "openai"
+            protocol = entry.get("protocol", default_protocol)
+            if protocol not in _PROTOCOLS:
+                raise ValueError(f"Expected protocol {', '.join(_PROTOCOLS)} for {key}")
+            if base and protocol != "openai":
                 label = entry.get("label", base.label)
                 if not isinstance(label, str) or not label.strip():
                     raise ValueError(f"Expected a non-empty label for {key}")
@@ -201,9 +262,6 @@ def discover(config: Path) -> dict[str, Provider]:
                 if not isinstance(model, str):
                     raise ValueError(f"Expected a string model for {key}")
                 model = model.strip()
-                protocol = entry.get("protocol", base.protocol)
-                if protocol not in ("plain", "jsonl", "acp"):
-                    raise ValueError(f"Expected protocol plain, jsonl or acp for {key}")
                 if "resume_args" in entry:
                     resume = entry.get("resume_args", [])
                     if (not isinstance(resume, list) or not all(isinstance(s, str) for s in resume)
@@ -226,6 +284,7 @@ def discover(config: Path) -> dict[str, Provider]:
                 in_price, out_price = _parse_prices(entry, key, (base.input_price, base.output_price))
                 command = base.command
                 disk_args = base.disk_args
+                rpc_command = base.rpc_command
                 if model and model != base.model and key in ("codex", "claude"):
                     if command:
                         command = (command[0], *_with_model(command[1:], model))
@@ -233,15 +292,18 @@ def discover(config: Path) -> dict[str, Provider]:
                         disk_args = _with_model(disk_args, model)
                     if resume_args:
                         resume_args = _with_model(resume_args, model)
+                    if key == "claude" and rpc_command:
+                        rpc_command = (rpc_command[0], *_with_model(rpc_command[1:], model))
+                if protocol == base.rpc_protocol:
+                    command = rpc_command
                 providers[key] = replace(
                     base, label=label.strip(), command=command, protocol=protocol,
                     model=model, usage_command=usage_cmd, resume_args=resume_args,
                     disk_args=disk_args, input_price=in_price, output_price=out_price,
+                    rpc_command=rpc_command,
+                    interactive_command=_interactive_command(entry, key, base.interactive_command),
                 )
                 continue
-            protocol = entry.get("protocol", "openai" if "endpoint" in entry and "command" not in entry else "plain")
-            if protocol not in ("plain", "jsonl", "acp", "openai"):
-                raise ValueError(f"Expected protocol plain, jsonl, acp or openai for {key}")
             if protocol == "openai":
                 label = entry.get("label", key.capitalize())
                 if not isinstance(label, str) or not label.strip():
@@ -293,8 +355,8 @@ def discover(config: Path) -> dict[str, Provider]:
             if not isinstance(model, str):
                 raise ValueError(f"Expected a string model for {key}")
             model = model.strip() or extract_command_model(argv)
-            if protocol == "acp" and "{prompt}" in argv:
-                raise ValueError(f"ACP uses stdio. Remove {{prompt}} from {key}")
+            if protocol in _RPC_PROTOCOLS and any("{prompt}" in arg for arg in argv):
+                raise ValueError(f"{protocol} uses stdio. Remove {{prompt}} from {key}")
             resume = entry.get("resume_args", [])
             if (not isinstance(resume, list) or not all(isinstance(s, str) for s in resume)
                     or resume and (protocol != "jsonl" or resume.count("{session}") != 1)):
@@ -309,7 +371,8 @@ def discover(config: Path) -> dict[str, Provider]:
             binary = shutil.which(os.path.expanduser(argv[0]))
             providers[key] = Provider(label, (os.path.abspath(binary), *argv[1:]) if binary else (),
                                       protocol, model, usage_command=tuple(usage), resume_args=tuple(resume),
-                                      input_price=in_price, output_price=out_price)
+                                      input_price=in_price, output_price=out_price,
+                                      interactive_command=_interactive_command(entry, key))
     if not providers:
         raise ValueError("Define at least one provider when builtins = false")
     return providers
@@ -373,7 +436,7 @@ async def run_cli(provider: Provider, prompt: str, cwd: Path, *,
                   permit: PermissionHandler | None = None,
                   permission_mode: str = "ask",
                   isolated: bool = False, session: Session | None = None,
-                  requested_model: str = "") -> str:
+                  requested_model: str = "", tools: list[dict] | None = None) -> str:
     effective_timeout = TIMEOUT if (TIMEOUT is not None and TIMEOUT > 0) else None
     if provider.protocol == "openai":
         return await run_openai(
@@ -383,25 +446,23 @@ async def run_cli(provider: Provider, prompt: str, cwd: Path, *,
             activity=activity, model=model, metrics=metrics,
             session=session, timeout=effective_timeout, max_output=MAX_OUTPUT,
             error_cls=ProviderError,
+            tools=tools,
         )
     if not provider.command:
         raise ProviderError(f"{provider.label} is unavailable. Check your PATH or switch with Ctrl+P.")
-    command = provider.command
-    if session and session.session_id:
-        command = (command[0], *(session.session_id if arg == "{session}" else arg
-                                for arg in provider.resume_args))
-    elif session and provider.disk_args:
-        command = (command[0], *provider.disk_args)
-    if provider.usage_source == "claude":
-        command = _claude_permission_args(command, permission_mode)
-    argv = [prompt if arg == "{prompt}" else arg for arg in command]
-    acp = provider.protocol == "acp"
+    protocol = provider.protocol
+    upgrade = (permit is not None and protocol not in _RPC_PROTOCOLS
+               and provider.rpc_protocol in _RPC_PROTOCOLS and bool(provider.rpc_command))
+    if upgrade:
+        protocol = provider.rpc_protocol
     agy = provider.usage_source == "agy"
-    use_stdin = "{prompt}" not in command
 
     def failure(message: str) -> ProviderError:
         hint = _agy_hint(message) if agy else ""
-        return ProviderError(f"{provider.label} {message} {hint}".strip())
+        detail = f"{provider.label} {message} {hint}".strip()
+        if protocol not in _RPC_PROTOCOLS and needs_interactive_permission(message):
+            return PermissionPromptError(detail)
+        return ProviderError(detail)
 
     async def write_prompt() -> None:
         if use_stdin:
@@ -414,14 +475,18 @@ async def run_cli(provider: Provider, prompt: str, cwd: Path, *,
             finally:
                 proc.stdin.close()
 
-    async def exchange(connection: ACPConnection) -> str:
+    async def exchange(connection: ACPConnection | CodexRPCConnection | ClaudeRPCConnection) -> str:
         completed = False
         try:
+            callbacks = {} if isinstance(connection, ACPConnection) else {"usage": usage}
+            if isinstance(connection, CodexRPCConnection):
+                connection.permission_mode = permission_mode
             async with asyncio.timeout(effective_timeout):
                 reply = await connection.prompt(
                     prompt, cwd, label=provider.label, max_output=MAX_OUTPUT,
                     failure=failure, quota_exc=QuotaExceeded,
-                    activity=activity, model=model, permit=permit, metrics=metrics,
+                    permission_exc=PermissionPromptError,
+                    activity=activity, model=model, permit=permit, metrics=metrics, **callbacks,
                 )
             completed = True
             return reply
@@ -433,9 +498,6 @@ async def run_cli(provider: Provider, prompt: str, cwd: Path, *,
                     session.connection = None
                 await connection.close(graceful=completed)
 
-    if session and session.connection:
-        return await exchange(session.connection)
-
     env = dict(os.environ, PWD=str(cwd))
     if isolated:
         # A caller launched from a Git hook can still point Git at the parent
@@ -443,30 +505,70 @@ async def run_cli(provider: Provider, prompt: str, cwd: Path, *,
         for key in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR",
                     "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_PREFIX"):
             env.pop(key, None)
-    try:
-        proc = await asyncio.create_subprocess_exec(
-            *argv, cwd=cwd, env=env, start_new_session=True, limit=MAX_OUTPUT,
-            stdin=asyncio.subprocess.PIPE if use_stdin else asyncio.subprocess.DEVNULL,
-            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-        )
-    except OSError as exc:
-        raise ProviderError(f"Could not start {provider.label}: {exc}") from exc
-    if acp:
-        connection = ACPConnection(proc, _stop)
+
+    async def spawn(argv: tuple[str, ...], use_stdin: bool = True) -> asyncio.subprocess.Process:
+        try:
+            return await asyncio.create_subprocess_exec(
+                *argv, cwd=cwd, env=env, start_new_session=True, limit=MAX_OUTPUT,
+                stdin=asyncio.subprocess.PIPE if use_stdin else asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+            )
+        except OSError as exc:
+            raise ProviderError(f"Could not start {provider.label}: {exc}") from exc
+
+    if session and session.connection:
+        return await exchange(session.connection)
+
+    command = provider.rpc_command if upgrade else provider.command
+    if protocol in _RPC_PROTOCOLS:
+        session_id = session.session_id if session else ""
+        selected_model = requested_model or provider.model
+        if protocol == "claude-rpc":
+            if selected_model:
+                command = (command[0], *_with_model(command[1:], selected_model))
+            if session_id:
+                command = (*command, "--resume", session_id)
+        proc = await spawn(command)
+        if protocol == "codex-rpc":
+            connection = CodexRPCConnection(proc, _stop, resume_thread_id=session_id,
+                                            ephemeral=session is None, model=selected_model)
+        elif protocol == "claude-rpc":
+            connection = ClaudeRPCConnection(proc, _stop)
+        else:
+            connection = ACPConnection(proc, _stop)
         if session:
             session.connection = connection
-        return await exchange(connection)
+        try:
+            return await exchange(connection)
+        except ProviderError:
+            if (not upgrade or provider.protocol != "jsonl" or isinstance(connection, ACPConnection)
+                    or not connection.unsupported_cli):
+                raise
+            protocol = provider.protocol
+            command = provider.command
 
+    if session and session.session_id:
+        command = (command[0], *(session.session_id if arg == "{session}" else arg
+                                for arg in provider.resume_args))
+    elif session and provider.disk_args:
+        command = (command[0], *provider.disk_args)
+    if provider.usage_source == "claude":
+        command = _claude_permission_args(command, permission_mode)
+    argv = tuple(prompt if arg == "{prompt}" else arg for arg in command)
+    use_stdin = "{prompt}" not in command
+    proc = await spawn(argv, use_stdin)
     stream = Stream(activity, usage, model, metrics=metrics)
 
     async def output() -> str:
-        if provider.protocol == "plain":
+        if protocol == "plain":
             return await _read(proc.stdout)
         try:
             return await stream.read(proc.stdout)
         except (ValueError, TypeError, AttributeError) as exc:
             if quota_error(str(exc)):
                 raise QuotaExceeded(f"{provider.label} usage limit reached.") from exc
+            if isinstance(exc, json.JSONDecodeError) and needs_interactive_permission(exc.doc):
+                raise PermissionPromptError(f"{provider.label} {exc.doc[:600]}".strip()) from exc
             raise failure(f"stream error: {exc}") from exc
 
     tasks = [asyncio.create_task(op) for op in (
@@ -486,9 +588,13 @@ async def run_cli(provider: Provider, prompt: str, cwd: Path, *,
 
     if code != 0 or not stdout:
         reason = f"exited {code}" if code else "returned no text"
-        if quota_error(stderr) or (code and quota_error(stdout)):
+        noise = "\n".join(stream.non_json) if protocol != "plain" and stream.non_json else ""
+        if quota_error(stderr) or quota_error(noise) or (code and quota_error(stdout)):
             raise QuotaExceeded(f"{provider.label} usage limit reached.")
-        detail = (stderr or stdout)[-600:]
+        for message in (stderr, stdout, noise):
+            if message and needs_interactive_permission(message):
+                raise PermissionPromptError(f"{provider.label} {reason}. {message[-600:]}".strip())
+        detail = (stderr or stdout or noise)[-600:]
         if agy and not detail:
             detail = "No final response. Check agy login and run wranglr --doctor agy."
         raise failure(f"{reason}. {detail}".strip())

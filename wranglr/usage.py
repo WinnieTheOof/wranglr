@@ -145,10 +145,38 @@ async def _rpc(proc, message):
     if "id" not in message:
         return
     while line := await proc.stdout.readline():
-        response = json.loads(line)
+        try:
+            response = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(response, dict):
+            continue
         if response.get("id") == message["id"]:
-            return response["result"]
+            if "result" in response:
+                return response["result"]
+            raise ValueError(str(response.get("error") or "Missing RPC result"))
     raise EOFError
+
+
+def _parse_json_output(output: bytes) -> dict:
+    text = output.decode("utf-8", errors="replace").strip()
+    try:
+        data = json.loads(text)
+    except ValueError:
+        decoder = json.JSONDecoder()
+        pos = text.find("{")
+        while pos >= 0:
+            try:
+                data, _ = decoder.raw_decode(text, pos)
+                if isinstance(data, dict):
+                    return data
+            except ValueError:
+                pass
+            pos = text.find("{", pos + 1)
+        raise
+    if not isinstance(data, dict):
+        raise ValueError("Expected JSON object")
+    return data
 
 
 async def read_usage(key: str, binary: str, directory: Path, *,
@@ -178,7 +206,7 @@ async def read_usage(key: str, binary: str, directory: Path, *,
                             return None
                     if await proc.wait():
                         return None
-                    data = json.loads(output)
+                    data = _parse_json_output(output)
                     if command:
                         usage = claude_usage(data)
                         if usage.five or usage.week:

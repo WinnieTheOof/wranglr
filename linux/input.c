@@ -1,4 +1,7 @@
 #include "ui.h"
+#include <errno.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
 void field_set(Editor *e, const char *s) {
     g_string_assign(e->text, s);
@@ -21,6 +24,100 @@ static void insert(Editor *e, wint_t key) {
     int n = g_unichar_to_utf8(key,bytes);
     g_string_insert_len(e->text,e->pos,bytes,n);
     e->pos += n;
+}
+
+static bool clipboard_command(const char *const *argv, const char *input,
+                              gchar **output) {
+    GError *error = NULL;
+    GPid pid = 0;
+    gint input_fd = -1, output_fd = -1;
+    gint status = 0;
+    GSpawnFlags flags = G_SPAWN_SEARCH_PATH | G_SPAWN_STDERR_TO_DEV_NULL |
+                        G_SPAWN_DO_NOT_REAP_CHILD;
+    if (!g_spawn_async_with_pipes(NULL, (gchar **)argv, NULL, flags, NULL, NULL,
+                                  &pid, &input_fd, &output_fd, NULL, &error)) {
+        g_clear_error(&error);
+        return false;
+    }
+    bool ok = true;
+    if (input) {
+        const char *p = input;
+        size_t remaining = strlen(input);
+        while (remaining) {
+            ssize_t n = write(input_fd, p, remaining);
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) { ok = false; break; }
+            p += n;
+            remaining -= (size_t)n;
+        }
+    }
+    close(input_fd);
+    if (output) {
+        GString *buffer = g_string_sized_new(4096);
+        char chunk[4096];
+        for (;;) {
+            ssize_t n = read(output_fd, chunk, sizeof chunk);
+            if (n < 0 && errno == EINTR) continue;
+            if (n < 0) { ok = false; break; }
+            if (n == 0) break;
+            if (buffer->len < 256 * 1024) {
+                gsize keep = MIN((gsize)n, 256 * 1024 - buffer->len);
+                g_string_append_len(buffer, chunk, keep);
+            }
+        }
+        *output = g_string_free(buffer, FALSE);
+    } else {
+        close(output_fd);
+    }
+    int waited;
+    do { waited = waitpid(pid, &status, 0); } while (waited < 0 && errno == EINTR);
+    g_spawn_close_pid(pid);
+    if (waited < 0 || !g_spawn_check_wait_status(status, &error)) ok = false;
+    g_clear_error(&error);
+    if (!ok && output) g_clear_pointer(output, g_free);
+    return ok;
+}
+
+static void copy_editor(App *a, Editor *e) {
+    static const char *const wl[] = {"wl-copy", "--type", "text/plain;charset=utf-8", NULL};
+    static const char *const xc[] = {"xclip", "-selection", "clipboard", NULL};
+    static const char *const xs[] = {"xsel", "--clipboard", "--input", NULL};
+    if (!clipboard_command(wl, e->text->str, NULL) &&
+        !clipboard_command(xc, e->text->str, NULL) &&
+        !clipboard_command(xs, e->text->str, NULL))
+        notice(a, "Clipboard unavailable · install wl-clipboard, xclip or xsel");
+}
+
+static void paste_editor(App *a, Editor *e) {
+    static const char *const wl[] = {"wl-paste", "--no-newline", NULL};
+    static const char *const xc[] = {"xclip", "-selection", "clipboard", "-o", NULL};
+    static const char *const xs[] = {"xsel", "--clipboard", "--output", NULL};
+    gchar *text = NULL;
+    if (!clipboard_command(wl, NULL, &text) &&
+        !clipboard_command(xc, NULL, &text) &&
+        !clipboard_command(xs, NULL, &text)) {
+        g_free(text);
+        notice(a, "Clipboard unavailable · install wl-clipboard, xclip or xsel");
+        return;
+    }
+    const gchar *p = text ? text : "";
+    while (*p && e->text->len < 128 * 1024) {
+        gunichar ch = g_utf8_get_char_validated(p, -1);
+        if (ch == (gunichar)-1 || ch == (gunichar)-2) {
+            ++p;
+            continue;
+        }
+        const gchar *next = g_utf8_next_char(p);
+        if (ch == '\r') {
+            if (*next == '\n') ++next;
+            ch = '\n';
+        } else if (ch == '\t') {
+            ch = ' ';
+        }
+        insert(e, ch);
+        p = next;
+    }
+    g_free(text);
 }
 
 typedef struct { size_t start, end; } WrapRow;
@@ -486,6 +583,7 @@ static void mouse(App *a) {
             if (m.x<h.x || m.x>=h.x+h.width || m.y<h.y || m.y>=h.y+h.height) continue;
             if (h.key == HIT_ALLOW) command(a,"permission","yes",num(request,"token"));
             else if (h.key == HIT_ALLOW_SESSION) command(a,"permission","always",num(request,"token"));
+            else if (h.key == HIT_SUSPEND) command(a,"permission","suspend",num(request,"token"));
             else if (h.key == HIT_DECLINE) command(a,"permission","no",num(request,"token"));
             break;
         }
@@ -590,13 +688,30 @@ void input(App *a, wint_t key, bool special) {
     Json *request = g_queue_peek_head(a->permissions);
     if (request) {
         a->ctrl_t_chord = false;
-        bool tool = eq(str(request,"kind"),"tool");
-        if (matches_allow_key(str(a->state,"allow_key"), k))
+        const char *kind = str(request,"kind");
+        bool suspend_req = eq(kind,"suspend");
+        bool tool = eq(kind,"tool");
+        if (suspend_req) {
+            if (matches_allow_key(str(a->state,"allow_key"), k) || k == 19)
+                command(a,"permission","suspend",num(request,"token"));
+            else if (k == 27)
+                command(a,"permission","no",num(request,"token"));
+        } else if (matches_allow_key(str(a->state,"allow_key"), k))
             command(a,"permission","yes",num(request,"token"));
         else if (tool && k == 1)
             command(a,"permission","always",num(request,"token"));
+        else if (tool && num(request,"can_suspend") && k == 19)
+            command(a,"permission","suspend",num(request,"token"));
         else if (k == 27)
             command(a,"permission","no",num(request,"token"));
+        return;
+    }
+    if (k == 3 || k == 22) {
+        Editor *e = active_editor(a);
+        if (e) {
+            if (k == 3) copy_editor(a, e);
+            else paste_editor(a, e);
+        }
         return;
     }
     if (a->ctrl_t_chord) {

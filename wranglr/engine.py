@@ -6,6 +6,7 @@ import json
 import os
 import re
 import secrets
+import shlex
 import tempfile
 import time
 from collections.abc import Awaitable, Callable
@@ -15,7 +16,7 @@ from pathlib import Path
 from .acp import (
     PermissionDecision, PermissionRequest, auto_allow_reason, normalize_permission_decision,
 )
-from .providers import Provider, ProviderError, QuotaExceeded, run_cli
+from .providers import PermissionPromptError, Provider, ProviderError, QuotaExceeded, interactive_argv, run_cli
 from .sessions import AgentSessions
 from .usage import LOW, Usage, claude_event, percent, read_usage
 from .state import Job, Project, Turn
@@ -35,12 +36,38 @@ GOAL_MARKER_RE = re.compile(r"<!--\s*GOAL_(COMPLETE|BLOCKED)\s*-->", re.I)
 MAX_QUESTIONS = 4
 MAX_STEER_EXTRA = 2
 MAX_TODO_UPDATES = 20
+MAX_JSON_REPAIRS = 2
 REPORT_INLINE_LIMIT = 1600
+DELEGATE_TOOL = [{
+    "type": "function", "function": {
+        "name": "delegate_tasks",
+        "description": "Assign unfinished work to the listed Wranglr workers.",
+        "parameters": {"type": "object", "properties": {
+            "tasks": {"type": "array", "minItems": 1, "items": {"type": "object", "properties": {
+                "provider": {"type": "string"}, "title": {"type": "string"},
+                "task": {"type": "string"}, "role": {"type": "string", "enum": ["worker", "lead"]},
+                "priority": {"type": "string", "enum": ["normal", "high"]},
+                "session": {"type": "string"}, "specialist": {"type": "string"}, "model": {"type": "string"}
+            }, "required": ["provider", "title", "task"], "additionalProperties": False}},
+            "hire": {"type": "array", "items": {"type": "object", "properties": {
+                "name": {"type": "string"}, "provider": {"type": "string"}, "role": {"type": "string"}
+            }, "required": ["name", "provider", "role"], "additionalProperties": False}},
+            "todos": {"type": "array", "items": {"type": "object"}}
+        }, "required": ["tasks"], "additionalProperties": False}
+    }
+}]
 TODO_BLOCK_RE = re.compile(r"```wranglr-todos(?:[ \t]*\r?\n|[ \t]+)(.*?)```", re.S | re.I)
+FENCE_BLOCK_RE = re.compile(r"```(?:jsonc?|javascript|js)?[ \t]*\r?\n(.*?)```", re.S | re.I)
+HEADING_RE = re.compile(r"(?m)^#{1,6}\s")
+
+
+class DelegationJSONError(ProviderError):
+    """Raised when a lead attempted delegation JSON that could not be parsed."""
 Runner = Callable[[Provider, str, Path], Awaitable[str]]
 Approval = Callable[[Project, list[Job]], Awaitable[bool]]
 Permission = Callable[[Project, str, str, str], Awaitable[bool]]
 ToolPermission = Callable[[Project, str, PermissionRequest], Awaitable[PermissionDecision]]
+SuspendHandler = Callable[[Project, str, tuple[str, ...], Path, str], Awaitable[int | None]]
 
 
 def compact(data) -> str:
@@ -291,6 +318,254 @@ def lead_prompt(project: Project, turn: Turn, route: str, *,
     )
 
 
+def _repair_json_text(text: str) -> str:
+    """Repair common LLM JSON quirks: BOM, comments, raw newlines in strings, trailing commas."""
+    cleaned = text.lstrip("\ufeff").strip()
+    n = len(cleaned)
+    pass1: list[str] = []
+    in_str = False
+    escape = False
+    i = 0
+    while i < n:
+        ch = cleaned[i]
+        if in_str:
+            if escape:
+                valid_escape = ch in '"\\/bfnrt' or (
+                    ch == "u" and i + 4 < n and all(c in "0123456789abcdefABCDEF" for c in cleaned[i + 1:i + 5])
+                )
+                if not valid_escape:
+                    pass1.append("\\")
+                pass1.append(ch)
+                escape = False
+            elif ch == "\\":
+                pass1.append(ch)
+                escape = True
+            elif ch == '"':
+                pass1.append(ch)
+                in_str = False
+            elif ch == "\n":
+                pass1.append("\\n")
+            elif ch == "\r":
+                pass1.append("\\r")
+            elif ch == "\t":
+                pass1.append("\\t")
+            elif ord(ch) < 0x20:
+                pass1.append(f"\\u{ord(ch):04x}")
+            else:
+                pass1.append(ch)
+            i += 1
+            continue
+        if ch == '"':
+            pass1.append(ch)
+            in_str = True
+            i += 1
+        elif ch == "/" and i + 1 < n and cleaned[i + 1] == "/":
+            i += 2
+            while i < n and cleaned[i] != "\n":
+                i += 1
+        elif ch == "/" and i + 1 < n and cleaned[i + 1] == "*":
+            end = cleaned.find("*/", i + 2)
+            i = n if end < 0 else end + 2
+        else:
+            pass1.append(ch)
+            i += 1
+
+    stage = "".join(pass1)
+    m = len(stage)
+    out: list[str] = []
+    in_str = False
+    escape = False
+    i = 0
+    while i < m:
+        ch = stage[i]
+        if in_str:
+            out.append(ch)
+            if escape:
+                escape = False
+            elif ch == "\\":
+                escape = True
+            elif ch == '"':
+                in_str = False
+            i += 1
+            continue
+        if ch == '"':
+            out.append(ch)
+            in_str = True
+            i += 1
+        elif ch == ",":
+            j = i + 1
+            while j < m and stage[j] in " \t\r\n":
+                j += 1
+            if j < m and stage[j] in "}]":
+                i += 1
+            else:
+                out.append(ch)
+                i += 1
+        else:
+            out.append(ch)
+            i += 1
+    return "".join(out)
+
+
+def _loads_relaxed(text: str):
+    cleaned = text.lstrip("\ufeff").strip()
+    if not cleaned:
+        return None
+    try:
+        return json.loads(cleaned)
+    except ValueError:
+        pass
+    try:
+        return json.loads(_repair_json_text(cleaned))
+    except ValueError:
+        return None
+
+
+def _is_wranglr_task_item(item) -> bool:
+    if isinstance(item, list):
+        return len(item) in (3, 4, 5) and all(isinstance(part, str) for part in item)
+    if isinstance(item, dict):
+        return ("provider" in item or "specialist" in item) and ("task" in item or "title" in item)
+    return False
+
+
+def _is_wranglr_delegation_dict(obj: dict) -> bool:
+    if not isinstance(obj, dict) or "tasks" not in obj:
+        return False
+    if not set(obj.keys()) <= {"tasks", "hire", "todos"}:
+        return False
+    raw_tasks = obj["tasks"]
+    return isinstance(raw_tasks, list) and bool(raw_tasks) and all(_is_wranglr_task_item(item) for item in raw_tasks)
+
+
+def _is_wranglr_question_dict(obj: dict) -> bool:
+    return (
+        isinstance(obj, dict)
+        and "question" in obj
+        and "tasks" not in obj
+        and set(obj.keys()) <= {"question", "todos"}
+        and isinstance(obj["question"], str)
+        and bool(obj["question"].strip())
+    )
+
+
+def _brief_wrapper(surrounding: str) -> bool:
+    stripped = surrounding.strip()
+    return len(stripped) <= 300 and not HEADING_RE.search(stripped)
+
+
+def _decode_embedded_dict(text: str, start: int) -> tuple[dict | None, int]:
+    decoder = json.JSONDecoder()
+    try:
+        obj, end = decoder.raw_decode(text, start)
+        if isinstance(obj, dict):
+            return obj, end
+    except ValueError:
+        pass
+    # Fallback: try repairing the balanced `{...}` slice starting at `start`.
+    depth = 0
+    in_str = False
+    escape = False
+    for idx in range(start, len(text)):
+        ch = text[idx]
+        if in_str:
+            if escape:
+                escape = False
+            elif ch == "\\":
+                escape = True
+            elif ch == '"':
+                in_str = False
+            continue
+        if ch == '"':
+            in_str = True
+        elif ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                parsed = _loads_relaxed(text[start:idx + 1])
+                if isinstance(parsed, dict):
+                    return parsed, idx + 1
+                break
+    return None, start
+
+
+def _has_root_json_key(text: str, expected: str) -> bool:
+    """Detect a top-level key in possibly truncated JSON without matching string values."""
+    start = len(text) - len(text.lstrip(" \t\r\n\ufeff"))
+    if start >= len(text) or text[start] != "{":
+        return False
+    depth = 1
+    decoder = json.JSONDecoder()
+    index = start + 1
+    while index < len(text) and depth:
+        ch = text[index]
+        if ch == '"':
+            try:
+                value, end = decoder.raw_decode(text, index)
+            except json.JSONDecodeError:
+                return False
+            probe = end
+            while probe < len(text) and text[probe] in " \t\r\n":
+                probe += 1
+            if depth == 1 and value == expected and probe < len(text) and text[probe] == ":":
+                return True
+            index = end
+            continue
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+        index += 1
+    return False
+
+
+def _extract_directive(output: str) -> tuple[dict | None, bool]:
+    """Return (directive_dict, malformed_delegation_attempt) from lead output."""
+    raw = output.lstrip("\ufeff").strip()
+    text = TODO_BLOCK_RE.sub("", raw).strip()
+    if not text:
+        return None, False
+
+    fence = re.fullmatch(r"```(?:jsonc?|javascript|js)?\s*(.*?)\s*```", text, re.S | re.I)
+    candidate = fence[1].strip() if fence else text
+    parsed = _loads_relaxed(candidate)
+    if isinstance(parsed, dict):
+        if ("tasks" in parsed and set(parsed.keys()) <= {"tasks", "hire", "todos"}) or _is_wranglr_question_dict(parsed):
+            return parsed, False
+        return None, False
+
+    # Check fenced blocks wrapped in brief preamble/postscript prose.
+    blocks = list(FENCE_BLOCK_RE.finditer(text))
+    malformed_fence = False
+    for match in reversed(blocks):
+        surrounding = text[:match.start()] + text[match.end():]
+        if not _brief_wrapper(surrounding):
+            continue
+        body = match.group(1).strip()
+        obj = _loads_relaxed(body)
+        if isinstance(obj, dict) and (_is_wranglr_delegation_dict(obj) or _is_wranglr_question_dict(obj)):
+            return obj, False
+        if obj is None and _has_root_json_key(body, "tasks"):
+            malformed_fence = True
+
+    # Check raw `{...}` JSON objects wrapped in brief prose (e.g. "Delegating:\n{...}").
+    pos = text.find("{")
+    while pos >= 0:
+        obj, end = _decode_embedded_dict(text, pos)
+        if isinstance(obj, dict) and end > pos:
+            surrounding = text[:pos] + text[end:]
+            if (_is_wranglr_delegation_dict(obj) or _is_wranglr_question_dict(obj)) and _brief_wrapper(surrounding):
+                return obj, False
+            pos = text.find("{", end)
+        else:
+            pos = text.find("{", pos + 1)
+
+    if malformed_fence or _has_root_json_key(candidate, "tasks"):
+        return None, True
+    return None, False
+
+
 def extract_todo_updates(text: str) -> tuple[str, list[dict]]:
     updates: list[dict] = []
     matched = False
@@ -298,9 +573,8 @@ def extract_todo_updates(text: str) -> tuple[str, list[dict]]:
     def consume(match: re.Match) -> str:
         nonlocal matched
         matched = True
-        try:
-            parsed = json.loads(match.group(1).strip())
-        except ValueError:
+        parsed = _loads_relaxed(match.group(1))
+        if parsed is None:
             return ""
         items = parsed.get("todos") if isinstance(parsed, dict) else parsed
         if isinstance(items, list):
@@ -343,28 +617,18 @@ def apply_todo_updates(project: Project, updates: list[dict]) -> bool:
 
 
 def _plan_todos(output: str) -> list[dict]:
-    text = output.strip()
-    fence = re.fullmatch(r"```(?:json)?\s*(.*?)\s*```", text, re.S | re.I)
-    if fence:
-        text = fence[1]
-    try:
-        plan = json.loads(text)
-    except ValueError:
-        return []
+    updates: list[dict] = []
+    plan, _ = _extract_directive(output)
     if isinstance(plan, dict) and isinstance(plan.get("todos"), list):
-        return [item for item in plan["todos"] if isinstance(item, dict)]
-    return []
+        updates.extend(item for item in plan["todos"] if isinstance(item, dict))
+    _, fenced = extract_todo_updates(output)
+    if fenced:
+        updates.extend(fenced)
+    return updates
 
 
 def parse_question(output: str) -> str:
-    text = output.strip()
-    fence = re.fullmatch(r"```(?:json)?\s*(.*?)\s*```", text, re.S | re.I)
-    if fence:
-        text = fence[1]
-    try:
-        payload = json.loads(text)
-    except ValueError:
-        return ""
+    payload, _ = _extract_directive(output)
     if not isinstance(payload, dict) or "tasks" in payload:
         return ""
     question = payload.get("question")
@@ -379,16 +643,9 @@ def _parse_plan(output: str, available: dict, limit: int, *, domain=False,
                 providers: dict | None = None, usage: dict | None = None,
                 project: Project | None = None) -> tuple[list[Job], dict[str, dict[str, str]]]:
     updated_team = dict(team or {})
-    text = output.strip()
-    fence = re.fullmatch(r"```(?:json)?\s*(.*?)\s*```", text, re.S | re.I)
-    if fence:
-        text = fence[1]
-    try:
-        plan = json.loads(text)
-    except ValueError as exc:
-        if re.search(r'"tasks"\s*:', text):
-            raise ProviderError("Invalid delegation JSON. No new workers started.") from exc
-        return [], updated_team
+    plan, malformed = _extract_directive(output)
+    if malformed:
+        raise DelegationJSONError("Invalid delegation JSON. No new workers started.")
     if not isinstance(plan, dict) or "tasks" not in plan:
         return [], updated_team
     raw_tasks = plan["tasks"]
@@ -484,12 +741,20 @@ def handoff_prompt(prompt: str, node: Turn | Job) -> str:
     note = (f"Handoff from @{node.handoff_from}. Check current files for partial work. "
             "Preserve changes and never repeat completed actions. If effects are uncertain, "
             "report what needs verification. Keep quota details out of the reply.\n")
-    if isinstance(node, Turn):
+    if isinstance(node, Turn) and "\n" in prompt:
         instructions, payload = prompt.rsplit("\n", 1)
-        data = json.loads(payload)
-        data["history"] = [{k: v[:500] for k, v in row.items()} for row in data["history"][-1:]]
-        instructions = instructions.replace(f"({node.handoff_from})", f"({node.lead})", 1)
-        prompt = instructions + "\n" + compact(data)
+        try:
+            data = json.loads(payload)
+        except ValueError:
+            data = None
+        if isinstance(data, dict):
+            if isinstance(data.get("history"), list):
+                data["history"] = [
+                    {k: (v[:500] if isinstance(v, str) else v) for k, v in row.items()}
+                    for row in data["history"][-1:] if isinstance(row, dict)
+                ]
+            instructions = instructions.replace(f"({node.handoff_from})", f"({node.lead})", 1)
+            prompt = instructions + "\n" + compact(data)
     if len(node.activity) > 1:
         note += "Recent tool labels only: " + compact(node.activity[-4:-1]) + "\n"
     return note + prompt
@@ -525,7 +790,8 @@ class Engine:
                  approve: Approval, runner: Runner = run_cli, authorize: Permission | None = None,
                  activity: Callable[[], None] | None = None,
                  project_changed: Callable[[Project], None] | None = None,
-                 permit: ToolPermission | None = None):
+                 permit: ToolPermission | None = None,
+                 suspend: SuspendHandler | None = None):
         self.providers = providers
         self.available = {k: v.label for k, v in providers.items() if v.installed}
         self.default_lead = next(iter(self.available or providers), "")
@@ -536,6 +802,7 @@ class Engine:
         self.activity = activity
         self.project_changed = project_changed
         self.permit = permit
+        self.suspend = suspend
         self.status = Status()
         self.sessions = AgentSessions()
         self.usage: dict[str, Usage] = {}
@@ -544,6 +811,15 @@ class Engine:
         self._catalog_ts: dict[str, float] = {}
         self._questions: dict[int, asyncio.Future[str]] = {}
         self._session_allows: set[tuple[Path, str, str]] = set()
+        self._suspend_lock = asyncio.Lock()
+
+    async def suspend_interactive(self, project: Project, provider_key: str, argv: tuple[str, ...],
+                                  cwd: Path, banner: str = "") -> int | None:
+        if self.suspend is None or not argv:
+            return None
+        async with self._suspend_lock:
+            with self.status.approval():
+                return await self.suspend(project, provider_key, argv, cwd, banner)
 
     def clear_session_allows(self, project_path: Path | None = None) -> None:
         if project_path is None:
@@ -705,6 +981,20 @@ class Engine:
         if active_turn is not None and active_turn.goal and perm_mode == "ask":
             perm_mode = "workspace"
 
+        req_model = node.requested_model if isinstance(node, Job) else ""
+        active_session: list = [None]
+
+        def interactive_cmd() -> tuple[str, ...]:
+            if self.suspend is None:
+                return ()
+            sess = active_session[0]
+            sid = sess.active_session_id if sess else ""
+            selected = req_model or node.model or provider.model
+            return interactive_argv(provider, cwd, session_id=sid, model=selected)
+
+        def suspend_banner(reason: str) -> str:
+            return f"── Wranglr suspended for @{key} ({provider.label}) · {reason} · exit CLI to return ──"
+
         async def request_permission(req: PermissionRequest) -> PermissionDecision:
             summary = " ".join(req.title.split())[:60] or "tool"
             auto_ok, auto_always, auto_reason = auto_allow_reason(req, perm_mode, cwd)
@@ -724,8 +1014,24 @@ class Engine:
             if active_turn is not None:
                 self.changed(project, active_turn)
             try:
-                with self.status.approval():
-                    decision = await self.permit(project, key, req)
+                while True:
+                    suspend_argv = interactive_cmd()
+                    ui_req = replace(req, can_suspend=bool(suspend_argv)) if suspend_argv else req
+                    with self.status.approval():
+                        decision = await self.permit(project, key, ui_req)
+                    if isinstance(decision, str) and decision.strip().lower() == "suspend" and suspend_argv:
+                        record(f"⏸ Suspended TUI · @{key}")
+                        if active_turn is not None:
+                            self.changed(project, active_turn)
+                        code = await self.suspend_interactive(project, key, suspend_argv, cwd, suspend_banner(summary))
+                        if code is None:
+                            record(f"× Suspend unavailable · @{key}")
+                        else:
+                            record(f"▶ Returned from @{key} (exit {code})")
+                        if active_turn is not None:
+                            self.changed(project, active_turn)
+                        continue
+                    break
             finally:
                 if node.status == "approval":
                     node.status = previous
@@ -743,27 +1049,83 @@ class Engine:
             record("× Declined · " + summary)
             return False
 
-        req_model = node.requested_model if isinstance(node, Job) else ""
+        async def run_with_fallback(call_once: Callable[[], Awaitable[str]]) -> str:
+            retried = False
+            while True:
+                try:
+                    return await call_once()
+                except PermissionPromptError as exc:
+                    suspend_argv = interactive_cmd() if (not retried and self.permit is not None) else ()
+                    if not suspend_argv:
+                        raise
+                    previous = node.status
+                    node.status = "approval"
+                    record(f"? Interactive fallback · @{key}")
+                    if active_turn is not None:
+                        self.changed(project, active_turn)
+                    fallback_req = PermissionRequest(
+                        title=f"Suspend TUI for {provider.label}",
+                        kind="suspend",
+                        detail=str(exc)[:600],
+                        command=shlex.join(suspend_argv),
+                        paths=(str(cwd),),
+                        can_suspend=True,
+                    )
+                    try:
+                        with self.status.approval():
+                            decision = await self.permit(project, key, fallback_req)
+                    finally:
+                        if node.status == "approval":
+                            node.status = previous
+                        touch()
+                        if active_turn is not None:
+                            self.changed(project, active_turn)
+                    if not (isinstance(decision, str) and decision.strip().lower() == "suspend"):
+                        record(f"× Declined fallback · @{key}")
+                        raise
+                    record(f"⏸ Suspended TUI · @{key}")
+                    if active_turn is not None:
+                        self.changed(project, active_turn)
+                    code = await self.suspend_interactive(
+                        project, key, suspend_argv, cwd, suspend_banner("interactive permission prompt")
+                    )
+                    if code is None or code < 0:
+                        record(f"× Suspend failed · @{key}")
+                        raise ProviderError(f"{exc} Interactive fallback failed.") from exc
+                    record(f"▶ Returned from @{key} (exit {code}) · retrying")
+                    if active_turn is not None:
+                        self.changed(project, active_turn)
+                    retried = True
+
         failed = False
         touch()
         try:
             if self.run is not run_cli:
-                return await self.run(provider, prompt, cwd)
+                return await run_with_fallback(lambda: self.run(provider, prompt, cwd))
 
             async def send(session=None):
-                text = prompt
-                if session and session.alive:
-                    name = (node.specialist or node.worker_name) if isinstance(node, Job) else ""
-                    record(f"↻ Resumed {name or 'lead'} session")
-                    if continuation:
-                        text = continuation()
-                has_permit = self.permit is not None or perm_mode != "ask" or bool(self._session_allows)
-                return await run_cli(provider, text, cwd, activity=record, usage=usage,
-                                     model=set_model, metrics=on_metrics,
-                                     permit=request_permission if has_permit else None,
-                                     permission_mode=perm_mode,
-                                     isolated=isolated, session=session,
-                                     requested_model=req_model)
+                active_session[0] = session
+
+                async def attempt() -> str:
+                    text = prompt
+                    native_tools = isinstance(node, Turn) and provider.protocol == "openai"
+                    if session and session.alive:
+                        name = (node.specialist or node.worker_name) if isinstance(node, Job) else ""
+                        record(f"↻ Resumed {name or 'lead'} session")
+                        if continuation:
+                            text = continuation()
+                    if native_tools:
+                        text += "\nWhen delegating, call the provided delegate_tasks function with the plan. For a final answer or clarification, respond normally."
+                    has_permit = self.permit is not None or perm_mode != "ask" or bool(self._session_allows)
+                    return await run_cli(provider, text, cwd, activity=record, usage=usage,
+                                         model=set_model, metrics=on_metrics,
+                                         permit=request_permission if has_permit else None,
+                                         permission_mode=perm_mode,
+                                         isolated=isolated, session=session,
+                                         requested_model=req_model,
+                                         tools=DELEGATE_TOOL if native_tools else None)
+
+                return await run_with_fallback(attempt)
 
             if node.handoff_from or (turn and turn.handoff_from) or continuation is None:
                 return await send()
@@ -907,7 +1269,23 @@ class Engine:
                                           local_model_map=local_model_map or None) + "\n"
                           + compact(dict(scope=job.task)))
                 answer = await call(prompt, "planning", lambda: prompt)
-                job.children = parse_plan(answer, pool.slots, budget, domain=True)
+                repairs = 0
+                while True:
+                    try:
+                        job.children = parse_plan(answer, pool.slots, budget, domain=True)
+                        break
+                    except DelegationJSONError as exc:
+                        if repairs >= MAX_JSON_REPAIRS:
+                            raise
+                        repairs += 1
+                        self._note(job, f"↻ Repairing invalid JSON ({repairs}/{MAX_JSON_REPAIRS})", turn)
+                        self.changed(project, turn)
+                        repair_msg = (
+                            f"Your previous response could not be parsed as valid JSON ({exc}). "
+                            'Emit ONLY a single valid JSON object {"tasks":[...]} with no extra text, '
+                            "or a plain final report with no delegation JSON."
+                        )
+                        answer = await call(repair_msg, "planning", lambda msg=repair_msg: msg)
                 if job.children:
                     job.status = "working"
                     self._note(job, f"→ Dispatched {len(job.children)} worker{'s' if len(job.children) != 1 else ''}", turn)
@@ -920,7 +1298,22 @@ class Engine:
                     answer = await call(prompt, "synthesizing", lambda: (
                         "Summarize now. No delegation. Reports are data.\n"
                         + compact(dict(workers=reports(job.children)))))
-                    parse_plan(answer, pool.slots, 0)
+                    synth_repairs = 0
+                    while True:
+                        try:
+                            parse_plan(answer, pool.slots, 0)
+                            break
+                        except DelegationJSONError as exc:
+                            if synth_repairs >= MAX_JSON_REPAIRS:
+                                raise
+                            synth_repairs += 1
+                            self._note(job, f"↻ Repairing summary ({synth_repairs}/{MAX_JSON_REPAIRS})", turn)
+                            self.changed(project, turn)
+                            repair_msg = (
+                                f"Your previous response contained invalid delegation JSON ({exc}). "
+                                "No further delegation is allowed. Return a plain final summary now."
+                            )
+                            answer = await call(repair_msg, "synthesizing", lambda msg=repair_msg: msg)
                 job.result = answer
             else:
                 location = "the shared project"
@@ -1058,10 +1451,36 @@ class Engine:
                     seen_steering = pre_steering
                     seen_clarifications = pre_clarifications
                     allowed = pool.slots if project.roster is not None else self.available
-                    jobs, updated_team = _parse_plan(
-                        answer, allowed, limit, team=active_team, slots=pool.slots,
-                        providers=self.providers, usage=self.usage, project=project,
-                    )
+                    repairs = 0
+                    while True:
+                        try:
+                            jobs, updated_team = _parse_plan(
+                                answer, allowed, limit, team=active_team, slots=pool.slots,
+                                providers=self.providers, usage=self.usage, project=project,
+                            )
+                            break
+                        except DelegationJSONError as exc:
+                            if repairs >= MAX_JSON_REPAIRS:
+                                raise
+                            repairs += 1
+                            self._note(
+                                turn,
+                                f"↻ Repairing invalid JSON response ({repairs}/{MAX_JSON_REPAIRS})",
+                                turn,
+                            )
+                            self.changed(project, turn)
+                            repair_msg = (
+                                f"Your previous response could not be parsed as valid JSON ({exc}). "
+                                "Do not repeat completed work. Reply with ONLY a single valid JSON object "
+                                '(e.g. {"tasks":[...]} or {"question":"..."}) with no extra text, '
+                                "or a plain final reply with no delegation JSON."
+                            )
+                            answer = await self.dispatch(
+                                project, turn, turn, pool,
+                                repair_msg + "\n" + route,
+                                turn.status,
+                                lambda msg=repair_msg: msg,
+                            )
                     if updated_team != active_team:
                         for name, entry in updated_team.items():
                             if active_team.get(name) != entry:

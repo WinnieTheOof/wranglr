@@ -69,12 +69,12 @@ def _launcher(native):
     return [sys.executable, "-P", "-m", "wranglr"]
 
 
-def attach(project: Path | None, demo: bool, native: bool):
+def attach(project: Path | None, native: bool):
     """Reuse a named live terminal. Never attach to unrelated sessions."""
     hc = shutil.which("herdr-core") or shutil.which("hc")
     if not hc:
         raise ValueError("Install Herdr Core for --herdr, or run wranglr directly.")
-    name = "wranglr-demo" if demo else "wranglr"
+    name = "wranglr"
 
     def run(*args):
         try:
@@ -91,9 +91,7 @@ def attach(project: Path | None, demo: bool, native: bool):
     address = next((t["address"] for t in sessions if t.get("name") == name and t["state"] == "live"), None)
     if not address:
         cmd = _launcher(native)
-        if demo:
-            cmd.append("--demo")
-        elif project:
+        if project:
             directory = project.expanduser().resolve()
             if not directory.is_dir():
                 raise ValueError(f"Not a directory: {directory}")

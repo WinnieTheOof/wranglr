@@ -119,7 +119,6 @@ class CLITests(unittest.TestCase):
 
     def test_list_mutually_exclusive_and_rejects_project_arg(self):
         for argv in (
-            ["--list", "--demo"],
             ["-l", "--doctor"],
             ["--list", "--claude-status"],
             ["--herdr", "--list"],
@@ -141,7 +140,7 @@ class CLITests(unittest.TestCase):
 
         launched = []
 
-        def fake_native(store, providers, path, usage):
+        def fake_native(store, providers, path):
             # Store must be open during callback.
             store.db.execute("SELECT 1").fetchone()
             launched.append((store, path))
@@ -175,14 +174,14 @@ class CLITests(unittest.TestCase):
             ("cx/svc", client_dir),     # subsequence on path
         ):
             seen = []
-            code, _, err = self._run_cli([query], native=lambda s, p, path, u: seen.append(path))
+            code, _, err = self._run_cli([query], native=lambda s, p, path: seen.append(path))
             self.assertEqual(code, 0, f"query={query!r} err={err}")
             self.assertEqual(seen, [expected], f"query={query!r}")
 
     def test_ambiguous_saved_project_error_lists_up_to_five_candidates_and_closes_store(self):
         dirs = []
         for idx in range(1, 8):
-            d = self.home / "Projects" / f"demo-{idx}"
+            d = self.home / "Projects" / f"project-{idx}"
             d.mkdir(parents=True)
             dirs.append((d, "claude", float(idx * 10)))
         self._seed_projects(dirs)
@@ -196,16 +195,16 @@ class CLITests(unittest.TestCase):
             return store
 
         with patch("wranglr.__main__.Store", side_effect=tracking_store):
-            code, _, err = self._run_cli(["demo"], native=lambda *a: self.fail("should not launch"))
+            code, _, err = self._run_cli(["project"], native=lambda *a: self.fail("should not launch"))
 
         self.assertNotEqual(code, 0)
-        self.assertIn("Multiple projects match 'demo'", err)
-        # Most recently visited 5 are demo-7 down to demo-3.
+        self.assertIn("Multiple projects match 'project'", err)
+        # Most recently visited 5 are project-7 down to project-3.
         for idx in (7, 6, 5, 4, 3):
-            self.assertIn(f"demo-{idx}", err)
-            self.assertIn(f"~/Projects/demo-{idx}", err)
-        self.assertNotIn("demo-2", err)
-        self.assertNotIn("demo-1", err)
+            self.assertIn(f"project-{idx}", err)
+            self.assertIn(f"~/Projects/project-{idx}", err)
+        self.assertNotIn("project-2", err)
+        self.assertNotIn("project-1", err)
         self.assertEqual(len(opened), 1)
         with self.assertRaises(sqlite3.ProgrammingError):
             opened[0].db.execute("SELECT 1")
@@ -228,7 +227,7 @@ class CLITests(unittest.TestCase):
             ("direct-folder", home_dir),
         ):
             seen = []
-            code, _, err = self._run_cli([query], native=lambda s, p, path, u: seen.append(path))
+            code, _, err = self._run_cli([query], native=lambda s, p, path: seen.append(path))
             self.assertEqual(code, 0, f"query={query!r} err={err}")
             self.assertEqual(seen, [expected], f"query={query!r}")
 
@@ -265,13 +264,13 @@ class CLITests(unittest.TestCase):
 
         # Literal existing directory beats saved-project lookup.
         seen = []
-        code, _, err = self._run_cli(["local-proj"], native=lambda s, p, path, u: seen.append(path))
+        code, _, err = self._run_cli(["local-proj"], native=lambda s, p, path: seen.append(path))
         self.assertEqual(code, 0, err)
         self.assertEqual(seen, [literal_dir])
 
         # No project argument launches with path=None.
         seen.clear()
-        code, _, err = self._run_cli([], native=lambda s, p, path, u: seen.append(path))
+        code, _, err = self._run_cli([], native=lambda s, p, path: seen.append(path))
         self.assertEqual(code, 0, err)
         self.assertEqual(seen, [None])
 
@@ -294,20 +293,6 @@ class CLITests(unittest.TestCase):
         self.assertEqual(code, 0, err)
         self.assertIn("Claude returned a response", out)
 
-        # --demo with native closes its in-memory store cleanly.
-        demo_stores = []
-        code, _, err = self._run_cli(
-            ["--demo"],
-            native=lambda s, p, path, u: demo_stores.append((s, path, u)),
-            discover_providers=False,
-        )
-        self.assertEqual(code, 0, err)
-        self.assertEqual(len(demo_stores), 1)
-        self.assertIsNone(demo_stores[0][1])
-        self.assertIsNotNone(demo_stores[0][2])
-        with self.assertRaises(sqlite3.ProgrammingError):
-            demo_stores[0][0].db.execute("SELECT 1")
-
         # --claude-status persists JSON from stdin.
         payload = {"rate_limits": {"five_hour": {"used_percentage": 25}}}
         with patch("sys.stdin", io.StringIO(json.dumps(payload))):
@@ -319,11 +304,11 @@ class CLITests(unittest.TestCase):
         with patch("wranglr.herdr.attach") as attach:
             code, _, err = self._run_cli(["--herdr", str(literal_dir)], native=lambda *a: None, discover_providers=False)
         self.assertEqual(code, 0, err)
-        attach.assert_called_once_with(literal_dir, False, True)
+        attach.assert_called_once_with(literal_dir, True)
 
     def test_new_project_cli_flags(self):
         seen = []
-        code, _, err = self._run_cli(["--new", "brand-new"], native=lambda s, p, path, u: seen.append(path))
+        code, _, err = self._run_cli(["--new", "brand-new"], native=lambda s, p, path: seen.append(path))
         self.assertEqual(code, 0, err)
         expected = (self.cwd / "brand-new").resolve()
         self.assertEqual([expected], seen)
@@ -333,7 +318,7 @@ class CLITests(unittest.TestCase):
         seen.clear()
         code, _, err = self._run_cli(
             ["-n", "~/Projects/no-git-app", "--no-git"],
-            native=lambda s, p, path, u: seen.append(path),
+            native=lambda s, p, path: seen.append(path),
         )
         self.assertEqual(code, 0, err)
         expected_plain = (self.home / "Projects" / "no-git-app").resolve()
@@ -347,7 +332,6 @@ class CLITests(unittest.TestCase):
         for argv in (
             ["--new"],
             ["--no-git", "some-app"],
-            ["--new", "--demo", "some-app"],
             ["--new", "--list", "some-app"],
             ["--new", str(blocker)],
         ):

@@ -7,7 +7,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import AsyncMock
 
-from wranglr.demo import demo_app
+from tests.fixtures import sample_app
 from wranglr.engine import Engine
 from wranglr.providers import Provider, ProviderError, QuotaExceeded, run_cli
 from wranglr.state import Project, Turn
@@ -191,31 +191,29 @@ class RoutingTests(unittest.IsolatedAsyncioTestCase):
 
 
 class QuotaUITests(unittest.IsolatedAsyncioTestCase):
-    async def test_demo_approval_changes_active_order_without_auto_permission(self):
-        from wranglr.widgets import Handoff
+    async def test_auto_handoff_switches_active_provider_in_ui(self):
         from wranglr.swarm import ProviderRow
-        app = demo_app()
-        self.addCleanup(app.store.close)
-        release = asyncio.Event()
-        async def hold(*args):
-            await release.wait()
-            return "Finished"
-        app.engine.run = hold
-        async with app.run_test(size=(128, 36)) as pilot:
-            await pilot.press("f5", "a", "enter")
-            self.assertIsInstance(app.screen, Handoff)
-            await pilot.press("y")
-            self.assertIsInstance(app.screen, Handoff)
-            await pilot.press("enter")
-            await pilot.pause()
-            self.assertEqual("agy", app.query(ProviderRow).first().key)
-            release.set()
-            await pilot.pause()
-            self.assertEqual("codex", app.current.lead)
-            self.assertEqual("agy", app.current.turns[-1].lead)
+        with tempfile.TemporaryDirectory() as tmp:
+            app = sample_app(root=Path(tmp))
+            self.addCleanup(app.store.close)
+            app.current.handoff = "auto"
+            app.engine.usage["codex"] = Usage(Window(4), Window(62))
+            release = asyncio.Event()
+            async def hold(*args):
+                await release.wait()
+                return "Finished"
+            app.engine.run = hold
+            async with app.run_test(size=(128, 36)) as pilot:
+                await pilot.press("a", "enter")
+                await pilot.pause()
+                self.assertEqual("agy", app.query(ProviderRow).first().key)
+                release.set()
+                await pilot.pause()
+                self.assertEqual("codex", app.current.lead)
+                self.assertEqual("agy", app.current.turns[-1].lead)
 
     async def test_settings_are_per_project(self):
-        app = demo_app()
+        app = sample_app()
         self.addCleanup(app.store.close)
         async with app.run_test(size=(128, 36)) as pilot:
             await pilot.press("f4", "down", "enter", "end", "enter")

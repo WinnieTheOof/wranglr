@@ -273,7 +273,12 @@ class Store:
 
     def setting(self, key: str, default=None):
         row = self.db.execute("SELECT value FROM settings WHERE key=?", (key,)).fetchone()
-        return json.loads(row[0]) if row else default
+        if not row:
+            return default
+        try:
+            return json.loads(row[0])
+        except ValueError:
+            return default
 
     def configure(self, key: str, value) -> None:
         with self.db:
@@ -334,7 +339,13 @@ class Store:
         projects = []
         for path, lead in self.db.execute("SELECT path,lead FROM projects ORDER BY visited DESC"):
             rows = self.db.execute("SELECT id,data FROM turns WHERE project=? ORDER BY id", (path,))
-            projects.append(Project(Path(path), lead, [Turn.load(data, key) for key, data in rows],
+            loaded_turns = []
+            for key, data in rows:
+                try:
+                    loaded_turns.append(Turn.load(data, key))
+                except (ValueError, TypeError, KeyError):
+                    continue
+            projects.append(Project(Path(path), lead, loaded_turns,
                                     roster=self.setting("roster:" + path),
                                     handoff=self.setting("handoff:" + path, "ask"),
                                     todos=[Todo(t["text"], bool(t.get("done", False)))

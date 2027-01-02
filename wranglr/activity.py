@@ -8,6 +8,34 @@ from pathlib import Path
 
 from .economics import CallMetrics
 
+_ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+_MAX_NON_JSON_LINES = 24
+_MAX_NON_JSON_BYTES = 4096
+_MAX_MULTILINE_LINES = 200
+_MAX_MULTILINE_BYTES = 256 * 1024
+
+
+def strip_ansi(text: str) -> str:
+    return _ANSI_RE.sub("", text) if "\x1b" in text else text
+
+
+def parse_json_line(raw: bytes | str) -> tuple[object | None, bool, str]:
+    """Decode one stdout line as JSON, retrying once with ANSI escapes stripped."""
+    text = raw.decode(errors="replace") if isinstance(raw, (bytes, bytearray)) else raw
+    stripped = text.strip()
+    if not stripped:
+        return None, False, ""
+    try:
+        return json.loads(stripped), True, stripped
+    except ValueError:
+        cleaned = strip_ansi(stripped).strip()
+        if cleaned != stripped and cleaned:
+            try:
+                return json.loads(cleaned), True, cleaned
+            except ValueError:
+                pass
+        return None, False, cleaned
+
 
 def tool_label(name: str, inputs: dict) -> str:
     """Never include raw tool input, arguments, tool results or reasoning in the log."""
@@ -64,6 +92,20 @@ class Stream:
         self.limited = False
         self.text = ""
         self.error = ""
+        self.saw_json = False
+        self.non_json: list[str] = []
+        self._non_json_bytes = 0
+
+    def _record_non_json(self, text: str) -> None:
+        cleaned = text.strip()
+        if not cleaned or len(self.non_json) >= _MAX_NON_JSON_LINES:
+            return
+        remaining = _MAX_NON_JSON_BYTES - self._non_json_bytes
+        if remaining <= 0:
+            return
+        snippet = cleaned[:remaining]
+        self.non_json.append(snippet)
+        self._non_json_bytes += len(snippet)
 
     def _set_phase(self, phase: str, label: str) -> None:
         if self._phase != phase:
@@ -91,7 +133,9 @@ class Stream:
         payload = event.get(kind) if isinstance(kind, str) and isinstance(event.get(kind), dict) else {}
         self._report_model(_first_str(payload.get("model"), payload.get("model_name"), event.get("model")))
         if kind == "step_update":
-            step = event.get("step_update") or {}
+            step = event.get("step_update")
+            if not isinstance(step, dict):
+                return
             step_type = step.get("step_type")
             if step_type in ("thought", "thinking", "reasoning"):
                 self._set_phase("thinking", "… Thinking")
@@ -101,13 +145,17 @@ class Stream:
                 return
             if step_type != "tool":
                 return
-            info = step.get("tool_info") or {}
-            name = step.get("tool_name") or info.get("name") or "tool"
+            info = step.get("tool_info")
+            info = info if isinstance(info, dict) else {}
+            name = _first_str(step.get("tool_name"), info.get("name"), "tool")
             mark = "× " if info.get("error") else "✓ " if step.get("state") == "DONE" else "› "
             self._phase = ""
             self.emit(mark + tool_label(name, {}))
         elif event["event"] == "result":
-            result = event.get("result") or {}
+            result = event.get("result")
+            if not isinstance(result, dict):
+                self.error = str(result or "Missing Agy result status")
+                return
             status = result.get("status")
             response = result.get("response")
             if status != "SUCCESS" or result.get("error"):
@@ -144,53 +192,68 @@ class Stream:
         if "rate_limits" in event or kind == "rate_limit_event":
             self.usage(event)
         if kind == "rate_limit_event":
-            info = event.get("rate_limit_info") or {}
-            if info.get("status") == "rejected":
+            info = event.get("rate_limit_info")
+            if isinstance(info, dict) and info.get("status") == "rejected":
                 self.limited = True
         if kind == "assistant" and event.get("error") == "rate_limit":
             self.limited = True
         if kind in ("item.started", "item.completed"):
-            item = event.get("item") or {}
+            item = event.get("item")
+            if not isinstance(item, dict):
+                return
             action = item.get("type")
             if action == "reasoning" and kind == "item.started":
                 self._set_phase("thinking", "… Thinking")
             elif action == "agent_message" and kind == "item.started":
                 self._set_phase("drafting", "✎ Drafting response")
             elif action == "agent_message" and kind == "item.completed":
-                self.text = item.get("text", "")
+                text = item.get("text")
+                if isinstance(text, str):
+                    self.text = text
             elif action in ("command_execution", "mcp_tool_call", "file_change",
                             "web_search", "collab_tool_call"):
-                name = item.get("tool") or ("run" if action == "command_execution" else action)
+                name = _first_str(item.get("tool"), "run" if action == "command_execution" else action)
                 mark = "› " if kind == "item.started" else "✓ "
                 if item.get("status") == "failed" or item.get("exit_code"):
                     mark = "× "
                 self._phase = ""
                 self.emit(mark + tool_label(name, item))
         elif kind == "content_block_start":
-            block_type = (event.get("content_block") or {}).get("type")
+            block = event.get("content_block")
+            block_type = block.get("type") if isinstance(block, dict) else None
             if block_type == "thinking":
                 self._set_phase("thinking", "… Thinking")
             elif block_type == "text":
                 self._set_phase("drafting", "✎ Drafting response")
         elif kind == "assistant":
-            blocks = (event.get("message") or {}).get("content", [])
+            message = event.get("message")
+            blocks = message.get("content", []) if isinstance(message, dict) else []
             if isinstance(blocks, str):
                 self.text = blocks
                 if blocks.strip():
                     self._set_phase("drafting", "✎ Drafting response")
                 return
+            if not isinstance(blocks, list):
+                return
             texts = []
             for block in blocks:
+                if not isinstance(block, dict):
+                    continue
                 if block.get("type") == "thinking":
                     self._set_phase("thinking", "… Thinking")
                 elif block.get("type") == "tool_use":
                     self._phase = ""
-                    self.emit("› " + tool_label(block.get("name", "tool"), block.get("input") or {}))
+                    tool_input = block.get("input")
+                    self.emit("› " + tool_label(
+                        _first_str(block.get("name"), "tool"),
+                        tool_input if isinstance(tool_input, dict) else {},
+                    ))
                 elif block.get("type") == "text":
-                    text = block.get("text", "")
-                    texts.append(text)
-                    if text.strip():
-                        self._set_phase("drafting", "✎ Drafting response")
+                    text = block.get("text")
+                    if isinstance(text, str):
+                        texts.append(text)
+                        if text.strip():
+                            self._set_phase("drafting", "✎ Drafting response")
             if texts:
                 self.text = "\n".join(texts)
         elif kind == "result":
@@ -207,13 +270,46 @@ class Stream:
             self.limited |= quota_error(str(error))
 
     async def read(self, stream: asyncio.StreamReader) -> str:
+        pending: list[str] = []
+        pending_bytes = 0
         try:
             while line := await stream.readline():
-                if not line.strip():
+                event, ok, cleaned = parse_json_line(line)
+                if not cleaned:
                     continue
-                event = json.loads(line)
-                if isinstance(event, dict):
-                    self.process(event)
+                if ok:
+                    if pending:
+                        self._record_non_json("\n".join(pending))
+                        pending.clear()
+                        pending_bytes = 0
+                    self.saw_json = True
+                    if isinstance(event, dict):
+                        self.process(event)
+                    continue
+                if pending:
+                    pending.append(cleaned)
+                    pending_bytes += len(cleaned) + 1
+                    try:
+                        combined = json.loads("\n".join(pending))
+                    except ValueError:
+                        if len(pending) >= _MAX_MULTILINE_LINES or pending_bytes > _MAX_MULTILINE_BYTES:
+                            self._record_non_json("\n".join(pending))
+                            pending.clear()
+                            pending_bytes = 0
+                        continue
+                    pending.clear()
+                    pending_bytes = 0
+                    self.saw_json = True
+                    if isinstance(combined, dict):
+                        self.process(combined)
+                    continue
+                if cleaned.startswith("{"):
+                    pending.append(cleaned)
+                    pending_bytes = len(cleaned)
+                else:
+                    self._record_non_json(cleaned)
+            if pending:
+                self._record_non_json("\n".join(pending))
         finally:
             self.emit_metrics()
         if self.limited or quota_error(self.error):

@@ -184,6 +184,54 @@ static bool open_diff(App *a, const char *text) {
     return true;
 }
 
+static void start_suspend(App *a, Json *obj) {
+    int token = num(obj, "token");
+    if (token <= 0) return;
+    if (a->viewer) {
+        command(a, "suspend_done", "busy", token);
+        return;
+    }
+    Json *argv_json = get(obj, "argv");
+    int argc = json_object_is_type(argv_json, json_type_array) ? count(argv_json) : 0;
+    if (argc <= 0) {
+        command(a, "suspend_done", "error", token);
+        return;
+    }
+    g_autoptr(GPtrArray) args = g_ptr_array_new();
+    for (int i = 0; i < argc; ++i) {
+        const char *s = json_object_get_string(at(argv_json, i));
+        if (!s) {
+            command(a, "suspend_done", "error", token);
+            return;
+        }
+        g_ptr_array_add(args, (gpointer)s);
+    }
+    if (!*(const char *)g_ptr_array_index(args, 0)) {
+        command(a, "suspend_done", "error", token);
+        return;
+    }
+    g_ptr_array_add(args, NULL);
+    const char *cwd = str(obj, "cwd");
+    const char *banner = str(obj, "banner");
+    def_prog_mode();
+    fputs("\033[?2004l", stdout);
+    endwin();
+    if (*banner) {
+        fputs(banner, stdout);
+        fputc('\n', stdout);
+    }
+    fflush(stdout);
+    if (!g_spawn_async(*cwd ? cwd : NULL, (char **)args->pdata, NULL,
+                       G_SPAWN_DO_NOT_REAP_CHILD | G_SPAWN_CHILD_INHERITS_STDIN | G_SPAWN_SEARCH_PATH,
+                       NULL, NULL, &a->viewer, NULL)) {
+        restore_terminal(a);
+        command(a, "suspend_done", "error", token);
+        return;
+    }
+    a->suspend_token = token;
+    signal(SIGINT, SIG_IGN);
+}
+
 static bool viewer_active(App *a, bool closing) {
     if (!a->viewer) return false;
     if (closing) kill(a->viewer,SIGKILL);
@@ -191,10 +239,21 @@ static bool viewer_active(App *a, bool closing) {
     pid_t pid;
     do { pid=waitpid(a->viewer,&status,closing ? 0 : WNOHANG); } while (pid<0 && errno==EINTR);
     if (!pid) return true;
+    int tok = a->suspend_token;
+    a->suspend_token = 0;
     g_spawn_close_pid(a->viewer);
     a->viewer=0;
     restore_terminal(a);
-    if (pid<0 || !WIFEXITED(status) || WEXITSTATUS(status)) notice(a,"Neovim failed · try /diff");
+    if (tok > 0) {
+        if (!closing) {
+            char code_str[16];
+            int code = (pid > 0 && WIFEXITED(status)) ? WEXITSTATUS(status) : -1;
+            snprintf(code_str, sizeof code_str, "%d", code);
+            command(a, "suspend_done", code_str, tok);
+        }
+    } else if (pid<0 || !WIFEXITED(status) || WEXITSTATUS(status)) {
+        notice(a,"Neovim failed · try /diff");
+    }
     return false;
 }
 
@@ -279,6 +338,8 @@ static void receive(App *a, Json *obj) {
     } else if (eq(event, "notice")) {
         a->sending = false;
         notice(a, str(obj, "text"));
+    } else if (eq(event,"suspend")) {
+        start_suspend(a, obj);
     } else if (eq(event,"permission")) {
         g_queue_push_tail(a->permissions, json_object_get(obj));
     } else if (eq(event,"resolved")) {
@@ -308,7 +369,13 @@ static bool pump(App *a, int fd, GString *buf) {
         while ((end = memchr(buf->str, '\n', buf->len))) {
             *end = 0;
             Json *obj = json_tokener_parse(buf->str);
-            if (obj) { receive(a, obj); json_object_put(obj); dirty = true; }
+            if (obj) {
+                if (json_object_is_type(obj, json_type_object)) {
+                    receive(a, obj);
+                    dirty = true;
+                }
+                json_object_put(obj);
+            }
             g_string_erase(buf, 0, end - buf->str + 1);
         }
     }
@@ -359,6 +426,8 @@ int main(int argc, char **argv) {
         if (a.quit) { failed=true; break; }
         if (a.viewer) {
             if (viewer_active(&a,false)) { g_usleep(50000); continue; }
+            flush_commands(&a);
+            if (a.quit) { failed=true; break; }
             dirty=true;
         }
         if (dirty || tick != time(NULL)) { draw(&a); tick=time(NULL); dirty=false; }

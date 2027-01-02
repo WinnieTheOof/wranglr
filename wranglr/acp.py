@@ -7,7 +7,11 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
 
-from .activity import quota_error, tool_label
+from .activity import parse_json_line, quota_error, tool_label
+
+_MAX_NON_JSON_RUN = 64
+_MAX_NON_JSON_LINES = 24
+_MAX_NON_JSON_BYTES = 4096
 from .economics import CallMetrics
 
 MAX_STDERR = 64 * 1024
@@ -22,10 +26,30 @@ class PermissionRequest:
     options: tuple[dict, ...] = ()
     command: str = ""
     paths: tuple[str, ...] = ()
+    can_suspend: bool = False
 
 
 PermissionDecision = bool | str
 PermissionHandler = Callable[[PermissionRequest], Awaitable[PermissionDecision]]
+
+_INTERACTIVE_PERMISSION_RE = re.compile(
+    r"\b(?:waiting for (?:user )?(?:input|approval|confirmation)|open agy in this project|"
+    r"approval (?:is )?required|requires? (?:user |interactive )?(?:approval|confirmation)|"
+    r"permission (?:is )?required|tool permissions?|interactive approval|"
+    r"cannot prompt\b[^\n]*\bnon[- ]interactive|"
+    r"""trust\b[^\n.!?]*\bdirectory|press ['"]?y['"]? to|approve this)\b""",
+    re.IGNORECASE,
+)
+_OS_PERMISSION_RE = re.compile(
+    r"\b(?:read|write|execute|file|root|admin|administrator|access|filesystem) permission (?:is )?required\b|"
+    r"\btrust (?:store|anchor|certificate) directory\b", re.IGNORECASE,
+)
+
+
+def needs_interactive_permission(message: str) -> bool:
+    """Recognize CLI prompts that need a user response in a terminal."""
+    return bool(_INTERACTIVE_PERMISSION_RE.search(_OS_PERMISSION_RE.sub("", message or "")))
+
 
 _SENSITIVE_PATH_RE = re.compile(
     r"(?:^|[\\/])(?:\.ssh|\.aws|\.gnupg|\.netrc|\.kube|\.docker|\.config[\\/]gh|"
@@ -317,16 +341,14 @@ def _error_message(error) -> str:
     return str(error or "ACP request failed")
 
 
-class ACPConnection:
-    """One private stdio connection, with a fresh set of callbacks per prompt."""
+class _StdioConnection:
+    """Own the subprocess and its stderr reader for the lifetime of a session."""
 
     def __init__(self, proc: asyncio.subprocess.Process,
                  stop: Callable[[asyncio.subprocess.Process], Awaitable[None]]):
         self.proc = proc
         self.stop = stop
         self.stderr_task = asyncio.create_task(_read_stderr_tail(proc.stderr))
-        self.session_id = ""
-        self.next_id = 0
         self.seen_model = ""
 
     @property
@@ -353,11 +375,27 @@ class ACPConnection:
             if proc.returncode is None:
                 await self.stop(proc)
 
+    async def _send(self, payload: dict) -> None:
+        data = (json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n").encode()
+        self.proc.stdin.write(data)
+        await self.proc.stdin.drain()
+
+
+class ACPConnection(_StdioConnection):
+    """One private stdio connection, with a fresh set of callbacks per prompt."""
+
+    def __init__(self, proc: asyncio.subprocess.Process,
+                 stop: Callable[[asyncio.subprocess.Process], Awaitable[None]]):
+        super().__init__(proc, stop)
+        self.session_id = ""
+        self.next_id = 0
+
     async def prompt(self, prompt: str, cwd: Path, *, label: str, max_output: int,
                      failure: Callable[[str], Exception], quota_exc: type[Exception],
                      activity: Callable[[str], None], model: Callable[[str], None],
                      permit: PermissionHandler | None,
-                     metrics: Callable[[dict], None] | None = None) -> str:
+                     metrics: Callable[[dict], None] | None = None,
+                     permission_exc: type[Exception] | None = None) -> str:
         proc = self.proc
         chunks: list[str] = []
         output_size = 0
@@ -379,10 +417,8 @@ class ACPConnection:
                 model(name)
 
         async def send(payload: dict) -> None:
-            data = (json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n").encode()
             try:
-                proc.stdin.write(data)
-                await proc.stdin.drain()
+                await self._send(payload)
             except (BrokenPipeError, ConnectionResetError) as exc:
                 raise failure("closed ACP stdin unexpectedly.") from exc
 
@@ -457,6 +493,9 @@ class ACPConnection:
             self.next_id += 1
             req_id = self.next_id
             await send({"jsonrpc": "2.0", "id": req_id, "method": method, "params": params})
+            non_json: list[str] = []
+            non_json_bytes = 0
+            non_json_run = 0
             while True:
                 try:
                     line = await proc.stdout.readline()
@@ -465,18 +504,31 @@ class ACPConnection:
                 if not line:
                     code = await proc.wait()
                     stderr = await asyncio.shield(self.stderr_task)
-                    if quota_error(stderr):
+                    detail = "\n".join(filter(None, ("\n".join(non_json), stderr)))
+                    if quota_error(detail):
                         raise quota_exc(f"{label} usage limit reached.")
-                    detail = stderr[-600:] or "No final response."
                     reason = f"exited {code}" if code else "closed ACP connection"
-                    raise failure(f"{reason}. {detail}".strip())
-                stripped = line.strip()
-                if not stripped:
+                    if permission_exc is not None and needs_interactive_permission(detail):
+                        raise permission_exc(f"{label} {reason}. {detail[-600:]}".strip())
+                    raise failure(f"{reason}. {detail[-600:] or 'No final response.'}".strip())
+                msg, ok, text = parse_json_line(line)
+                if not text:
                     continue
-                try:
-                    msg = json.loads(stripped)
-                except ValueError as exc:
-                    raise failure(f"ACP stream error: {exc}") from exc
+                if not ok:
+                    if len(non_json) < _MAX_NON_JSON_LINES and non_json_bytes < _MAX_NON_JSON_BYTES:
+                        snippet = text[: _MAX_NON_JSON_BYTES - non_json_bytes]
+                        non_json.append(snippet)
+                        non_json_bytes += len(snippet)
+                    non_json_run += 1
+                    if non_json_run > _MAX_NON_JSON_RUN:
+                        sample = "\n".join(non_json[-10:])
+                        if quota_error(sample):
+                            raise quota_exc(f"{label} usage limit reached.")
+                        if permission_exc is not None and needs_interactive_permission(sample):
+                            raise permission_exc(f"{label} {sample[-600:]}".strip())
+                        raise failure(f"ACP non-JSON output: {sample[-400:]}")
+                    continue
+                non_json_run = 0
                 if not isinstance(msg, dict):
                     continue
                 if "method" in msg:

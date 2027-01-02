@@ -142,7 +142,6 @@ def main(native=None, argv=None):
                         help="skip git init when creating a project with --new")
     parser.add_argument("--herdr", action="store_true", help="start or reattach to a persistent Herdr Core terminal")
     mode = parser.add_mutually_exclusive_group()
-    mode.add_argument("--demo", action="store_true", help="open a simulated offline workspace")
     mode.add_argument("--doctor", nargs="?", const="all", metavar="PROVIDER",
                       help="list provider executables/endpoints, or specify an ID to send one small diagnostic prompt")
     mode.add_argument("--tailnet", action="store_true",
@@ -155,12 +154,12 @@ def main(native=None, argv=None):
     if args.new:
         if not args.project:
             parser.error("--new requires a project path or name")
-        if args.demo or args.doctor or args.tailnet or args.claude_status or args.list:
+        if args.doctor or args.tailnet or args.claude_status or args.list:
             parser.error("--new takes a project directory")
     if args.herdr:
         from .herdr import attach
-        if args.doctor or args.tailnet or args.claude_status or args.list or (args.project and args.demo):
-            parser.error("--herdr takes a project directory or --demo")
+        if args.doctor or args.tailnet or args.claude_status or args.list:
+            parser.error("--herdr takes a project directory")
         target = args.project
         if args.new:
             try:
@@ -168,7 +167,7 @@ def main(native=None, argv=None):
             except ValueError as exc:
                 parser.error(str(exc))
         try:
-            return attach(target, args.demo, native is not None)
+            return attach(target, native is not None)
         except (ValueError, KeyError, TypeError, OSError) as exc:
             parser.exit(1, f"Could not open Herdr session: {exc}\n")
     if args.tailnet:
@@ -182,7 +181,12 @@ def main(native=None, argv=None):
         return
     state = data_dir(Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state"), "chat.sqlite3")
     if args.claude_status:
-        save_claude_status(state, json.load(sys.stdin))
+        try:
+            payload = json.load(sys.stdin)
+        except ValueError:
+            return
+        if isinstance(payload, dict):
+            save_claude_status(state, payload)
         return
     if args.list:
         if args.project:
@@ -193,62 +197,49 @@ def main(native=None, argv=None):
         finally:
             store.close()
         return
-    if args.demo:
-        if args.project:
-            parser.error("--demo uses simulated projects")
-        if native:
-            from .demo import demo_data
-            store, providers, usage = demo_data()
-            try:
-                return native(store, providers, None, usage)
-            finally:
-                store.close()
-        from .demo import demo_app
-        app = demo_app()
-    else:
-        config = data_dir(Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config"), "providers.toml")
+    config = data_dir(Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config"), "providers.toml")
+    try:
+        providers = discover(config / "providers.toml")
+    except (ValueError, OSError) as exc:
+        parser.error(f"Cannot load providers.toml: {exc}")
+    if args.doctor and args.doctor != "all":
+        if args.doctor not in providers:
+            parser.error(f"Unknown provider {args.doctor!r}. Run wranglr --doctor to list providers.")
+        provider = providers[args.doctor]
         try:
-            providers = discover(config / "providers.toml")
-        except (ValueError, OSError) as exc:
-            parser.error(f"Cannot load providers.toml: {exc}")
-        if args.doctor and args.doctor != "all":
-            if args.doctor not in providers:
-                parser.error(f"Unknown provider {args.doctor!r}. Run wranglr --doctor to list providers.")
-            provider = providers[args.doctor]
-            try:
-                asyncio.run(check_provider(provider))
-            except ProviderError as exc:
-                parser.exit(1, f"{exc}\n")
-            print(f"{provider.label} returned a response through Wranglr.")
-            return
-        if args.doctor:
-            for name, provider in providers.items():
-                target = provider.endpoint or (provider.command[0] if provider.command else "unavailable")
-                print(f"{name:15} {target}")
-            return
-        store = Store(state)
+            asyncio.run(check_provider(provider))
+        except ProviderError as exc:
+            parser.exit(1, f"{exc}\n")
+        print(f"{provider.label} returned a response through Wranglr.")
+        return
+    if args.doctor:
+        for name, provider in providers.items():
+            target = provider.endpoint or (provider.command[0] if provider.command else "unavailable")
+            print(f"{name:15} {target}")
+        return
+    store = Store(state)
+    try:
+        if args.new:
+            path, _ = create_project_directory(args.project, init_git=not args.no_git, base=Path.cwd())
+        else:
+            path = resolve_project(args.project, store) if args.project else None
+    except (ProjectLookupError, ValueError) as exc:
+        store.close()
+        parser.error(str(exc))
+    except BaseException:
+        store.close()
+        raise
+    if native:
         try:
-            if args.new:
-                path, _ = create_project_directory(args.project, init_git=not args.no_git, base=Path.cwd())
-            else:
-                path = resolve_project(args.project, store) if args.project else None
-        except (ProjectLookupError, ValueError) as exc:
+            return native(store, providers, path)
+        finally:
             store.close()
-            parser.error(str(exc))
-        except BaseException:
-            store.close()
-            raise
-        if native:
-            try:
-                return native(store, providers, path, None)
-            finally:
-                store.close()
-        try:
-            from .app import Wranglr
-            app = Wranglr(store, providers, path)
-        except BaseException:
-            store.close()
-            raise
+    try:
+        from .app import Wranglr
+        app = Wranglr(store, providers, path)
+    except BaseException:
+        store.close()
+        raise
 
     try:
         app.run()

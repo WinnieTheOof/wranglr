@@ -61,50 +61,54 @@ class Terminal:
 
 with tempfile.TemporaryDirectory() as home:
     root = Path(home)
-    term = Terminal("--demo", root=root)
-    term.expect("Wranglr")
+    clip_root = root / "clip"
+    clip_proj = clip_root / "proj"
+    clip_proj.mkdir(parents=True)
+    clip_tools = clip_root / "tools"
+    clip_tools.mkdir(exist_ok=True)
+    copied = clip_root / "clipboard-copy.txt"
+    wl_paste = clip_tools / "wl-paste"
+    wl_paste.write_text("#!/bin/sh\nprintf 'clipboard line one\\nclipboard line two'\n")
+    wl_paste.chmod(0o700)
+    wl_copy = clip_tools / "wl-copy"
+    wl_copy.write_text("#!/bin/sh\n/usr/bin/cat > '" + str(copied) + "'\n")
+    wl_copy.chmod(0o700)
+    clip_config = clip_root / "wranglr"
+    clip_config.mkdir(exist_ok=True)
+    (clip_config / "providers.toml").write_text(
+        'builtins = false\n'
+        '[providers.alpha]\nlabel = "Alpha"\nmodel = "alpha-model-1"\n'
+        'command = ["/bin/sh", "-c", "read line; echo alpha-ok"]\n'
+        '[providers.beta]\nlabel = "Beta"\nmodel = "beta-model-1"\n'
+        'command = ["/bin/sh", "-c", "read line; echo beta-ok"]\n'
+    )
+    term = Terminal(str(clip_proj), root=clip_root)
     term.expect("TODAY")
-    term.expect("gpt-5.3-codex")
-    term.expect("Review pull")
-    term.expect("claude-sonnet-4")
-    term.expect("Indexing")
-    term.expect("gemini-2.5-pro")
-    term.expect("18%")
+    term.expect("Message the orchestrator")
+    term.expect("WRANGLR")
+    term.send("\x16")  # Ctrl+V reads the clipboard into the composer.
+    term.expect("clipboard line two")
+    term.send("\x03")  # Ctrl+C copies the active draft.
+    deadline = time.monotonic() + 2
+    while not copied.exists() and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert copied.read_text() == "clipboard line one\nclipboard line two"
+    term.send("\x15")  # Clear the draft before continuing.
     term.send("\x10")
     term.expect("Choose orchestrator")
-    term.expect("gpt-5.3-codex")
-    term.expect("claude-sonnet-4")
-    term.expect("gemini-2.5-pro")
+    term.expect("alpha-model-1")
+    term.expect("beta-model-1")
     term.send("\x1b")
-    term.expect("does Atlas build its search index?")
-    term.send("\tj\r")
-    term.expect("Swarm activity")
-    term.expect("@claude · claude-sonnet-4")
-    term.expect("Ask this lead")
-    term.send("What next?\r")
-    term.expect("touches every row")
-    term.send("\x1b\x1b")
-    term.expect("Tab Focus")
+    term.expect("Message the orchestrator")
     term.send("\x1b[15~")  # F5
     term.expect("Refreshing usage")
-    term.send("@codex: Check the index\r")
-    term.expect("Permission required")
-    term.expect("@agy")
-    term.expect("Enter  Allow")
-    term.send("\r")
-    term.expect("Demo complete")
     term.resize(24, 80)
     term.expect("Message the orchestrator")
     term.send("\x12")
     term.expect("PROVIDERS")
     term.send("\x1b\x0f")
     term.expect("Switch project")
-    term.send("\x1bOB\r")  # Down
-    term.expect("What should the team tackle?")
-    term.send("\x1bOQ")  # F2 reveals left sidebar on beacon to verify global TODAY is shared.
-    term.expect("TODAY")
-    term.expect("Review pull")
-    term.send("\x1b")  # Back to chat.
+    term.send("\x1b")
     term.send("\x1bOS")  # F4
     term.expect("Quota handoffs")
     term.send("\r")
@@ -113,16 +117,10 @@ with tempfile.TemporaryDirectory() as home:
     term.expect("Choose an enabled provider")
     term.quit()
     assert not (root / "wranglr/chat.sqlite3").exists()
-    print("OK · demo, models in swarm/picker/details, global TODAY, lead follow-up, quota handoff, resize and navigation")
+    print("OK · clipboard, models in picker, quota handoff, resize and navigation")
 
-    term = Terminal("--demo", root=root)
-    term.expect("18%")
-    term.send("\x1b[15~")
-    term.expect("Refreshing usage")
-    term.send("Test the reset flow\r")
-    term.expect("Permission required")
-    term.quit()
-    print("OK · exit with a pending approval")
+    tools = root / "tools"
+    tools.mkdir(exist_ok=True)
 
     config = root / "wranglr"
     config.mkdir(exist_ok=True)
@@ -722,6 +720,93 @@ while req := recv():
     term.expect("GOAL_VERIFIED_OK")
     term.quit()
     print("OK · /goal autonomous audit loop, workspace auto-permissions and Ctrl+A session allow")
+
+    # End-to-end native test of structured Codex RPC permission relay + ^S suspend + headless fallback + /suspend.
+    sproj = root / "suspend-proj"
+    sproj.mkdir()
+    suspend_log = sproj / "suspend.log"
+    trust_flag = sproj / "trusted"
+    interactive_cli = root / "tools/fake-interactive"
+    interactive_cli.write_text(f"#!{sys.executable}\n" + f'''
+import sys
+from pathlib import Path
+Path({str(suspend_log)!r}).open("a").write(" ".join(sys.argv[1:]) + "\\n")
+Path({str(trust_flag)!r}).write_text("ok")
+print("INTERACTIVE_CLI_RAN", flush=True)
+''')
+    interactive_cli.chmod(0o700)
+    codex_rpc_cli = root / "tools/fake-codex-rpc"
+    codex_rpc_cli.write_text("#!" + sys.executable + "\n" + r'''
+import json, sys
+def send(o): print(json.dumps(o), flush=True)
+def recv():
+    line = sys.stdin.readline()
+    return json.loads(line) if line else None
+init = recv()
+send({"jsonrpc": "2.0", "id": init["id"], "result": {}})
+assert recv()["method"] == "initialized"
+th = recv()
+send({"jsonrpc": "2.0", "id": th["id"], "result": {"thread": {"id": "thr-99"}}})
+while turn := recv():
+    send({"jsonrpc": "2.0", "id": turn["id"], "result": {"turn": {"id": "t-1"}}})
+    send({"jsonrpc": "2.0", "id": "srv-1", "method": "item/commandExecution/requestApproval",
+          "params": {"threadId": "thr-99", "command": "git push origin main", "cwd": "."}})
+    dec = recv()["result"]["decision"]
+    send({"jsonrpc": "2.0", "method": "item/agentMessage/delta",
+          "params": {"turnId": "t-1", "delta": "CODEX_RPC:" + dec}})
+    send({"jsonrpc": "2.0", "method": "turn/completed",
+          "params": {"turn": {"id": "t-1", "status": "completed"}}})
+''')
+    codex_rpc_cli.chmod(0o700)
+    plain_cli = root / "tools/fake-plain-prompt"
+    plain_cli.write_text(f"#!{sys.executable}\n" + f'''
+import sys
+from pathlib import Path
+if not Path({str(trust_flag)!r}).exists():
+    print("Approval required in interactive terminal", file=sys.stderr, flush=True)
+    sys.exit(1)
+print("FALLBACK_RETRY_OK", flush=True)
+''')
+    plain_cli.chmod(0o700)
+    (config / "providers.toml").write_text(
+        'builtins = false\n'
+        f'[providers.rcodex]\nlabel = "RpcCodex"\nprotocol = "codex-rpc"\n'
+        f'command = ["{codex_rpc_cli}"]\n'
+        f'interactive_command = ["{interactive_cli}", "rpc", "{{session}}"]\n'
+        f'[providers.pcli]\nlabel = "PlainCLI"\nprotocol = "plain"\n'
+        f'command = ["{plain_cli}"]\n'
+        f'interactive_command = ["{interactive_cli}", "plain"]\n'
+    )
+    term = Terminal(str(sproj), root=root)
+    term.expect("Message the orchestrator")
+    # 1) Codex RPC permission modal -> ^S suspends TUI -> interactive CLI runs -> re-prompts -> Enter accepts.
+    term.send("Trigger RPC approval\r")
+    term.expect("Permission required")
+    term.expect("^S  Suspend")
+    term.send("\x13")  # Ctrl+S
+    term.expect("Permission required")  # Re-prompted after terminal restored!
+    term.send("\r")
+    term.expect("CODEX_RPC:accept")
+    assert "rpc thr-99" in suspend_log.read_text(), suspend_log.read_text()
+
+    # 2) Direct /suspend command runs interactive CLI and restores TUI cleanly.
+    term.send("/suspend rcodex\r")
+    term.expect("Returned from @rcodex (exit 0)")
+
+    # 3) Switch lead to PlainCLI, clear trust marker, send prompt -> headless fallback modal -> Enter -> retry succeeds.
+    trust_flag.unlink()
+    term.send("\x10")  # Ctrl+P
+    term.expect("Choose orchestrator")
+    term.send("j\r")
+    term.expect("PlainCLI")
+    term.send("Need trust\r")
+    term.expect("Interactive permission fallback")
+    term.expect("Suspend TUI")
+    term.send("\r")
+    term.expect("FALLBACK_RETRY_OK")
+    assert "plain" in suspend_log.read_text(), suspend_log.read_text()
+    term.quit()
+    print("OK · structured Codex RPC relay, ^S suspend, headless fallback retry and /suspend")
 
     # Live progress streaming in the orchestrator view (even with the Swarm sidebar hidden).
     pproj = root / "progress-proj"

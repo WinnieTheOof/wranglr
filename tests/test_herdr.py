@@ -36,20 +36,19 @@ class HerdrTests(unittest.TestCase):
     def output(text):
         return subprocess.CompletedProcess([], 0, stdout=text)
 
-    def test_existing_terminal_is_reused_and_demo_stays_separate(self):
+    def test_existing_terminal_is_reused(self):
         sessions = '{"terminals":[{"name":"wranglr","state":"live","address":"t4"}]}'
         with patch("shutil.which", return_value="/tools/herdr-core"), \
                 patch("subprocess.run") as run, patch("os.execl") as launch:
             run.side_effect = [self.output("hc 0.1.23"), self.output(sessions)]
-            attach(None, demo=False, native=True)
+            attach(None, native=True)
             launch.assert_called_once_with("/tools/herdr-core", "/tools/herdr-core", "attach", "t4")
             self.assertIn("app=wranglr", run.call_args.args[0])
-            run.side_effect = [self.output("hc 0.1.23"), self.output(sessions), self.output('{"address":"t5"}')]
-            attach(None, demo=True, native=True)
-            self.assertIn("wranglr-demo", run.call_args.args[0])
-            self.assertEqual(run.call_args.args[0][-1], "--demo")
+            run.side_effect = [self.output("hc 0.1.23"), self.output('{"terminals":[]}'), self.output('{"address":"t5"}')]
+            attach(None, native=True)
+            self.assertIn("wranglr", run.call_args.args[0])
             self.assertEqual(launch.call_args.args[-1], "t5")
 
     def test_missing_herdr_has_a_clear_error(self):
         with patch("shutil.which", return_value=None), self.assertRaisesRegex(ValueError, "Install Herdr"):
-            attach(Path.cwd(), demo=False, native=False)
+            attach(Path.cwd(), native=False)

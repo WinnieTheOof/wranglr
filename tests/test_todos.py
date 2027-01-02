@@ -169,8 +169,9 @@ class ProjectStateTests(unittest.TestCase):
 
 class TodoUITests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
-        from wranglr.demo import demo_app
-        self.app = demo_app()
+        from tests.fixtures import sample_app
+        tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.app = sample_app(root=tmp)
         self.addCleanup(self.app.store.close)
 
     async def test_global_today_crud_helper_and_shared_across_projects(self):
@@ -186,17 +187,17 @@ class TodoUITests(unittest.IsolatedAsyncioTestCase):
 
             await pilot.press("ctrl+t", "g")
             self.assertIsInstance(app.screen, EditTodo)
-            app.screen.query_one(Input).value = "Prep demos"
+            app.screen.query_one(Input).value = "Review work"
             await pilot.press("enter")
             self.assertEqual("w", app.editor.text)
-            self.assertEqual(Todo("Prep demos"), app.store.global_todos()[-1])
+            self.assertEqual(Todo("Review work"), app.store.global_todos()[-1])
 
             await pilot.press("shift+tab", "k", "space", "e")
             self.assertIsInstance(app.screen, EditTodo)
-            self.assertEqual("Prep demos", app.screen.query_one(Input).value)
-            app.screen.query_one(Input).value = "Ship demos"
+            self.assertEqual("Review work", app.screen.query_one(Input).value)
+            app.screen.query_one(Input).value = "Finish work"
             await pilot.press("enter")
-            self.assertEqual(Todo("Ship demos", True), app.store.global_todos()[-1])
+            self.assertEqual(Todo("Finish work", True), app.store.global_todos()[-1])
 
             await pilot.press("d", "escape")
             self.assertEqual(3, len(app.store.global_todos()))
@@ -331,11 +332,3 @@ class TodoUITests(unittest.IsolatedAsyncioTestCase):
             restored = {p.name: p.isolate for p in app.store.projects()}
             self.assertTrue(restored["atlas"])
             self.assertFalse(restored["beacon"])
-
-    async def test_demo_cannot_enable_isolation(self):
-        from textual.widgets import OptionList
-        async with self.app.run_test(size=(128, 36)) as pilot:
-            await pilot.press("f4")
-            options = self.app.screen.query_one(OptionList)
-            self.assertTrue(options.get_option_at_index(3).disabled)
-            self.assertTrue(options.get_option_at_index(4).disabled)

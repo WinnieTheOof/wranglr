@@ -629,6 +629,169 @@ while req := recv():
         self.assertTrue(any(s["insert"] == "/goal off"
                             for s in suggest_commands("/goal o", proj, {"agy": "Agy"})))
 
+    async def test_suspend_fallback_on_permission_prompt_and_slash_suspend(self):
+        from dataclasses import replace
+        from wranglr.providers import BUILTINS, PermissionPromptError
+
+        # 1) Headless PermissionPromptError -> suspend fallback -> automatic single retry.
+        attempts = 0
+        seen_requests = []
+        suspend_calls = []
+
+        async def flaky_runner(provider, prompt, cwd):
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                raise PermissionPromptError("Codex exited 1. Approval required in terminal")
+            return "RECOVERED_AFTER_SUSPEND"
+
+        async def permit(project, key, req):
+            seen_requests.append((key, req))
+            return "suspend"
+
+        async def suspend_handler(project, key, argv, cwd, banner):
+            suspend_calls.append((key, argv, cwd, banner))
+            return 0
+
+        providers = {
+            "codex": Provider("Codex", ("/usr/bin/codex", "exec"), "jsonl",
+                              usage_source="codex", interactive_command=("/usr/bin/codex",)),
+            "remote": Provider("Remote", (), "openai", endpoint="http://127.0.0.1:11434/v1"),
+        }
+        engine = Engine(
+            providers, lambda p, t: self.store.save(p, t),
+            AsyncMock(return_value=True), flaky_runner,
+            permit=permit, suspend=suspend_handler,
+        )
+        proj = Project(self.project.path, "codex")
+        self.store.visit(proj)
+        ctrl = Controller(engine, self.store, notify=self.notices.append)
+        self.addAsyncCleanup(ctrl.close)
+
+        ctrl.submit(proj, "Run needing approval")
+        while ctrl.tasks:
+            await asyncio.sleep(0.01)
+
+        turn = proj.turns[-1]
+        self.assertEqual("done", turn.status)
+        self.assertEqual("RECOVERED_AFTER_SUSPEND", turn.reply)
+        self.assertEqual(2, attempts)
+        self.assertEqual(1, len(seen_requests))
+        self.assertEqual("suspend", seen_requests[0][1].kind)
+        self.assertTrue(seen_requests[0][1].can_suspend)
+        self.assertEqual(1, len(suspend_calls))
+        self.assertEqual(("/usr/bin/codex", "-C", str(proj.path)), suspend_calls[0][1])
+
+        # 2) Declining fallback fails without suspending.
+        attempts = 0
+        suspend_calls.clear()
+
+        async def deny_permit(project, key, req):
+            return "deny"
+
+        engine.permit = deny_permit
+        ctrl.submit(proj, "Run declined")
+        while ctrl.tasks:
+            await asyncio.sleep(0.01)
+        self.assertEqual("failed", proj.turns[-1].status)
+        self.assertEqual([], suspend_calls)
+
+        # 3) Always failing with PermissionPromptError only retries once (no infinite loop).
+        always_calls = 0
+
+        async def always_prompt(provider, prompt, cwd):
+            nonlocal always_calls
+            always_calls += 1
+            raise PermissionPromptError("Approval required")
+
+        engine.run = always_prompt
+        engine.permit = permit
+        ctrl.submit(proj, "Loop guard")
+        while ctrl.tasks:
+            await asyncio.sleep(0.01)
+        self.assertEqual("failed", proj.turns[-1].status)
+        self.assertEqual(2, always_calls)
+        self.assertEqual(1, len(suspend_calls))
+
+        # 4) /suspend command, completions, and error guards.
+        suspend_calls.clear()
+        self.notices.clear()
+        self.assertTrue(any(s["insert"] == "/suspend codex"
+                            for s in suggest_commands("/suspend c", proj, engine.available)))
+        ctrl.submit(proj, "/suspend codex")
+        while ctrl._bg_tasks:
+            await asyncio.sleep(0.01)
+        self.assertEqual(1, len(suspend_calls))
+        self.assertTrue(any("Returned from @codex (exit 0)" in n for n in self.notices))
+
+        with self.assertRaisesRegex(ValueError, "no interactive terminal command"):
+            ctrl.submit(proj, "/suspend remote")
+        with self.assertRaisesRegex(ValueError, "unavailable"):
+            ctrl.submit(proj, "/suspend nope")
+
+        # 5) Structured Codex RPC permission relay with mid-prompt ^S suspend -> re-prompt -> allow.
+        cli_path = self.root / "fake-codex-rpc"
+        cli_path.write_text("#!" + sys.executable + "\n" + r'''
+import json, sys
+def send(o): print(json.dumps(o), flush=True)
+def recv(): return json.loads(sys.stdin.readline())
+init = recv()
+send({"jsonrpc": "2.0", "id": init["id"], "result": {}})
+assert recv()["method"] == "initialized"
+th = recv()
+send({"jsonrpc": "2.0", "id": th["id"], "result": {"thread": {"id": "thr-42"}}})
+turn = recv()
+send({"jsonrpc": "2.0", "id": turn["id"], "result": {"turn": {"id": "t-1"}}})
+send({"jsonrpc": "2.0", "id": "srv-1", "method": "item/commandExecution/requestApproval",
+      "params": {"threadId": "thr-42", "command": "git push origin main", "cwd": "."}})
+reply = recv()
+decision = reply["result"]["decision"]
+send({"jsonrpc": "2.0", "method": "item/agentMessage/delta", "params": {"turnId": "t-1", "delta": "RPC:" + decision}})
+send({"jsonrpc": "2.0", "method": "turn/completed", "params": {"turn": {"id": "t-1", "status": "completed"}}})
+''')
+        cli_path.chmod(0o700)
+        rpc_base = BUILTINS["codex"]
+        rpc_providers = {
+            "codex": replace(
+                rpc_base,
+                command=(str(cli_path), *rpc_base.command[1:]),
+                rpc_command=(str(cli_path), *rpc_base.rpc_command[1:]),
+                interactive_command=(str(cli_path),),
+            )
+        }
+        rpc_decisions = iter(["suspend", "once"])
+        rpc_prompts = []
+        rpc_suspends = []
+
+        async def rpc_permit(project, key, req):
+            rpc_prompts.append(req)
+            return next(rpc_decisions)
+
+        async def rpc_suspend(project, key, argv, cwd, banner):
+            rpc_suspends.append(argv)
+            return 0
+
+        rpc_engine = Engine(
+            rpc_providers, lambda p, t: self.store.save(p, t),
+            AsyncMock(return_value=True), permit=rpc_permit, suspend=rpc_suspend,
+        )
+        rpc_proj = Project(self.project.path, "codex")
+        rpc_proj.permissions = "ask"
+        rpc_proj.session_mode = "disk"
+        self.store.visit(rpc_proj)
+        rpc_ctrl = Controller(rpc_engine, self.store, notify=self.notices.append)
+        self.addAsyncCleanup(rpc_ctrl.close)
+
+        rpc_ctrl.submit(rpc_proj, "Push changes")
+        while rpc_ctrl.tasks:
+            await asyncio.sleep(0.01)
+
+        self.assertEqual("done", rpc_proj.turns[-1].status)
+        self.assertEqual("RPC:accept", rpc_proj.turns[-1].reply)
+        self.assertEqual(2, len(rpc_prompts))
+        self.assertTrue(all(r.can_suspend for r in rpc_prompts))
+        self.assertEqual([(str(cli_path), "resume", "thr-42")], rpc_suspends)
+
 
 class WorkflowUITests(unittest.IsolatedAsyncioTestCase):
     async def test_textual_commands_question_bar_and_parallel_runs(self):

@@ -27,7 +27,7 @@ enum { TEXT=1, DIM, GOLD, GREEN, BLUE, RED, LILAC, COAL, BAR, SEND };
 enum { PASTE_START=KEY_MAX+5, PASTE_END, HIT_PROJECT, HIT_JOB, HIT_FOLD, HIT_SLOT, HIT_ROW, HIT_CHAT, HIT_TURN,
        HIT_GLOBAL_TODO, HIT_GLOBAL_EDIT, HIT_ADD_GLOBAL_TODO,
        HIT_PROJECT_TODO, HIT_PROJECT_TODO_EDIT, HIT_ADD_PROJECT_TODO, HIT_TOGGLE_PROJECT_TODOS, HIT_QUEUE,
-       HIT_ALLOW, HIT_ALLOW_SESSION, HIT_DECLINE };
+       HIT_ALLOW, HIT_ALLOW_SESSION, HIT_SUSPEND, HIT_DECLINE };
 typedef struct { GString *text; size_t pos; } Editor;
 typedef struct { Json *job; int depth, index; bool expanded; } Branch;
 typedef struct { int y, x, height, width, key, index; } Hit;
@@ -43,7 +43,7 @@ typedef struct {
     GPid viewer;
     gint64 until;
     int fd, selected, project_row, project_todo_row, swarm_row, chat_scroll, tree_scroll;
-    int choice, turn, node, detail_scroll, permission_scroll, search_seq, composer_width;
+    int choice, turn, node, detail_scroll, permission_scroll, search_seq, composer_width, suspend_token;
     Column focus;
     Dialog dialog;
     bool hide_left, hide_right, show_project_todos, ctrl_t_chord, paste, sending, quit, pending_open;

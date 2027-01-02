@@ -9,7 +9,7 @@ from dataclasses import replace
 from pathlib import Path
 
 from . import auth, checkpoints, diffview, economics, journal, local_models, repo_config, specialists, tailnet, worktrees
-from .providers import Provider
+from .providers import Provider, interactive_argv
 from .state import ALLOW_KEYS, PERMISSION_MODES, Project, Turn, allow_key_label, normalize_allow_key
 
 MAX_ACTIVE = 4
@@ -45,6 +45,7 @@ COMMANDS: tuple[tuple[str, str, str, bool], ...] = (
     ("/goal", "/goal task|off", "Run autonomously until verified complete", True),
     ("/permissions", "/permissions ask|workspace|auto", "Set tool permission policy for this project", True),
     ("/allowkey", "/allowkey [key]", "Set the key used to allow permission prompts", True),
+    ("/suspend", "/suspend [provider]", "Suspend TUI to run a provider CLI interactively", False),
     ("/auto", "/auto N|off", "Work through the first N open to-dos (max 6)", True),
     ("/diff", "/diff [#id N]", "View project or worker worktree Git diff", False),
     ("/nvim", "/nvim [#id N]", "Open read-only diff in Neovim", False),
@@ -94,6 +95,7 @@ PROJECT
 /goal off            Wrap up an active /goal at its next checkpoint
 /permissions [mode]  Set tool permissions: ask, workspace, or auto
 /allowkey [key]      Set approval key: enter, space, y, a, or ctrl+y
+/suspend [provider]  Suspend TUI to run a provider CLI interactively
 /auto N              Work through the first N open project to-dos (max 6)
 /auto off            Stop after the current item
 /diff or /nvim       View project changes, or add #id N for a worker tree
@@ -228,6 +230,9 @@ def suggest_commands(text: str, project: Project, available: dict | None = None,
     elif cmd == "/allowkey":
         for key, label, _, desc in ALLOW_KEYS:
             add(f"/allowkey {key}", key, f"{label} · {desc}", immediate=True)
+    elif cmd == "/suspend":
+        for key in sorted(available or ()):
+            add(f"/suspend {key}", key, "Suspend TUI for interactive provider CLI", immediate=True)
     elif cmd == "/auto":
         open_count = sum(1 for t in project.todos if not t.done)
         for n in range(1, min(MAX_AUTO, open_count) + 1):
@@ -321,10 +326,10 @@ def runs(project):
 
 
 class Controller:
-    def __init__(self, engine, store, *, demo=False, refresh=lambda _: None, notify=lambda _: None,
+    def __init__(self, engine, store, *, refresh=lambda _: None, notify=lambda _: None,
                  panel=lambda *_: None, nvim=lambda _: None, config_path: Path | None = None,
                  auth_path: Path | None = None):
-        self.engine, self.store, self.demo = engine, store, demo
+        self.engine, self.store = engine, store
         self.refresh, self.notify, self.panel, self.nvim = refresh, notify, panel, nvim
         self.config_path = config_path or (
             Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "wranglr/providers.toml"
@@ -635,7 +640,7 @@ class Controller:
     def check(self, project):
         if project.lead not in self.engine.available:
             raise ValueError("Choose an installed lead with Ctrl+P.")
-        if not self.demo and not project.path.is_dir():
+        if not project.path.is_dir():
             raise ValueError("Project directory missing. Open another with Ctrl+N.")
 
     def start(self, project, text, *, parallel=False, previous=None, review=False, item="", goal=False):
@@ -845,12 +850,11 @@ class Controller:
                 if project.active:
                     raise ValueError("Finish or stop the active run before starting /goal.")
                 cp_note = ""
-                if not self.demo:
-                    try:
-                        cp = checkpoints.create(project.path, "before-goal")
-                        cp_note = f" · checkpoint {cp.oid}"
-                    except ValueError:
-                        pass
+                try:
+                    cp = checkpoints.create(project.path, "before-goal")
+                    cp_note = f" · checkpoint {cp.oid}"
+                except ValueError:
+                    pass
                 turn = self.start(project, arg, goal=True)
                 eff = repo_config.effective_permissions(project)
                 goal_perm = "workspace" if eff == "ask" else eff
@@ -877,6 +881,36 @@ class Controller:
                 key = normalize_allow_key(arg, strict=True)
                 self.store.configure("allow_key", key)
                 self.notify(f"Allow key · {allow_key_label(key)}")
+        elif cmd == "/suspend":
+            if self.engine.suspend is None:
+                raise ValueError("This terminal cannot suspend Wranglr.")
+            key = arg.lstrip("@").lower() if arg else project.lead
+            provider = self.engine.providers.get(key)
+            if provider is None or not provider.installed:
+                raise ValueError(f"Provider @{key} is unavailable.")
+            selected_model = self.engine.models.get(key) or provider.model
+            argv = interactive_argv(provider, project.path, model=selected_model)
+            if not argv:
+                raise ValueError(f"{provider.label} has no interactive terminal command.")
+            banner = f"── Wranglr suspended for @{key} ({provider.label}) · exit CLI to return ──"
+
+            async def _run_suspend():
+                try:
+                    code = await self.engine.suspend_interactive(project, key, argv, project.path, banner)
+                    if code is None:
+                        self.notify(f"Could not suspend TUI for @{key}.")
+                    else:
+                        self.notify(f"Returned from @{key} (exit {code}).")
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    self.notify(f"Suspend failed for @{key}: {exc}")
+                finally:
+                    self.refresh(project)
+
+            task = asyncio.create_task(_run_suspend())
+            self._bg_tasks.add(task)
+            task.add_done_callback(self._bg_tasks.discard)
         elif cmd == "/auto":
             if arg == "off":
                 self.auto.pop(project.path, None)
@@ -896,12 +930,11 @@ class Controller:
                 items = [t.text for t in project.todos if not t.done][:int(arg)]
                 if not items:
                     raise ValueError("No open project to-dos.")
-                if not self.demo:
-                    try:
-                        cp = checkpoints.create(project.path, f"before-auto-{len(items)}")
-                        self.notify(f"Saved safety checkpoint {cp.oid} before autonomy.")
-                    except ValueError:
-                        pass
+                try:
+                    cp = checkpoints.create(project.path, f"before-auto-{len(items)}")
+                    self.notify(f"Saved safety checkpoint {cp.oid} before autonomy.")
+                except ValueError:
+                    pass
                 self.auto[project.path] = items
                 self._next_item(project)
         elif cmd == "/review":
@@ -973,13 +1006,9 @@ class Controller:
             self.store.save(project, turn)
             self.notify(msg)
         elif cmd == "/checkpoint":
-            if self.demo:
-                raise ValueError("Checkpoints require a real Git project.")
             cp = checkpoints.create(project.path, arg or "manual")
             self.notify(f"Saved checkpoint {cp.oid} ({cp.label}).")
         elif cmd == "/rollback":
-            if self.demo:
-                raise ValueError("Rollback requires a real Git project.")
             if self.busy(project):
                 raise ValueError("Stop active runs before rolling back files.")
             idx = 1
@@ -992,8 +1021,6 @@ class Controller:
         elif cmd == "/search":
             self.panel(f"Search · {arg[:40]}", journal.search(project, require(arg, "/search query")))
         elif cmd == "/export":
-            if self.demo:
-                raise ValueError("Export requires a real project directory.")
             out_path = journal.export_markdown(
                 project,
                 arg or "devlog",

@@ -118,7 +118,6 @@ Link:hover { background: $rk-line; color: $rk-text; }
 .chord #bar Link { display: none; }
 .chord #bar #key-quit { display: block; }
 .chord #chord-hint { display: block; }
-#demo { width: auto; color: $rk-ink; background: $rk-mint; margin-right: 2; text-style: bold; }
 .no-left #left, .no-right #right { display: none; }
 
 .tiny #skill, .tiny #key-quit, .tiny #badge { display: none; }

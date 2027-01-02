@@ -8,8 +8,8 @@ from unittest.mock import AsyncMock, patch
 
 from textual.widgets import Input, OptionList
 
+from tests.fixtures import sample_app
 from wranglr.app import Wranglr
-from wranglr.demo import demo_app
 from wranglr.projects import shorten_path
 from wranglr.providers import Provider
 from wranglr.state import Store
@@ -115,7 +115,7 @@ class InterfaceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual("stopped", app.current.turns[0].status)
 
     async def test_responsive_layout_and_mouse(self):
-        app = demo_app()
+        app = sample_app()
         self.addCleanup(app.store.close)
         async with app.run_test(size=(125, 35)) as pilot:
             self.assertTrue(app.query_one("#right").display)
@@ -136,7 +136,7 @@ class InterfaceTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(app.query_one("#right").display)
 
     async def test_keyboard_columns_toggle_and_return_to_untouched_draft(self):
-        app = demo_app()
+        app = sample_app()
         self.addCleanup(app.store.close)
         async with app.run_test(size=(125, 35)) as pilot:
             await pilot.press("p", "j", "space", "shift+tab")
@@ -185,7 +185,7 @@ class InterfaceTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(app.store.setting("xp"))
 
     async def test_branch_expansion_and_direct_question(self):
-        app = demo_app()
+        app = sample_app()
         self.addCleanup(app.store.close)
         app.engine.run = AsyncMock(return_value="Answer")
         async with app.run_test(size=(125, 35)) as pilot:
@@ -281,7 +281,7 @@ class InterfaceTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(brand_new, app.current.path)
 
     async def test_fuzzy_project_switcher_ctrl_o(self):
-        app = demo_app()
+        app = sample_app()
         self.addCleanup(app.store.close)
         async with app.run_test(size=(128, 36)) as pilot, asyncio.timeout(8):
             await pilot.press("ctrl+o")
@@ -361,7 +361,7 @@ class InterfaceTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual([first.path], [p.path for p in app.store.projects()])
 
     async def test_swarm_provider_and_model_display(self):
-        app = demo_app()
+        app = sample_app()
         self.addCleanup(app.store.close)
         app.engine.models["codex"] = "openai/gpt-5.4-codex-20260101"
         self.assertEqual("gpt-5.4-codex", app.model_for("codex"))
@@ -395,7 +395,7 @@ class InterfaceTests(unittest.IsolatedAsyncioTestCase):
             await pilot.press("escape")
 
     async def test_growing_prompt_box_on_change_mount_select_and_resize(self):
-        app = demo_app()
+        app = sample_app()
         self.addCleanup(app.store.close)
         async with app.run_test(size=(128, 36)) as pilot, asyncio.timeout(8):
             self.assertEqual(3, app.editor.size.height)
@@ -695,3 +695,33 @@ class InterfaceTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual("insert", app.editor.vim.mode)
             await pilot.press("ctrl+r")
             self.assertIs(app.focused, app.team)
+
+    async def test_tool_permission_suspend_modal_and_ctrl_s(self):
+        from wranglr.acp import PermissionRequest
+        from wranglr.widgets import ToolPermission
+
+        app = self.make_app(AsyncMock(return_value="Done."))
+        async with app.run_test(size=(128, 36)) as pilot, asyncio.timeout(10):
+            # Structured tool modal with can_suspend=True supports Ctrl+S suspend.
+            req = PermissionRequest("Run command", kind="execute", detail="Command: git push", can_suspend=True)
+            task = asyncio.create_task(app.permit_tool(app.current, "codex", req))
+            await pilot.pause()
+            self.assertIsInstance(app.screen, ToolPermission)
+            await pilot.press("ctrl+s")
+            self.assertEqual("suspend", await task)
+
+            # Fallback suspend modal dismisses "suspend" on Enter and "deny" on Escape.
+            fallback = PermissionRequest(
+                "Suspend TUI for Codex", kind="suspend",
+                detail="Approval required", command="codex -C /tmp", can_suspend=True,
+            )
+            task2 = asyncio.create_task(app.permit_tool(app.current, "codex", fallback))
+            await pilot.pause()
+            self.assertIsInstance(app.screen, ToolPermission)
+            await pilot.press("enter")
+            self.assertEqual("suspend", await task2)
+
+            task3 = asyncio.create_task(app.permit_tool(app.current, "codex", fallback))
+            await pilot.pause()
+            await pilot.press("escape")
+            self.assertEqual("deny", await task3)

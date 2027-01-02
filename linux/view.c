@@ -814,7 +814,9 @@ static const char *help =
     "/goal task         Autonomous goal until verified\n"
     "/permissions mode  ask, workspace, or auto tools\n"
     "/diff or /nvim     Inspect project changes\n"
+    "/suspend [provider]  Suspend TUI for interactive CLI\n"
     "↑ ↓ (in chat)      Move across multi-line drafts\n"
+    "Ctrl+C / Ctrl+V    Copy or paste the active field\n"
     "Ctrl+N / Ctrl+O    Open, create or switch project\n"
     "Type / ↑ ↓         Filter and select a project\n"
     "Tab                Browse subfolders in Open\n"
@@ -860,9 +862,9 @@ static char *option(App *a, int i) {
     if (a->dialog==SETTINGS) {
         if (!i) return g_strdup_printf("Quota handoffs       %s  ›",str(a->state,"policy"));
         if (i==1) return g_strdup_printf("Show XP              %s",num(a->state,"xp")?"on":"off");
-        if (i==4) return g_strdup_printf("Isolate workers      %s",num(a->state,"demo")?"real projects only":
+        if (i==4) return g_strdup_printf("Isolate workers      %s",
                                           num(a->state,"isolate")?"on · Git worktrees":"off");
-        if (i==5) return g_strdup_printf("Agent sessions        %s",num(a->state,"demo")?"real projects only":
+        if (i==5) return g_strdup_printf("Agent sessions        %s",
                                           str(a->state,"sessions"));
         if (i==6) return g_strdup_printf("Peer review          %s",num(a->state,"review")?"on":"off");
         if (i==7) return g_strdup("Project diff         F7");
@@ -998,7 +1000,9 @@ static void draw_dialog(App *a, Json *request) {
     fill(y,x,h,w,SIDE);
     rule(y,x,w,GOLD,SIDE);
     rule(y+h-1,x,w,DIM,SIDE);
-    const char *heading=panel ? str(a->panel,"title") : request ? "Permission required" : titles[a->dialog];
+    const char *heading=panel ? str(a->panel,"title")
+                      : request ? (eq(str(request,"kind"),"suspend") ? "Interactive permission fallback" : "Permission required")
+                      : titles[a->dialog];
     put(y+1,left,width,GOLD|A_BOLD,SIDE,*heading ? heading : "Git diff");
     if (picker) { draw_picker(a,y,left,h,width); return; }
     const char *hint="PgUp / PgDn  Scroll     Esc  Close";
@@ -1063,8 +1067,34 @@ static void draw_dialog(App *a, Json *request) {
             wrap(lines,width,DIM,0,str(request,"path"));
             wrap(lines,width,TEXT,0,str(request,"prompt"));
             const char *ak=allow_key_hints[allow_key_index(str(a->state,"allow_key"))];
-            bool tool=eq(str(request,"kind"),"tool");
-            if (tool) {
+            const char *kind=str(request,"kind");
+            bool suspend_req=eq(kind,"suspend");
+            bool tool=eq(kind,"tool");
+            if (suspend_req) {
+                g_autofree char *b1=g_strdup_printf("%s/^S  Suspend TUI",ak);
+                const char *b2="Esc  Decline";
+                int w1=(int)strlen(b1), w2=(int)strlen(b2);
+                if (w1+5+w2+5+10<=width)
+                    perm_hint=g_strdup_printf("%s     %s     PgDn  More",b1,b2);
+                else
+                    perm_hint=g_strdup_printf("%s     %s",b1,b2);
+                hit(a,y+h-2,left,1,w1,HIT_SUSPEND,0);
+                hit(a,y+h-2,left+w1+5,1,w2,HIT_DECLINE,0);
+            } else if (tool && num(request,"can_suspend")) {
+                g_autofree char *b1=g_strdup_printf("%s  Allow once",ak);
+                const char *b2="^A  Allow session", *b3="^S  Suspend", *b4="Esc  Decline";
+                int w1=(int)strlen(b1), w2=(int)strlen(b2), w3=(int)strlen(b3), w4=(int)strlen(b4);
+                int gap=(w1+w2+w3+w4+3*4<=width)?4:3;
+                const char *sep=gap==4?"    ":"   ";
+                if (w1+w2+w3+w4+4*gap+10<=width)
+                    perm_hint=g_strdup_printf("%s%s%s%s%s%s%s%sPgDn  More",b1,sep,b2,sep,b3,sep,b4,sep);
+                else
+                    perm_hint=g_strdup_printf("%s%s%s%s%s%s%s",b1,sep,b2,sep,b3,sep,b4);
+                hit(a,y+h-2,left,1,w1,HIT_ALLOW,0);
+                hit(a,y+h-2,left+w1+gap,1,w2,HIT_ALLOW_SESSION,0);
+                hit(a,y+h-2,left+w1+gap+w2+gap,1,w3,HIT_SUSPEND,0);
+                hit(a,y+h-2,left+w1+gap+w2+gap+w3+gap,1,w4,HIT_DECLINE,0);
+            } else if (tool) {
                 g_autofree char *b1=g_strdup_printf("%s  Allow once",ak);
                 const char *b2="^A  Allow session", *b3="Esc  Decline";
                 perm_hint=g_strdup_printf("%s    %s    %s    PgDn  More",b1,b2,b3);
@@ -1130,9 +1160,8 @@ static void draw_dialog(App *a, Json *request) {
 static void footer(App *a) {
     int y=LINES-1;
     fill(y,0,1,COLS,FIELD);
-    bool demo=num(a->state,"demo");
-    put(y,1,9,(demo?BAR:SEND)|A_BOLD,FIELD,demo?" DEMO ":" WRANGLR ");
-    int x=demo?9:12;
+    put(y,1,9,SEND|A_BOLD,FIELD," WRANGLR ");
+    int x=12;
     const char *hint=COLS>100?"Tab Focus  F2 Projects  F3 Swarm  F6 To-dos  ^T Menu  ^P Lead  ^R Workers  F4 Settings  F1 Help":
                          COLS>=72?"Tab Focus  ^T Menu  ^P Lead  ^R Workers  F4 Settings  F1 Help":"Tab Focus  F1 Help";
     if (a->focus==CHAT && num(current(a),"active"))

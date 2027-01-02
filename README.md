@@ -75,8 +75,7 @@ wranglr --new ~/Projects/x  # create directory (with git init; --no-git skips gi
 wranglr -l                  # list saved projects
 ```
 
-A terminal at least 108 columns wide shows both sidebars. An offline preview
-with scripted responses is also available via `wranglr --demo`.
+A terminal at least 108 columns wide shows both sidebars.
 
 ## Projects, Today and to-dos
 
@@ -216,12 +215,13 @@ depend on the model, matching context and cache lifetime.
 | Space / + − | Toggle a branch or provider, or adjust worker slots in Swarm. |
 | F2 / F3 / Ctrl+B | Show or hide projects, swarm, or both sidebars. |
 | F4 | Configure sessions, handoffs, worker isolation, peer review, tool permissions, allow key, quick diff or XP. |
-| F5 | Refresh usage (in `--demo`, cycle simulated low/exhausted quota). |
+| F5 | Refresh usage. |
 | F7 | Inspect syntax-colored project Git diff. |
 | Ctrl+K / Tab | Open the filterable slash-command palette / complete slash commands and arguments. |
 | Ctrl+P / Ctrl+R | Choose orchestrator / adjust provider slots. |
 | Ctrl+G | Inspect the focused swarm. |
 | PgUp / PgDn | Scroll conversation history or activity. |
+| Ctrl+C / Ctrl+V | Copy the active field or paste the system clipboard (Linux TUI). |
 | Enter / ^A / Esc | Allow once (configurable via **F4 → Allow key** or `/allowkey`), allow tool kind for session, or decline a permission request. |
 | Ctrl+X / Ctrl+Q | Stop the focused project run / stop all and quit. |
 | F1 | Show keyboard help. |

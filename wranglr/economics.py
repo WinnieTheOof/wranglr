@@ -219,6 +219,18 @@ def parse_event(event: dict) -> dict[str, int | float]:
     if event.get("event") == "step_update":
         return {}
 
+    if event.get("method") == "thread/tokenUsage/updated":
+        params = event.get("params")
+        usage = params.get("tokenUsage") if isinstance(params, Mapping) else None
+        if isinstance(usage, Mapping):
+            for key in ("last", "total"):
+                counts = usage.get(key)
+                if isinstance(counts, Mapping):
+                    parsed = _extract_flat_metrics(counts)
+                    if parsed:
+                        return parsed
+        return {}
+
     if event.get("method") == "session/update":
         params = event.get("params")
         if not isinstance(params, Mapping):
@@ -270,6 +282,8 @@ def _is_authoritative_event(event: Mapping[str, Any]) -> bool:
 
 
 def _is_snapshot_event(event: Mapping[str, Any]) -> bool:
+    if event.get("method") == "thread/tokenUsage/updated":
+        return True
     if event.get("method") == "session/update":
         params = event.get("params")
         update = params.get("update") if isinstance(params, Mapping) else None

@@ -11,7 +11,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from wranglr.__main__ import main
 from wranglr.control import COMMANDS, Controller, complete_command
-from wranglr.demo import simulate
 from wranglr.engine import Engine, MAX_BATCH, SKILL
 from wranglr.projects import (
     create_project_directory, discover_projects, resolve_directory, search_projects, shorten_path,
@@ -19,7 +18,7 @@ from wranglr.projects import (
 from wranglr.providers import ProviderError, run_cli, short_model
 from wranglr import repo_config
 from wranglr.state import Project, Turn, allow_key_label, normalize_allow_key
-from wranglr.usage import Usage, Window
+from wranglr.usage import Usage
 
 
 def emit(**data):
@@ -27,16 +26,15 @@ def emit(**data):
 
 
 class Session:
-    def __init__(self, store, providers, path, usage):
+    def __init__(self, store, providers, path):
         self.store = store
-        self.demo = usage is not None
         self.dirty = asyncio.Event()
         self.engine = Engine(providers, self.changed, self.approve,
-                             simulate if self.demo else run_cli, self.handoff, self.dirty.set,
-                             project_changed=self.project_changed, permit=self.permit_tool)
-        self.engine.usage.update(usage or {})
+                             run_cli, self.handoff, self.dirty.set,
+                             project_changed=self.project_changed, permit=self.permit_tool,
+                             suspend=self.suspend_tui)
         self.controller = Controller(
-            self.engine, store, demo=self.demo,
+            self.engine, store,
             refresh=lambda _: self.dirty.set(),
             notify=lambda text: emit(event="notice", text=str(text)),
             panel=lambda title, text: emit(
@@ -47,6 +45,7 @@ class Session:
         )
         self.projects = store.projects()
         self.pending = {}
+        self.pending_suspends = {}
         self.tasks = {}
         self.counter = 0
         self.unread = set()
@@ -78,7 +77,7 @@ class Session:
             if not query or not self.candidates:
                 known = [p.path for p in self.projects]
                 found = await asyncio.to_thread(discover_projects, current=current, known=known)
-                # Demo projects and saved directories that disappeared may be virtual.
+                # Saved directories that disappeared may be virtual.
                 entries = {item["path"]: item for item in found}
                 for path in known:
                     item = entries.setdefault(str(path), dict(path=str(path), name=path.name or str(path),
@@ -89,7 +88,7 @@ class Session:
                     continue
             matches = await asyncio.to_thread(search_projects, query, self.candidates,
                                               current=current, limit=30,
-                                              include_create=not self.demo)
+                                              include_create=True)
             if seq == self.search_id:
                 emit(event="matches", id=seq, items=matches)
 
@@ -123,7 +122,7 @@ class Session:
         projects = [dict(name=x.name, path=str(x.path), display=shorten_path(x.path),
                          active=x.active, unread=x.path in self.unread)
                     for x in self.projects]
-        emit(event="state", demo=self.demo, projects=projects, selected=self.projects.index(p),
+        emit(event="state", projects=projects, selected=self.projects.index(p),
              focus=p.focus or 0,
              todos=[asdict(t) for t in p.todos],
              global_todos=[asdict(t) for t in self.store.global_todos()],
@@ -156,16 +155,35 @@ class Session:
         self.store.visit(project)
         self.dirty.set()
 
-    async def confirm(self, project, prompt, *, kind="confirm"):
+    async def confirm(self, project, prompt, *, kind="confirm", can_suspend=False):
         self.counter += 1
         key = self.counter
         future = self.pending[key] = asyncio.get_running_loop().create_future()
         try:
-            emit(event="permission", token=key, path=str(project.path), prompt=prompt, kind=kind)
+            emit(event="permission", token=key, path=str(project.path), prompt=prompt, kind=kind,
+                 can_suspend=1 if can_suspend else 0)
             return await future
         finally:
             self.pending.pop(key, None)
             emit(event="resolved", token=key)
+
+    async def suspend_tui(self, project, provider_key, argv, cwd, banner):
+        if not argv:
+            return None
+        self.counter += 1
+        key = self.counter
+        future = self.pending_suspends[key] = asyncio.get_running_loop().create_future()
+        try:
+            emit(event="suspend", token=key, argv=list(argv), cwd=str(cwd), banner=banner)
+            result = await future
+        finally:
+            self.pending_suspends.pop(key, None)
+            self.dirty.set()
+        if isinstance(result, str):
+            text = result.strip()
+            if text.lstrip("-").isdigit() and text != "-":
+                return int(text)
+        return None
 
     async def approve(self, project, jobs):
         lines = [f"@{j.provider} · {j.title}\n{j.task}" for j in jobs]
@@ -180,13 +198,25 @@ class Session:
     async def permit_tool(self, project, provider_key, request):
         provider = self.engine.providers.get(provider_key)
         label = provider.label if provider else provider_key
+        if request.kind == "suspend":
+            parts = [f"@{provider_key} ({label}) needs interactive terminal approval:",
+                     request.title or "Interactive permission"]
+            if request.command:
+                parts.append(f"Command: {request.command}")
+            if request.detail:
+                parts.append(request.detail)
+            decision = await self.confirm(project, "\n\n".join(parts), kind="suspend", can_suspend=True)
+            return "suspend" if decision == "suspend" else "deny"
         heading = request.title or "Tool action"
         if request.kind and request.kind.lower() not in heading.lower():
             heading = f"{heading} [{request.kind}]"
         parts = [f"@{provider_key} ({label}) requests tool permission:", heading]
         if request.detail:
             parts.append(request.detail)
-        decision = await self.confirm(project, "\n\n".join(parts), kind="tool")
+        decision = await self.confirm(project, "\n\n".join(parts), kind="tool",
+                                      can_suspend=bool(request.can_suspend))
+        if decision == "suspend" and request.can_suspend:
+            return "suspend"
         if decision == "always":
             return "always"
         return "once" if decision in ("yes", "once", True) else "deny"
@@ -221,6 +251,11 @@ class Session:
             pending = self.pending.get(data["id"])
             if pending and not pending.done():
                 pending.set_result(arg)
+        elif op == "suspend_done":
+            pending = self.pending_suspends.get(data["id"])
+            if pending and not pending.done():
+                pending.set_result(arg)
+            return
         elif op == "select":
             if arg:
                 target = next((x.path for x in self.projects if str(x.path) == arg), None)
@@ -241,9 +276,7 @@ class Session:
         elif op == "open":
             try:
                 path = resolve_directory(arg, p.path) or Path(arg).expanduser().resolve()
-                valid = bool(arg.strip()) and (
-                    path.is_dir() or (self.demo and any(x.path == path for x in self.projects))
-                )
+                valid = bool(arg.strip()) and path.is_dir()
             except (OSError, RuntimeError, ValueError):
                 valid = False
             if not valid:
@@ -252,9 +285,6 @@ class Session:
             self.select(path)
             emit(event="opened", id=data.get("id", 0))
         elif op == "create":
-            if self.demo:
-                emit(event="picker_error", id=self.search_id, text="Project creation is disabled in demo mode.")
-                return
             init_git = bool(data.get("id", 1))
             try:
                 path, git_ok = create_project_directory(Path(arg), init_git=init_git)
@@ -348,16 +378,11 @@ class Session:
             emit(event="completed", selected=self.projects.index(p), text=completed)
             return
         elif op == "refresh":
-            if self.demo:
-                left = self.engine.usage["codex"].remaining()[0]
-                self.engine.usage["codex"] = Usage(Window({18: 4, 4: 0}.get(left, 18)), Window(62))
             self.refresh.set()
         elif op in ("slot", "lead", "policy", "isolate", "sessions"):
             if p.active or self.controller.busy(p):
                 raise ValueError("Wait for this turn to finish before changing providers.")
             if op in ("isolate", "sessions"):
-                if self.demo:
-                    raise ValueError("This setting needs a real project.")
                 self.engine.sessions.reset(p.path)
                 if op == "isolate":
                     p.isolate = not p.isolate
@@ -390,7 +415,7 @@ class Session:
         transport, _ = await loop.connect_read_pipe(lambda: asyncio.StreamReaderProtocol(reader), sys.stdin)
         for sig in (signal.SIGTERM, signal.SIGHUP):
             loop.add_signal_handler(sig, reader.feed_eof)
-        poll = None if self.demo else asyncio.create_task(self.usage())
+        poll = asyncio.create_task(self.usage())
         emit(event="skill", text=SKILL,
              commands=[dict(cmd=c, usage=u, summary=s, arg=a) for c, u, s, a in COMMANDS])
         updates = asyncio.create_task(self.updates())
@@ -401,15 +426,20 @@ class Session:
                     break
                 try:
                     data = json.loads(line)
+                    if not isinstance(data, dict):
+                        continue
                     if data["op"] == "quit":
                         break
                     self.command(data)
-                except (KeyError, ValueError, OSError, IndexError, StopIteration, ProviderError) as exc:
+                except (KeyError, TypeError, ValueError, OSError, IndexError, StopIteration, ProviderError) as exc:
                     emit(event="notice", text=str(exc))
         finally:
             self.closing = True
+            for fut in (*self.pending.values(), *self.pending_suspends.values()):
+                if not fut.done():
+                    fut.cancel()
             transport.close()
-            tasks = [updates, *self.tasks.values()] + ([poll] if poll else [])
+            tasks = [updates, poll, *self.tasks.values()]
             if self.search_task:
                 tasks.append(self.search_task)
             for task in tasks:
@@ -418,9 +448,9 @@ class Session:
             await self.controller.close()
 
 
-def serve(store, providers, path, usage):
+def serve(store, providers, path):
     try:
-        asyncio.run(Session(store, providers, path, usage).run())
+        asyncio.run(Session(store, providers, path).run())
     finally:
         store.close()
 

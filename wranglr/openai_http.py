@@ -167,6 +167,7 @@ def _post_chat(
     max_output: int,
     on_progress: Callable[[int], None],
     cancel_state: dict[str, Any],
+    tools: list[dict[str, Any]] | None = None,
 ) -> tuple[str, dict[str, int | float], str]:
     parsed = urllib.parse.urlsplit(url)
     host = parsed.hostname or ""
@@ -203,66 +204,126 @@ def _post_chat(
             raw = resp.read(max_output + 1)
             if len(raw) > max_output:
                 raise ValueError("Inference response exceeded 2 MiB.")
-            data = json.loads(raw.decode("utf-8", errors="replace"))
-            return _parse_full_response(data)
+            return _parse_json_or_ndjson(raw.decode("utf-8", errors="replace"), tools=tools)
 
-        # Read SSE or fallback JSON if server ignored stream=True.
+        # Read SSE or fallback JSON/NDJSON if server ignored stream=True.
         chunks: list[str] = []
         raw_non_sse = bytearray()
         usage_metrics: dict[str, int | float] = {}
         seen_model = ""
         total_bytes = 0
         last_report = time.monotonic()
+        sse_data_buf: list[str] = []
+        tool_calls: dict[int, dict[str, str]] = {}
+
+        def process_sse_event(event: Any) -> None:
+            nonlocal seen_model, total_bytes, last_report
+            if not isinstance(event, dict):
+                return
+            if event.get("error"):
+                raise ValueError(_format_server_error(event["error"]))
+            if isinstance(event.get("model"), str) and event["model"].strip():
+                seen_model = event["model"].strip()
+            ev_usage = _extract_usage(event)
+            if ev_usage:
+                usage_metrics.update(ev_usage)
+            content = _extract_stream_content(event)
+            if content:
+                total_bytes += len(content.encode("utf-8"))
+                if total_bytes > max_output:
+                    raise ValueError("Inference output exceeded 2 MiB. Try a smaller task.")
+                chunks.append(content)
+                now = time.monotonic()
+                if now - last_report >= 1.5:
+                    last_report = now
+                    on_progress(total_bytes)
+            choices = event.get("choices")
+            if isinstance(choices, list) and choices and isinstance(choices[0], dict):
+                delta = choices[0].get("delta")
+                calls = delta.get("tool_calls") if isinstance(delta, dict) else None
+                if isinstance(calls, list):
+                    for call in calls:
+                        if not isinstance(call, dict):
+                            continue
+                        index = call.get("index", 0)
+                        if not isinstance(index, int):
+                            continue
+                        item = tool_calls.setdefault(index, {"name": "", "arguments": ""})
+                        fn = call.get("function")
+                        if isinstance(fn, dict):
+                            if isinstance(fn.get("name"), str):
+                                item["name"] += fn["name"]
+                            if isinstance(fn.get("arguments"), str):
+                                item["arguments"] += fn["arguments"]
+
+        def flush_sse_buffer() -> bool:
+            if not sse_data_buf:
+                return False
+            joined = "\n".join(sse_data_buf).strip()
+            sse_data_buf.clear()
+            if not joined or joined == "[DONE]":
+                return joined == "[DONE]"
+            try:
+                event = json.loads(joined)
+            except ValueError:
+                return False
+            process_sse_event(event)
+            return False
 
         while True:
             if cancel_state.get("cancelled"):
                 raise asyncio.CancelledError()
             line = resp.readline(65536)
             if not line:
+                flush_sse_buffer()
                 break
-            if "text/event-stream" not in content_type and not chunks and not line.startswith((b"data:", b":", b"\n", b"\r")):
+            if (
+                "text/event-stream" not in content_type
+                and not chunks
+                and not sse_data_buf
+                and not line.startswith((b"data:", b"event:", b"id:", b"retry:", b":", b"\n", b"\r"))
+            ):
                 raw_non_sse.extend(line)
                 rest = resp.read(max_output - len(raw_non_sse) + 1)
                 raw_non_sse.extend(rest)
                 if len(raw_non_sse) > max_output:
                     raise ValueError("Inference response exceeded 2 MiB.")
-                data = json.loads(raw_non_sse.decode("utf-8", errors="replace"))
-                return _parse_full_response(data)
+                return _parse_json_or_ndjson(raw_non_sse.decode("utf-8", errors="replace"), tools=tools)
             text_line = line.decode("utf-8", errors="replace").strip()
-            if not text_line or text_line.startswith(":"):
+            if not text_line:
+                if flush_sse_buffer():
+                    break
+                continue
+            if text_line.startswith(":"):
                 continue
             if not text_line.startswith("data:"):
                 continue
             data_str = text_line[5:].strip()
             if data_str == "[DONE]":
+                sse_data_buf.clear()
                 break
-            try:
-                event = json.loads(data_str)
-            except ValueError:
-                continue
-            if not isinstance(event, dict):
-                continue
-            if isinstance(event.get("model"), str) and event["model"].strip():
-                seen_model = event["model"].strip()
-            ev_usage = _extract_usage(event)
-            if ev_usage:
-                usage_metrics.update(ev_usage)
-            choices = event.get("choices")
-            if isinstance(choices, list) and choices:
-                choice = choices[0] if isinstance(choices[0], dict) else {}
-                delta = choice.get("delta") if isinstance(choice.get("delta"), dict) else {}
-                content = delta.get("content")
-                if not content and isinstance(choice.get("message"), dict):
-                    content = choice["message"].get("content")
-                if isinstance(content, str) and content:
-                    total_bytes += len(content.encode("utf-8"))
-                    if total_bytes > max_output:
-                        raise ValueError("Inference output exceeded 2 MiB. Try a smaller task.")
-                    chunks.append(content)
-                    now = time.monotonic()
-                    if now - last_report >= 1.5:
-                        last_report = now
-                        on_progress(total_bytes)
+            if not sse_data_buf:
+                try:
+                    event = json.loads(data_str)
+                except ValueError:
+                    if data_str:
+                        sse_data_buf.append(data_str)
+                    continue
+                process_sse_event(event)
+            else:
+                sse_data_buf.append(data_str)
+                joined = "\n".join(sse_data_buf)
+                try:
+                    event = json.loads(joined)
+                except ValueError:
+                    if sum(len(part) for part in sse_data_buf) > max_output:
+                        sse_data_buf.clear()
+                    continue
+                sse_data_buf.clear()
+                process_sse_event(event)
+        if tool_calls:
+            reply = _tool_call_result(tool_calls)
+            return reply, usage_metrics, seen_model
         return "".join(chunks).strip(), usage_metrics, seen_model
     finally:
         cancel_state["conn"] = None
@@ -279,23 +340,141 @@ class _RemoteHTTPError(Exception):
         self.detail = detail
 
 
-def _parse_full_response(data: Any) -> tuple[str, dict[str, int | float], str]:
+def _format_server_error(error: Any) -> str:
+    if isinstance(error, dict):
+        msg = error.get("message") or error.get("detail") or error.get("error") or error
+    else:
+        msg = error
+    return f"Inference server error: {str(msg).strip()[:300]}"
+
+
+def _content_to_text(content: Any) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts = []
+        for item in content:
+            if isinstance(item, str):
+                parts.append(item)
+            elif isinstance(item, dict) and isinstance(item.get("text"), str):
+                parts.append(item["text"])
+        return "".join(parts)
+    return ""
+
+
+def _extract_stream_content(event: dict[str, Any]) -> str:
+    choices = event.get("choices")
+    if isinstance(choices, list) and choices and isinstance(choices[0], dict):
+        choice = choices[0]
+        delta = choice.get("delta")
+        if isinstance(delta, dict):
+            text = _content_to_text(delta.get("content"))
+            if text:
+                return text
+        msg = choice.get("message")
+        if isinstance(msg, dict):
+            text = _content_to_text(msg.get("content"))
+            if text:
+                return text
+        if isinstance(choice.get("text"), str) and choice["text"]:
+            return choice["text"]
+    msg = event.get("message")
+    if isinstance(msg, dict):
+        text = _content_to_text(msg.get("content"))
+        if text:
+            return text
+    if isinstance(event.get("response"), str) and event["response"]:
+        return event["response"]
+    return ""
+
+
+def _tool_call_result(calls: dict[int, Any] | list[Any]) -> str:
+    items = calls.values() if isinstance(calls, dict) else calls
+    for call in items:
+        if not isinstance(call, dict):
+            continue
+        fn = call.get("function")
+        if isinstance(fn, dict):
+            name, args = fn.get("name"), fn.get("arguments")
+        else:
+            name, args = call.get("name"), call.get("arguments")
+        if name == "delegate_tasks" and isinstance(args, str):
+            value = json.loads(args)
+            if isinstance(value, dict):
+                return json.dumps(value, ensure_ascii=False)
+    raise ValueError("Inference server returned an unsupported tool call.")
+
+
+def _parse_json_or_ndjson(raw_text: str, *, tools: list[dict[str, Any]] | None = None) -> tuple[str, dict[str, int | float], str]:
+    stripped = raw_text.lstrip("\ufeff").strip()
+    if not stripped:
+        raise ValueError("Inference server returned an empty response.")
+    try:
+        data = json.loads(stripped)
+    except ValueError:
+        chunks: list[str] = []
+        metrics: dict[str, int | float] = {}
+        seen_model = ""
+        parsed_any = False
+        for line in stripped.splitlines():
+            part = line.strip()
+            if not part:
+                continue
+            try:
+                event = json.loads(part)
+            except ValueError:
+                continue
+            if not isinstance(event, dict):
+                continue
+            parsed_any = True
+            if event.get("error"):
+                raise ValueError(_format_server_error(event["error"]))
+            if isinstance(event.get("model"), str) and event["model"].strip():
+                seen_model = event["model"].strip()
+            ev_usage = _extract_usage(event)
+            if ev_usage:
+                metrics.update(ev_usage)
+            text = _extract_stream_content(event)
+            if text:
+                chunks.append(text)
+        if parsed_any:
+            result = "".join(chunks).strip()
+            if result:
+                return result, metrics, seen_model
+            raise ValueError("Inference server returned no text.")
+        snippet = " ".join(stripped.split())[:200]
+        raise ValueError(f"Inference server returned invalid JSON: {snippet}")
+    return _parse_full_response(data, tools=tools)
+
+
+def _parse_full_response(data: Any, *, tools: list[dict[str, Any]] | None = None) -> tuple[str, dict[str, int | float], str]:
     if not isinstance(data, dict):
         raise ValueError("Inference server returned non-JSON object.")
+    if data.get("error"):
+        raise ValueError(_format_server_error(data["error"]))
     seen_model = data.get("model", "") if isinstance(data.get("model"), str) else ""
     metrics = _extract_usage(data)
     choices = data.get("choices")
     if isinstance(choices, list) and choices and isinstance(choices[0], dict):
         msg = choices[0].get("message")
-        if isinstance(msg, dict) and isinstance(msg.get("content"), str):
-            return msg["content"].strip(), metrics, seen_model
+        if isinstance(msg, dict):
+            calls = msg.get("tool_calls")
+            if isinstance(calls, list) and tools:
+                return _tool_call_result(calls), metrics, seen_model
+            text = _content_to_text(msg.get("content"))
+            if text.strip():
+                return text.strip(), metrics, seen_model
         text = choices[0].get("text")
         if isinstance(text, str):
             return text.strip(), metrics, seen_model
     # Native Ollama /api/chat shape fallback.
     msg = data.get("message")
-    if isinstance(msg, dict) and isinstance(msg.get("content"), str):
-        return msg["content"].strip(), metrics, seen_model
+    if isinstance(msg, dict):
+        text = _content_to_text(msg.get("content"))
+        if text.strip():
+            return text.strip(), metrics, seen_model
+    if isinstance(data.get("response"), str) and data["response"].strip():
+        return data["response"].strip(), metrics, seen_model
     raise ValueError("Inference server returned no text.")
 
 
@@ -313,6 +492,7 @@ async def run_openai(
     timeout: float | None = None,
     max_output: int = 2 * 1024 * 1024,
     error_cls: type[Exception] = RuntimeError,
+    tools: list[dict[str, Any]] | None = None,
 ) -> str:
     """Send a prompt to an OpenAI-compatible HTTP/HTTPS endpoint (local, tailnet, or cloud)."""
     if not provider.endpoint:
@@ -389,18 +569,19 @@ async def run_openai(
             "stream": True,
             "stream_options": {"include_usage": True},
         }
+        if tools:
+            body["tools"] = tools
+            body["tool_choice"] = "auto"
+        post_args = {"timeout": effective_timeout, "max_output": max_output,
+                     "on_progress": on_progress, "cancel_state": cancel_state}
+        if tools:
+            post_args["tools"] = tools
         try:
-            return _post_chat(
-                chat_url, body, api_key, timeout=effective_timeout, max_output=max_output,
-                on_progress=on_progress, cancel_state=cancel_state,
-            )
+            return _post_chat(chat_url, body, api_key, **post_args)
         except _RemoteHTTPError as exc:
             if exc.status in (400, 422) and "stream_options" in (exc.detail or "").lower():
                 body.pop("stream_options", None)
-                return _post_chat(
-                    chat_url, body, api_key, timeout=effective_timeout, max_output=max_output,
-                    on_progress=on_progress, cancel_state=cancel_state,
-                )
+                return _post_chat(chat_url, body, api_key, **post_args)
             raise
 
     try:

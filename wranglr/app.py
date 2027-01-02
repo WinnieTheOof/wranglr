@@ -1,6 +1,7 @@
 """Project navigation, composer and live swarm monitor."""
 
 import asyncio
+import subprocess
 from pathlib import Path
 
 from rich.text import Text
@@ -18,7 +19,7 @@ from . import repo_config
 from .providers import Provider, run_cli, short_model
 from .state import ALLOW_KEYS, Job, Project, Store, Turn, allow_key_label, normalize_allow_key
 from .swarm import ProjectTodos, Projects, ProviderRow, Swarm
-from .usage import LOW, Usage, Window
+from .usage import LOW
 from .widgets import (
     COLORS, DIM, ICE, MINT, MUTED, PAPER, PEACH, RED, AddProject, Approval, CommandPalette,
     Composer, Activity, Details, EditTodo, Handoff, JobView, Link, Picker, ProjectSwitcher,
@@ -56,18 +57,18 @@ class Wranglr(App):
     ]
 
     def __init__(self, store: Store, providers: dict[str, Provider], path: Path | None = None,
-                 *, runner: Runner = run_cli, demo: bool = False):
+                 *, runner: Runner = run_cli):
         super().__init__()
         self.store = store
         self.providers = providers
-        self.demo = demo
         self.engine = Engine(providers, self.changed, self.approve, runner, self.authorize,
-                             project_changed=self.project_changed, permit=self.permit_tool)
+                             project_changed=self.project_changed, permit=self.permit_tool,
+                             suspend=self.suspend_tui)
         self.polling = False
         self.projects = self.store.projects()
         self.current = self.project(path or (self.projects[0].path if self.projects else Path.cwd()))
         self.store.visit(self.current)
-        self.controller = Controller(self.engine, store, demo=demo, refresh=self.refresh_project,
+        self.controller = Controller(self.engine, store, refresh=self.refresh_project,
                                      notify=self.notify, panel=self.show_panel, nvim=self.show_diff)
         self.unread: set[Path] = set()
         self.approvals = asyncio.Lock()
@@ -167,8 +168,6 @@ class Wranglr(App):
                     for key in self.providers:
                         yield ProviderRow(key)
         with Horizontal(id="bar"):
-            if self.demo:
-                yield Static(" DEMO ", id="demo")
             yield Static(CHORD_HINT, id="chord-hint", markup=False)
             for key, label, action in [
                 ("Tab", "Focus", lambda: self.action_cycle(1)),
@@ -192,18 +191,12 @@ class Wranglr(App):
         self.call_after_refresh(self.grow)
         self.chat.anchor()
         self.set_interval(0.15, self.tick)
-        if not self.demo and self.store.directory:
+        if self.store.directory:
             self.action_usage()
             self.set_interval(180, self.action_usage)
             self.set_interval(15, self.sync_roster)
 
     def action_usage(self):
-        if self.demo:
-            remaining = self.engine.usage["codex"].remaining()[0]
-            value = {18: 4, 4: 0}.get(remaining, 18)
-            self.engine.usage["codex"] = Usage(Window(value), Window(62), "Simulated Codex")
-            self.sync_roster()
-            return
         if self.polling or self.store.directory is None:
             return
         self.polling = True
@@ -386,12 +379,12 @@ class Wranglr(App):
                 self.configure_handoffs()
             elif index == 2:
                 self.action_usage()
-            elif index == 3 and not project.active and not self.demo:
+            elif index == 3 and not project.active:
                 project.cycle_sessions()
                 self.engine.sessions.reset(project.path)
                 self.store.visit(project)
                 self.notify("Agent sessions · " + project.session_mode.title())
-            elif index == 4 and not project.active and not self.demo:
+            elif index == 4 and not project.active:
                 self.engine.sessions.reset(project.path)
                 project.isolate = not project.isolate
                 self.store.visit(project)
@@ -418,7 +411,7 @@ class Wranglr(App):
                 self.notify("Vim mode " + ("on" if self.vim_mode else "off"))
         state = "On" if self.gamify else "Off"
         mode = self.current.handoff.replace("to:", "auto → ")
-        refresh = "Simulate Codex usage" if self.demo else "Refresh usage"
+        refresh = "Refresh usage"
         review_on = repo_config.effective_review(project)
         review_label = "On (repo)" if (review_on and project.review is None) else ("On" if review_on else "Off")
         perm_mode = repo_config.effective_permissions(project)
@@ -426,16 +419,15 @@ class Wranglr(App):
         items = [Option(f"Swarm XP            {state}"), Option(f"Quota handoffs      {mode}"),
                  Option(f"{refresh}    F5"),
                  Option(f"Agent sessions       {project.session_mode.title()}",
-                        disabled=project.active or self.demo),
+                        disabled=project.active),
                  Option(f"Isolate workers     {'On' if project.isolate else 'Off'}",
-                        disabled=project.active or self.demo),
+                        disabled=project.active),
                  Option(f"Peer review         {review_label}"),
                  Option("Project diff        F7"),
                  Option(f"Tool permissions    {perm_label}"),
                  Option(f"Allow key           {allow_key_label(self.allow_key)}"),
                  Option(f"Vim mode            {'On' if self.vim_mode else 'Off'}")]
-        isolation_note = ("Isolation requires a real project." if self.demo else
-                          "Isolated workers use clean Git worktrees. Edits stay there for review.")
+        isolation_note = "Isolated workers use clean Git worktrees. Edits stay there for review."
         self.push_screen(Picker("Settings", items, note=(
             "Tool permissions: Ask prompts each tool; Workspace auto-allows reads, local edits and safe "
             "commands; Auto allows all sandboxed tools unattended. " + isolation_note)), choose)
@@ -868,7 +860,7 @@ class Wranglr(App):
             if path:
                 self.select(self.project(path))
         self.push_screen(
-            AddProject(self.current.path, [p.path for p in self.projects], allow_create=not self.demo),
+            AddProject(self.current.path, [p.path for p in self.projects]),
             choose,
         )
 
@@ -998,6 +990,7 @@ class Wranglr(App):
             ("/auto N", "Start N project to-dos. /auto off pauses."),
             ("/goal task", "Run autonomously until verified complete (/goal off wraps up)"),
             ("/permissions mode", "Set tool permissions: ask, workspace, or auto"),
+            ("/suspend [provider]", "Suspend TUI for interactive provider CLI"),
             ("Tab / Shift+Tab", "Cycle columns and open project to-do drawer"),
             ("Esc", "Return to chat, cancel Ctrl+T chord, or close dialog"),
             ("↑↓ / k j", "Move through a sidebar or drawer"),
@@ -1069,6 +1062,24 @@ class Wranglr(App):
         return await self.confirm_turn(
             ToolPermission(project, provider_key, self.label(provider_key), request, allow_key=self.allow_key)
         )
+
+    async def suspend_tui(self, project: Project, provider_key: str, argv: tuple[str, ...],
+                          cwd: Path, banner: str) -> int | None:
+        if not argv:
+            return None
+        try:
+            with self.suspend():
+                if banner:
+                    print(banner, flush=True)
+                try:
+                    completed = subprocess.run(list(argv), cwd=str(cwd))
+                    return completed.returncode
+                except OSError as exc:
+                    error = f"Could not start {self.label(provider_key)}: {exc}"
+        except SuspendNotSupported:
+            error = "This terminal cannot suspend Wranglr."
+        self.notify(error, severity="warning")
+        return None
 
     async def confirm_turn(self, dialog):
         async with self.approvals:
