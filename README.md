@@ -10,9 +10,10 @@ or name the workers and divide the work yourself.
 
 ### Omarchy and Arch Linux
 
-The Linux interface is written in C17 with ncursesw and talks to the Python
-3.11+ orchestration engine over private pipes. Only the Python standard library
-is required on Linux.
+The Linux build compiles the C17 ncursesw interface and embeds the Python 3.11+
+orchestration engine into a single self-contained `wranglr` executable (no
+external `/usr/lib/wranglr` directory, and only the Python standard library is
+required at runtime).
 
 ```sh
 git clone https://github.com/WinnieTheOof/wranglr.git

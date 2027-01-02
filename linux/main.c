@@ -18,10 +18,8 @@ static void start_engine(char **argv) {
     ssize_t n = readlink("/proc/self/exe", executable, sizeof executable - 1);
     if (n <= 0 || n >= (ssize_t)sizeof executable - 1) { perror("wranglr"); exit(1); }
     executable[n] = 0;
-    g_autofree char *dir = g_path_get_dirname(executable);
-    g_autofree char *bridge = g_build_filename(dir, "..", "linux", "bridge.py", NULL);
     GPtrArray *args = g_ptr_array_new();
-    const char *base[] = {"python3", "-I", "-B", "-u", bridge, NULL};
+    const char *base[] = {"python3", "-I", "-B", "-u", executable, NULL};
     for (int i=0; base[i]; ++i) g_ptr_array_add(args, (void *)base[i]);
     for (int i=1; argv[i]; ++i) g_ptr_array_add(args, argv[i]);
     g_ptr_array_add(args, NULL);
@@ -383,10 +381,14 @@ static bool pump(App *a, int fd, GString *buf) {
 
 int main(int argc, char **argv) {
     setlocale(LC_ALL, "");
-    for (int i=1; i<argc; ++i)
+    for (int i=1; i<argc; ++i) {
+        if (eq(argv[i], "--")) break;
         if (eq(argv[i],"--doctor") || eq(argv[i],"--tailnet") || eq(argv[i],"--claude-status") || eq(argv[i],"--herdr") ||
             eq(argv[i],"--help") || eq(argv[i],"-h") || eq(argv[i],"--list") || eq(argv[i],"-l"))
             start_engine(argv);
+        if (argv[i][0] == '-' && argv[i][1] && !eq(argv[i], "-n") && !eq(argv[i], "--new") && !eq(argv[i], "--no-git"))
+            start_engine(argv);
+    }
     if (!isatty(0) || !isatty(1)) {
         fputs("Wranglr needs an interactive terminal. Use ssh -t for remote commands.\n", stderr);
         return 2;

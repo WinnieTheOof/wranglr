@@ -60,10 +60,13 @@ class Status:
 
 
 def _launcher(native):
-    root = Path(__file__).resolve().parents[1]
     if native:
-        packaged = root / "linux/wranglr"
-        return [str(packaged if packaged.is_file() else root / "build/wranglr")]
+        archive = getattr(globals().get("__loader__"), "archive", None)
+        if archive:
+            return [str(Path(archive).resolve())]
+        root = Path(__file__).resolve().parents[1]
+        return [str(root / "build/wranglr")]
+    root = Path(__file__).resolve().parents[1]
     if (root / "bin/wranglr").is_file() and (root / "pyproject.toml").is_file():
         return [str(root / "bin/wranglr")]
     return [sys.executable, "-P", "-m", "wranglr"]

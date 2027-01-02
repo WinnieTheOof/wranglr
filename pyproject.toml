@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "wranglr-tui"
-version = "0.1.0"
+version = "0.2.0"
 description = "One terminal conversation per project, with a choice of orchestrator and workers."
 requires-python = ">=3.11"
 dependencies = ["textual>=8.2,<9"]

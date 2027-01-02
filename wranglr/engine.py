@@ -11,6 +11,7 @@ import tempfile
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import replace
+from importlib import resources
 from pathlib import Path
 
 from .acp import (
@@ -23,7 +24,13 @@ from .state import Job, Project, Turn
 from . import diffview, economics, journal, local_models, repo_config, specialists, worktrees
 from .herdr import Status
 
-SKILL = (Path(__file__).parent / "skills/brief-replies/SKILL.md").read_text().split("---", 2)[2].strip()
+SKILL = (
+    resources.files("wranglr")
+    .joinpath("skills/brief-replies/SKILL.md")
+    .read_text(encoding="utf-8")
+    .split("---", 2)[2]
+    .strip()
+)
 MAX_JOBS = 6
 MAX_BATCH = 4
 MAX_ROUNDS = 3

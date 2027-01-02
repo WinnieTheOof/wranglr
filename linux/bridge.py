@@ -7,7 +7,8 @@ import sys
 from dataclasses import asdict
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+if not getattr(globals().get("__loader__"), "archive", None):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from wranglr.__main__ import main
 from wranglr.control import COMMANDS, Controller, complete_command

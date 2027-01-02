@@ -339,6 +339,11 @@ class CLITests(unittest.TestCase):
             self.assertNotEqual(code, 0, f"expected failure for {argv}")
             self.assertTrue(err)
 
+    def test_demo_flag_is_rejected(self):
+        code, _, err = self._run_cli(["--demo"], native=lambda *a: self.fail("should not launch"))
+        self.assertEqual(code, 2)
+        self.assertIn("unrecognized arguments: --demo", err)
+
 
 if __name__ == "__main__":
     unittest.main()

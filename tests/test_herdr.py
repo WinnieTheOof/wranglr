@@ -6,6 +6,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from wranglr import herdr
 from wranglr.herdr import Status, attach
 
 
@@ -52,3 +53,10 @@ class HerdrTests(unittest.TestCase):
     def test_missing_herdr_has_a_clear_error(self):
         with patch("shutil.which", return_value=None), self.assertRaisesRegex(ValueError, "Install Herdr"):
             attach(Path.cwd(), native=False)
+
+    def test_native_launcher_uses_zipapp_archive_when_bundled(self):
+        class FakeZipLoader:
+            archive = "/usr/bin/wranglr"
+
+        with patch.dict(herdr.__dict__, {"__loader__": FakeZipLoader()}):
+            self.assertEqual(herdr._launcher(native=True), [str(Path("/usr/bin/wranglr").resolve())])
